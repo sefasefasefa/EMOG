@@ -24,17 +24,17 @@ function emptyChatState() {
 
 function createBackfillState(saved = null) {
   const chats = {};
-  let migratedLegacy = false;
+  let hasUnfinished = false;
   for (const [jid, record] of Object.entries(saved?.chats || {})) {
     if (!jid || !record || typeof record !== 'object') continue;
     const reason = typeof record.reason === 'string' && record.reason
       ? record.reason
       : null;
-    // Eski sürüm timeout/hatayı "yok" sayıp exhausted yazıyordu. Sebep
-    // kaydı olmayan bu işaretlemeleri yeniden deneyecek şekilde göç et.
-    const legacyExhausted = Boolean(record.exhausted) && reason !== 'empty';
-    if (legacyExhausted) migratedLegacy = true;
+    // Yalnızca sebep kaydı olan gerçek boş yanıtlar tamamlanmış sayılır.
+    // Eski sürüm timeout/hatayı "yok" sayıp exhausted yazıyordu; daha sonra
+    // exhausted'u false'a çevrilmiş ama completedAt'i korunmuş kayıtlar da var.
     const exhausted = Boolean(record.exhausted) && reason === 'empty';
+    if (!exhausted) hasUnfinished = true;
     chats[String(jid)] = {
       attempts: Number(record.attempts) || 0,
       lastAdded: Number(record.lastAdded) || 0,
@@ -44,9 +44,8 @@ function createBackfillState(saved = null) {
       reason,
     };
   }
-  // Eski kaydın 24 saatlik kilidi korunursa göç edilen sohbetler hiç
-  // taranamaz; migrated pending chats must be able to run again.
-  const completedAt = migratedLegacy ? null : (Number(saved?.completedAt) || null);
+  // Bekleyen sohbet varken eski 24 saatlik kilidi korumak taramayı engeller.
+  const completedAt = hasUnfinished ? null : (Number(saved?.completedAt) || null);
   return {
     chats,
     rounds: Number(saved?.rounds) || 0,

@@ -55,6 +55,27 @@ test('legacy completion lock is cleared when reason-less exhaustion is migrated'
   assert.equal(confirmed.chats.a.exhausted, true);
 });
 
+test('stored completion lock is dropped when any restored chat still needs work', () => {
+  const now = 1_700_000_000_000;
+  const pending = createBackfillState({
+    completedAt: now,
+    chats: { a: { exhausted: false, reason: null, attempts: 2 } },
+  });
+  assert.equal(pending.completedAt, null);
+
+  const failed = createBackfillState({
+    completedAt: now,
+    chats: { a: { exhausted: false, reason: 'timeout', failures: 1 } },
+  });
+  assert.equal(failed.completedAt, null);
+
+  const confirmed = createBackfillState({
+    completedAt: now,
+    chats: { a: { exhausted: true, reason: 'empty', attempts: 2 } },
+  });
+  assert.equal(confirmed.completedAt, now);
+});
+
 test('pendingChats only returns chats with messages that are not exhausted', () => {
   const cache = {
     messages: new Map([
