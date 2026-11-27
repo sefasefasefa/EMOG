@@ -8,20 +8,18 @@ const {
 } = require('../src/history-waiters.js');
 const { createBackfillState, pendingChats } = require('../src/history-backfill.js');
 
-test('resolveHistoryWaiters only resolves the matching chat waiter', async () => {
+test('waiter replies distinguish an answered chunk from a timeout', async () => {
   const registry = createHistoryWaiterRegistry();
-  const a = registry.wait('a@g.us', 1000);
-  const b = registry.wait('b@g.us', 1000);
+  const pending = registry.wait('a@g.us', 5000);
+  const timedOut = registry.wait('b@g.us', 5);
 
-  assert.equal(resolveHistoryWaiters(registry, 'b@g.us', 7), true);
-  assert.equal(await b, 7);
-
-  resolveHistoryWaiters(registry, 'a@g.us', 3);
-  assert.equal(await a, 3);
+  assert.equal(resolveHistoryWaiters(registry, 'a@g.us', 7), true);
+  assert.deepEqual(await pending, { answered: true, added: 7 });
+  assert.deepEqual(await timedOut, { answered: false, added: 0 });
   assert.equal(registry.waiters.size, 0);
 });
 
-test('resolveWaitersFromPayload counts newly added messages per chat', async () => {
+test('resolveWaitersFromPayload only resolves chats with newly added messages', async () => {
   const registry = createHistoryWaiterRegistry();
   const a = registry.wait('a@g.us', 1000);
   const b = registry.wait('b@g.us', 1000);
@@ -33,9 +31,10 @@ test('resolveWaitersFromPayload counts newly added messages per chat', async () 
   ]);
 
   assert.deepEqual(resolved, { 'a@g.us': 2 });
-  assert.equal(await a, 2);
-  assert.equal(await b, 0);
-  assert.equal(registry.waiters.size, 0);
+  assert.deepEqual(await a, { answered: true, added: 2 });
+  assert.equal(registry.waiters.get('b@g.us')?.timer !== undefined, true);
+  registry.cancelAll();
+  assert.deepEqual(await b, { answered: false, added: 0 });
 });
 
 test('backfill integration skips chats restored as exhausted', () => {
@@ -45,7 +44,10 @@ test('backfill integration skips chats restored as exhausted', () => {
       ['m2', { id: 'm2', chat: { id: 'b@g.us' } }],
     ]),
   };
-  const saved = { chats: { 'a@g.us': { attempts: 2, exhausted: true } }, rounds: 2 };
+  const saved = {
+    chats: { 'a@g.us': { attempts: 2, exhausted: true, reason: 'empty' } },
+    rounds: 2,
+  };
   const state = createBackfillState(saved);
   assert.deepEqual(pendingChats(cache, state), ['b@g.us']);
   assert.equal(state.rounds, 2);

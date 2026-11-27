@@ -11,8 +11,10 @@ const {
   pendingChats,
   markChunk,
   markExhausted,
+  markFailed,
   markCompleted,
   isExpired,
+  hasBackfillEvidence,
   runHistoryBackfill,
 } = require('../src/history-backfill.js');
 
@@ -22,26 +24,46 @@ test('createBackfillState starts empty and restores saved progress', () => {
   assert.deepEqual(createBackfillState(fresh).chats, {});
 });
 
+test('legacy exhaustion without a confirmed reason is retried', () => {
+  const cache = {
+    messages: new Map([['m1', { id: 'm1', chat: { id: 'a' } }]]),
+  };
+  const legacy = createBackfillState({ chats: { a: { exhausted: true, attempts: 0 } } });
+  assert.equal(legacy.chats.a.exhausted, false);
+  assert.deepEqual(pendingChats(cache, legacy), ['a']);
+  const confirmed = createBackfillState({
+    chats: { a: { exhausted: true, reason: 'empty', attempts: 1 } },
+  });
+  assert.equal(confirmed.chats.a.exhausted, true);
+  assert.deepEqual(pendingChats(cache, confirmed), []);
+});
+
 test('pendingChats only returns chats with messages that are not exhausted', () => {
   const cache = {
-    chats: new Map([['a', { id: 'a' }], ['b', { id: 'b' }]]),
     messages: new Map([
       ['m1', { id: 'm1', chat: { id: 'a' }, timestamp: 2 }],
       ['m2', { id: 'm2', chat: { id: 'b' }, timestamp: 1 }],
     ]),
   };
-  const state = createBackfillState({ chats: { b: { exhausted: true } } });
+  const state = createBackfillState({ chats: { b: { exhausted: true, reason: 'empty' } } });
   assert.deepEqual(pendingChats(cache, state), ['a']);
 });
 
-test('markChunk records attempts and lastAdded; markExhausted and markCompleted finish', () => {
+test('markChunk, markExhausted, markFailed and markCompleted record distinct outcomes', () => {
   let state = createBackfillState();
   state = markChunk(state, 'a', 42, 1000);
   assert.deepEqual(state.chats.a, {
     attempts: 1, lastAdded: 42, exhausted: false, lastRequestedAt: 1000,
+    failures: 0, reason: null,
   });
   state = markExhausted(state, 'a', 2000);
   assert.equal(state.chats.a.exhausted, true);
+  assert.equal(state.chats.a.reason, 'empty');
+  state = markFailed(state, 'b', 'timeout', 2500);
+  assert.deepEqual(state.chats.b, {
+    attempts: 0, lastAdded: 0, exhausted: false, lastRequestedAt: 2500,
+    failures: 1, reason: 'timeout',
+  });
   state = markCompleted(state, 3000);
   assert.equal(state.completedAt, 3000);
   assert.equal(isExpired(state, 3000), false);
@@ -55,7 +77,20 @@ test('backfill constants keep 100-message chunks and slow pacing', () => {
   assert.equal(MAX_ROUNDS, 200);
 });
 
-test('runHistoryBackfill walks rounds and stops exhausted chats', async () => {
+test('backfill waits for history evidence instead of locking an empty cache', () => {
+  assert.equal(hasBackfillEvidence({ messages: new Map() }, null), false);
+  assert.equal(hasBackfillEvidence({ messages: new Map() }, { batches: 0 }), false);
+  assert.equal(hasBackfillEvidence(
+    { messages: new Map([['m1', { id: 'm1' }]]) },
+    null,
+  ), true);
+  assert.equal(hasBackfillEvidence(
+    { messages: new Map() },
+    { batches: 3, messages: 100 },
+  ), true);
+});
+
+test('runHistoryBackfill walks rounds and exhausts only confirmed empty replies', async () => {
   const cache = {
     chats: new Map([['a', { id: 'a' }], ['b', { id: 'b' }]]),
     messages: new Map([
@@ -64,7 +99,10 @@ test('runHistoryBackfill walks rounds and stops exhausted chats', async () => {
     ]),
   };
   const calls = [];
-  const addedByJid = { a: [100, 100, 0], b: [100, 0] };
+  const replies = {
+    a: [{ answered: true, added: 100 }, { answered: true, added: 100 }, { answered: true, added: 0 }],
+    b: [{ answered: true, added: 100 }, { answered: true, added: 0 }],
+  };
   const sock = { fetchMessageHistory: async (count, key, ts) => {
     calls.push({ count, jid: key.remoteJid, ts });
   } };
@@ -76,7 +114,7 @@ test('runHistoryBackfill walks rounds and stops exhausted chats', async () => {
       key: { remoteJid: jid, id: `${jid}-cursor`, fromMe: false },
       timestamp: 10,
     }),
-    waitForHistory: async (jid) => (addedByJid[jid].shift() ?? 0),
+    waitForHistory: async (jid) => replies[jid].shift(),
     delay: async () => {},
     isActive: () => true,
     onStateChange: () => {},
@@ -86,7 +124,75 @@ test('runHistoryBackfill walks rounds and stops exhausted chats', async () => {
   assert.deepEqual(calls.slice(0, 2).map(c => c.jid), ['a', 'b']);
   assert.equal(calls[0].count, 100);
   assert.equal(state.chats.b.exhausted, true);
+  assert.equal(state.chats.b.reason, 'empty');
   assert.equal(result.messages, 300);
+  assert.equal(result.completed, true);
+  assert.equal(state.completedAt !== null, true);
+});
+
+test('runHistoryBackfill keeps timed-out chats pending for a later retry', async () => {
+  const cache = {
+    messages: new Map([['m1', { id: 'm1', chat: { id: 'a' } }]]),
+  };
+  const state = createBackfillState();
+  const result = await runHistoryBackfill({
+    sock: { fetchMessageHistory: async () => {} },
+    cache,
+    state,
+    buildRequest: () => ({ count: 100, key: { remoteJid: 'a', id: 'm1', fromMe: false }, timestamp: 1 }),
+    waitForHistory: async () => ({ answered: false, added: 0 }),
+    delay: async () => {},
+    isActive: () => true,
+    onStateChange: () => {},
+    diag: () => {},
+  });
+  assert.equal(state.chats.a.exhausted, false);
+  assert.equal(state.chats.a.failures, 1);
+  assert.equal(state.chats.a.reason, 'timeout');
+  assert.deepEqual(pendingChats(cache, state), ['a']);
+  assert.equal(result.completed, false);
+  assert.equal(state.completedAt, null);
+});
+
+test('runHistoryBackfill cancels waiter and keeps chat pending on request error', async () => {
+  const cache = {
+    messages: new Map([['m1', { id: 'm1', chat: { id: 'a' } }]]),
+  };
+  let cancelled = 0;
+  const state = createBackfillState();
+  await runHistoryBackfill({
+    sock: { fetchMessageHistory: async () => { throw new Error('offline'); } },
+    cache,
+    state,
+    buildRequest: () => ({ count: 100, key: { remoteJid: 'a', id: 'm1', fromMe: false }, timestamp: 1 }),
+    waitForHistory: async () => ({ answered: false, added: 0 }),
+    cancelWaiter: async () => { cancelled += 1; },
+    delay: async () => {},
+    isActive: () => true,
+    onStateChange: () => {},
+    diag: () => {},
+  });
+  assert.equal(cancelled, 1);
+  assert.equal(state.chats.a.exhausted, false);
+  assert.equal(state.chats.a.reason, 'error');
+  assert.deepEqual(pendingChats(cache, state), ['a']);
+});
+
+test('runHistoryBackfill does not complete when there was no cache to process', async () => {
+  const state = createBackfillState();
+  const result = await runHistoryBackfill({
+    sock: { fetchMessageHistory: async () => {} },
+    cache: { messages: new Map() },
+    state,
+    buildRequest: () => { throw new Error('unused'); },
+    waitForHistory: async () => ({ answered: false, added: 0 }),
+    delay: async () => {},
+    isActive: () => true,
+    onStateChange: () => {},
+    diag: () => {},
+  });
+  assert.equal(result.completed, false);
+  assert.equal(state.completedAt, null);
 });
 
 test('runHistoryBackfill stops when isActive returns false', async () => {
@@ -99,8 +205,8 @@ test('runHistoryBackfill stops when isActive returns false', async () => {
     sock: { fetchMessageHistory: async () => { n += 1; } },
     cache,
     state: createBackfillState(),
-    buildRequest: (jid) => ({ count: 100, key: { remoteJid: jid, id: 'm', fromMe: false }, timestamp: 1 }),
-    waitForHistory: async () => 100,
+    buildRequest: () => ({ count: 100, key: { remoteJid: 'a', id: 'm', fromMe: false }, timestamp: 1 }),
+    waitForHistory: async () => ({ answered: true, added: 100 }),
     delay: async () => {},
     isActive: () => n < 1,
     onStateChange: () => {},

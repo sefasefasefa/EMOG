@@ -3,46 +3,52 @@
 /**
  * on-demand geçmiş isteği ile messaging-history.set yanıtı arasındaki
  * eşleştirmeyi yönetir. Her sohbet için tek bekleyici tutulur.
+ *
+ * Bekleyici yanıtı `{ answered, added }` döndürür: timeout/iptal ile
+ * "gerçekten boş yanıt" birbirinden ayırt edilebilir.
  */
+
+function unanswered() {
+  return { answered: false, added: 0 };
+}
 
 function createHistoryWaiterRegistry() {
   const waiters = new Map();
 
+  function settle(jid, value) {
+    const waiter = waiters.get(jid);
+    if (!waiter) return false;
+    clearTimeout(waiter.timer);
+    waiters.delete(jid);
+    waiter.resolve(value);
+    return true;
+  }
+
   function wait(chatJid, timeoutMs = 12000) {
     const jid = String(chatJid || '');
     return new Promise((resolve) => {
-      const previous = waiters.get(jid);
-      if (previous) {
-        clearTimeout(previous.timer);
-        previous.resolve(0);
-      }
+      settle(jid, unanswered());
       const timer = setTimeout(() => {
         if (waiters.get(jid)?.timer === timer) waiters.delete(jid);
-        resolve(0);
+        resolve(unanswered());
       }, Number(timeoutMs) || 12000);
       waiters.set(jid, { resolve, timer });
     });
   }
 
   function resolve(chatJid, added = 0) {
-    const jid = String(chatJid || '');
-    const waiter = waiters.get(jid);
-    if (!waiter) return false;
-    clearTimeout(waiter.timer);
-    waiters.delete(jid);
-    waiter.resolve(Number(added) || 0);
-    return true;
+    return settle(String(chatJid || ''), { answered: true, added: Number(added) || 0 });
+  }
+
+  function cancel(chatJid) {
+    return settle(String(chatJid || ''), unanswered());
   }
 
   function cancelAll() {
-    for (const waiter of waiters.values()) {
-      clearTimeout(waiter.timer);
-      waiter.resolve(0);
-    }
-    waiters.clear();
+    for (const jid of Array.from(waiters.keys())) cancel(jid);
   }
 
-  return { waiters, wait, resolve, cancelAll };
+  return { waiters, wait, resolve, cancel, cancelAll };
 }
 
 function resolveHistoryWaiters(registry, chatJid, added = 0) {

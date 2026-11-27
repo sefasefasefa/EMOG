@@ -78,6 +78,7 @@ const {
 } = require('./history');
 const {
   createBackfillState,
+  hasBackfillEvidence,
   isExpired,
   pendingChats,
   runHistoryBackfill,
@@ -87,7 +88,6 @@ const {
 } = require('./history-backfill');
 const {
   createHistoryWaiterRegistry,
-  resolveHistoryWaiters,
   resolveWaitersFromPayload,
 } = require('./history-waiters');
 const {
@@ -172,6 +172,8 @@ const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
 const HISTORY_WEBHOOK_CHUNK_SIZE = 500;
 const HISTORY_PUSH_DELAY_MS = 2000;
 const BACKFILL_START_DELAY_MS = 12000;
+const BACKFILL_EVIDENCE_RETRY_MS = 5000;
+const BACKFILL_EVIDENCE_MAX_RETRIES = 12;
 const logger = P({ level: process.env.WHATSAPP_LOG_LEVEL || 'warn' });
 
 fs.ensureDirSync(SESSION_DIR);
@@ -382,6 +384,22 @@ function startHistoryBackfill(userId, sock, generation) {
     diag(userId, 'history_backfill_skipped', 'info', { completedAt: state.completedAt });
     return null;
   }
+  // İlk history sync/chat resync henüz gelmediyse hiçbir sohbet yok sayılıp
+  // 24 saatlik "tamamlandı" kilidi kurulmasın; kısa bir süre sonra yeniden dene.
+  if (!hasBackfillEvidence(cache, cache.historyStats)) {
+    const attempts = Number(entry.backfillWaitAttempts || 0) + 1;
+    entry.backfillWaitAttempts = attempts;
+    if (attempts <= BACKFILL_EVIDENCE_MAX_RETRIES && !entry.backfillWaitTimer) {
+      diag(userId, 'history_backfill_waiting', 'info', { attempts, generation });
+      entry.backfillWaitTimer = setTimeout(() => {
+        entry.backfillWaitTimer = null;
+        startHistoryBackfill(userId, sock, generation);
+      }, BACKFILL_EVIDENCE_RETRY_MS);
+    } else if (attempts > BACKFILL_EVIDENCE_MAX_RETRIES) {
+      diag(userId, 'history_backfill_no_evidence', 'warn', { attempts, generation });
+    }
+    return null;
+  }
 
   entry.backfillRunning = true;
   diag(userId, 'history_backfill_start', 'info', {
@@ -409,6 +427,7 @@ function startHistoryBackfill(userId, sock, generation) {
       });
     },
     waitForHistory: (chatJid, timeoutMs) => registry.wait(chatJid, timeoutMs || HISTORY_WAIT_MS),
+    cancelWaiter: (chatJid) => registry.cancel(chatJid),
     delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     isActive: () => {
       const active = clients.get(userId);
@@ -711,6 +730,8 @@ async function createClient(userId, opts = {}) {
     restartTimer: null,
     historyPushed: false,
     backfillRunning: false,
+    backfillWaitTimer: null,
+    backfillWaitAttempts: 0,
   };
   clients.set(userId, entry);
   historyWaiterRegistry(userId).cancelAll();
@@ -748,19 +769,11 @@ async function createClient(userId, opts = {}) {
 
     // On-demand isteğin yanıtı geldi; bekleyen runner'ı sohbet bazlı çöz.
     const registry = historyWaiterRegistry(userId);
+    // Yalnızca bu pakette yeni mesajı gelen sohbetler yanıt sayılır. İlgisiz
+    // bir payload JID'siyle boş yanıt üretmek sohbeti kalıcı bitirirdi.
     const resolved = resolveWaitersFromPayload(registry, newMessages);
-    const payloadJids = new Set();
-    for (const msg of payload?.messages || []) {
-      const jid = String(msg?.chat?.id || msg?.from || '');
-      if (jid) payloadJids.add(jid);
-    }
-    for (const jid of payloadJids) {
-      if (!Object.prototype.hasOwnProperty.call(resolved, jid)) {
-        resolveHistoryWaiters(registry, jid, 0);
-      }
-    }
-    if (Object.keys(resolved).length || payloadJids.size) {
-      diag(userId, 'history_waiters_resolved', 'info', { resolved, payloadChats: payloadJids.size });
+    if (Object.keys(resolved).length) {
+      diag(userId, 'history_waiters_resolved', 'info', { resolved });
     }
 
     console.log(
@@ -887,6 +900,10 @@ async function createClient(userId, opts = {}) {
       const reason = describeDisconnect(lastDisconnect?.error);
       const loggedOut = reason.code === DisconnectReason.loggedOut;
       historyWaiterRegistry(userId).cancelAll();
+      if (entry.backfillWaitTimer) {
+        clearTimeout(entry.backfillWaitTimer);
+        entry.backfillWaitTimer = null;
+      }
 
       // 515 = eşleşme başarılı, WA yeni creds ile yeniden bağlanmamızı ister.
       // Oturum dosyaları silinmez; kısa gecikmeyle taze soket açılır.
@@ -1150,6 +1167,7 @@ async function resetClient(userId) {
   const previous = clients.get(userId);
   if (previous?.reconnectTimer) clearTimeout(previous.reconnectTimer);
   if (previous?.restartTimer) clearTimeout(previous.restartTimer);
+  if (previous?.backfillWaitTimer) clearTimeout(previous.backfillWaitTimer);
   cancelPairingRetry(userId);
   if (previous?.sock) {
     try { previous.sock.end(undefined); } catch (e) { /* ignore */ }

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from django.template.loader import render_to_string
 from django.db.utils import OperationalError
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import resolve
 
 from agent_app import whatsapp_service_manager as manager
@@ -137,6 +137,27 @@ class WhatsAppHistoryTests(SimpleTestCase):
     def test_history_url_resolves(self):
         match = resolve('/api/whatsapp/history/')
         self.assertEqual(match.url_name, 'whatsapp_history')
+
+    @patch('agent_app.whatsapp_views.get_current_user')
+    @patch('agent_app.whatsapp_views.fetch_history')
+    def test_history_endpoint_still_returns_200(self, mock_fetch, mock_user):
+        mock_user.return_value = SimpleNamespace(id='user-1')
+        mock_fetch.return_value = {'success': True, 'requestId': 'r2'}
+        from agent_app.whatsapp_views import WhatsAppHistoryView
+        request = RequestFactory().post(
+            '/api/whatsapp/history/',
+            data=json.dumps({
+                'chat_id': '905321234567@s.whatsapp.net',
+                'count': 100,
+                'oldest_msg_id': 'ABC',
+                'oldest_msg_timestamp': 1700000000000,
+            }),
+            content_type='application/json',
+        )
+        response = WhatsAppHistoryView.as_view()(request)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(json.loads(response.content)['success'])
+        self.assertEqual(mock_fetch.call_args.args[0], 'user-1')
 
 
 class WhatsAppDiagnosticsTests(SimpleTestCase):
