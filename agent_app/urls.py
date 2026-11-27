@@ -3,7 +3,7 @@ from django.views.generic import RedirectView
 
 from .views import index, runs_page, omni_health, omni_models, nvidia_models
 from .views import start_task, assistant_message, task_logs, task_stream
-from .views import build_run_detail, search_providers, chat_history, chat_attachment_download
+from .views import build_run_detail, search_providers, chat_history, chat_attachment_download, chat_queue_status, chat_queue_next, chat_new, create_project_from_chat
 from .views import queue_list, tasks_list, tasks_page, runs_list, user_presence, queue_clear, queue_clear_all
 from .views import tools_file_tree, tools_read_file, tools_write_file, tools_run_command
 from .views import preview_analyze_design, preview_visual_qa, preview_proxy, preview_auto, preview_static, preview_set_dev_port, preview_all_active, preview_assign_port, preview_free_ports
@@ -17,7 +17,7 @@ from .github import (
 from .pricing_page_view import pricing_page
 from .whatsapp_page_view import whatsapp_page
 from .video_page_view import video_page
-from .whatsapp_views import WhatsAppPairView
+from .whatsapp_views import WhatsAppPairView, WhatsAppServiceConfigView
 from .neural_core import views as neural_views
 from . import video_views
 from . import image_views
@@ -42,12 +42,16 @@ urlpatterns = [
     path('nvidia/models/', nvidia_models, name='nvidia_models'),
     path('run_task/', start_task, name='run_task'),
     path('assistant/message/', assistant_message, name='assistant_message'),
+    path('chat/queue/status/', chat_queue_status, name='chat_queue_status'),
+    path('chat/queue/next/', chat_queue_next, name='chat_queue_next'),
     path('task/logs/<str:run_id>/', task_logs, name='task_logs'),
     path('task/stream/<str:run_id>/', task_stream, name='task_stream'),
 
     # Otonom proje uretimi (buildkit)
     path('build/run/<str:run_id>/', build_run_detail, name='build_run_detail'),
     path('chat/history/', chat_history, name='chat_history'),
+    path('chat/new/', chat_new, name='chat_new'),
+    path('chat/create-project/', create_project_from_chat, name='create_project_from_chat'),
     path('api/chat/attachments/<str:att_id>/download/', chat_attachment_download, name='chat_attachment_download'),
     path('build/providers/', search_providers, name='search_providers'),
 
@@ -96,6 +100,7 @@ urlpatterns = [
     path('whatsapp/send/', __import__('agent_app.whatsapp', fromlist=['whatsapp_send']).whatsapp_send, name='whatsapp_send_short'),
 
     path('projects/', projects_page, name='projects_page'),
+    path('projects/', include('agent_app.projects.urls')),
 
     # Local administration panel
     path('emog-admin/', admin_views.admin_dashboard, name='admin_dashboard'),
@@ -170,6 +175,7 @@ urlpatterns = [
     
     # WhatsApp Integration API
     path('api/whatsapp/status/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppStatusView']).WhatsAppStatusView.as_view(), name='whatsapp_status'),
+    path('api/whatsapp/pair/', WhatsAppPairView.as_view(), name='whatsapp_pair'),
     path('api/whatsapp/qr/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppQRView']).WhatsAppQRView.as_view(), name='whatsapp_qr'),
     path('api/whatsapp/init/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppInitView']).WhatsAppInitView.as_view(), name='whatsapp_init'),
     path('api/whatsapp/disconnect/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppDisconnectView']).WhatsAppDisconnectView.as_view(), name='whatsapp_disconnect'),
@@ -177,8 +183,13 @@ urlpatterns = [
     path('api/whatsapp/chats/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppChatsView']).WhatsAppChatsView.as_view(), name='whatsapp_chats'),
     path('api/whatsapp/contacts/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppContactsView']).WhatsAppContactsView.as_view(), name='whatsapp_contacts'),
     path('api/whatsapp/messages/<str:chat_id>/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppMessagesView']).WhatsAppMessagesView.as_view(), name='whatsapp_messages'),
+    path('api/whatsapp/search/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppSearchView']).WhatsAppSearchView.as_view(), name='whatsapp_search'),
+    path('api/whatsapp/nickname/<str:chat_id>/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppNicknameView']).WhatsAppNicknameView.as_view(), name='whatsapp_nickname'),
     path('api/whatsapp/chat/<str:chat_id>/<str:action>/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppChatActionsView']).WhatsAppChatActionsView.as_view(), name='whatsapp_chat_actions'),
     path('api/whatsapp/webhook/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppWebhookView']).WhatsAppWebhookView.as_view(), name='whatsapp_webhook'),
+    path('api/whatsapp/history/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppHistoryView']).WhatsAppHistoryView.as_view(), name='whatsapp_history'),
+    path('api/whatsapp/diagnostics/', __import__('agent_app.whatsapp_views', fromlist=['WhatsAppDiagnosticsView']).WhatsAppDiagnosticsView.as_view(), name='whatsapp_diagnostics'),
+    path('api/whatsapp/service-config/<str:user_id>/', WhatsAppServiceConfigView.as_view(), name='whatsapp_service_config'),
     
     # Video generation Page
     path('video/', video_page, name='video_page'),

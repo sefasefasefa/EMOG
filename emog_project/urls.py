@@ -15,9 +15,20 @@ Including another URLconf
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
 from django.contrib import admin
-from django.urls import include, path
+from django.contrib.staticfiles.views import serve as static_serve
+from django.urls import include, path, re_path
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('audit/', include('audit.urls')),
     path('', include('agent_app.urls')),
+]
+
+# runserver statik dosyaları otomatik serve eder; waitress/gunicorn gibi WSGI
+# sunucularında bu davranış yoktur. /static/ isteklerini staticfiles finders
+# üzerinden serve ederek HTML 404 dönmesini engelle. insecure=True: DEBUG
+# kapalıyken de çalışır (test runner DEBUG=False kullanır); finders yalnızca
+# yapılandırılmış static dizinlerindeki dosyaları döndürdüğü için güvenlidir.
+urlpatterns += [
+    re_path(r'^static/(?P<path>.*)$', static_serve, {'insecure': True}),
 ]

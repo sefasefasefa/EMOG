@@ -13,12 +13,73 @@ function digits(value) {
 }
 
 function isRawJid(value) {
-  return /@(?:s\.whatsapp\.net|c\.us|lid|g\.us|broadcast)$/.test(String(value || ''));
+  return /@(?:s\.whatsapp\.net|c\.us|lid|g\.us|broadcast|newsletter)$/.test(String(value || ''));
+}
+
+// Gruplar ve kanallar kisinin aksine "subject/name" alanina sahip sohbetlerdir.
+// Tam gecmis senkronu kapaliyken bu isimler olaylarla gelmez; metadata'dan
+// cekilip chatNames'a yazilmasi gerekir.
+const SUBJECT_ERROR_TTL_MS = 10 * 60 * 1000;
+const SUBJECT_REQUEST_TIMEOUT_MS = 5000;
+
+function isSubjectJid(jid) {
+  return /@(?:g\.us|newsletter)$/.test(String(jid || ''));
+}
+
+function subjectState(cache) {
+  if (!cache.chatSubjectState) {
+    cache.chatSubjectState = { pending: new Map(), failed: new Map() };
+  }
+  return cache.chatSubjectState;
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(''), ms);
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+}
+
+// Baileys sürümlerinde kanal konusu bazen { text: '...' } nesnesi olarak gelir.
+function subjectNameFrom(meta) {
+  const candidates = [
+    meta && meta.name,
+    meta && meta.subject,
+    meta && meta.thread_metadata && meta.thread_metadata.name,
+  ];
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (value && typeof value === 'object' && typeof value.text === 'string' && value.text.trim()) {
+      return value.text.trim();
+    }
+  }
+  return '';
+}
+
+function isUsableSubject(name, jid) {
+  const value = String(name || '').trim();
+  return Boolean(value)
+    && value !== jid
+    && !isRawJid(value)
+    && value !== '[object Object]'
+    && !/^\d+$/.test(value);
+}
+
+/** Mesajı gönderen kişinin görünen adı: grup içinde participant, özel sohbette kişi. */
+function resolveSenderName(cache, senderJid, pushname, selfJid, selfName) {
+  const jid = String(senderJid || '');
+  if (jid && String(selfJid || '') === jid) return String(selfName || 'Sen');
+  const name = cache && cache.contactBook
+    ? cache.contactBook.resolveDisplay(jid, pushname || digits(jid))
+    : digits(jid) || jid;
+  return readableChatLabel(jid, name);
 }
 
 function isPlaceholder(value, jid) {
   const raw = String(value || '').trim();
   if (!raw) return true;
+  if (raw === '[object Object]' || raw === 'undefined' || raw === 'null') return true;
   if (raw === jid) return true;
   if (digits(raw) && digits(raw) === digits(jid)) return true;
   if (/^\d+$/.test(raw)) return true;
@@ -156,6 +217,60 @@ class ContactBook {
   }
 }
 
+/**
+ * Get a group/channel display name when history sync is disabled.
+ *
+ * Baileys only delivers subjects via messaging-history.set / chats.* /
+ * groups.* events. When `syncFullHistory` is off those events may never fire,
+ * so we fetch the subject once from the socket and remember it in chatNames.
+ * Failures are negative-cached to avoid an API call for every message.
+ */
+async function ensureChatSubject(cache, sock, jid) {
+  const key = String(jid || '');
+  const book = cache && cache.contactBook;
+  if (!key || !sock || !book || !isSubjectJid(key)) return '';
+
+  const known = book.getChatName(key);
+  if (isUsableSubject(known, key)) return known;
+
+  const state = subjectState(cache);
+  if ((state.failed.get(key) || 0) > Date.now()) return '';
+  if (state.pending.has(key)) return state.pending.get(key);
+
+  const task = (async () => {
+    try {
+      let meta;
+      if (key.endsWith('@newsletter')) {
+        meta = await withTimeout(sock.newsletterMetadata('jid', key), SUBJECT_REQUEST_TIMEOUT_MS);
+      } else {
+        meta = await withTimeout(sock.groupMetadata(key), SUBJECT_REQUEST_TIMEOUT_MS);
+      }
+      const name = subjectNameFrom(meta);
+      if (isUsableSubject(name, key)) {
+        book.upsertChats([{ id: key, name }]);
+        state.failed.delete(key);
+        return name;
+      }
+    } catch (error) {
+      console.error(`[subject] ${key}: ${error.message}`);
+    }
+    state.failed.set(key, Date.now() + SUBJECT_ERROR_TTL_MS);
+    return '';
+  })();
+
+  state.pending.set(key, task);
+  try {
+    return await task;
+  } finally {
+    state.pending.delete(key);
+  }
+}
+
+/** Yeniden baglaninca basarisiz metadata denemelerini tekrar etmeye izin ver. */
+function resetChatSubjectFailures(cache) {
+  if (cache && cache.chatSubjectState) cache.chatSubjectState.failed.clear();
+}
+
 function createContactBook() {
   return new ContactBook();
 }
@@ -179,6 +294,23 @@ function attachContactSync(sock, userId, cache) {
 /** Chat display name helper used by GET /api/chats. */
 function resolveDisplayName(cache, jid, current) {
   return cache.contactBook.resolveDisplay(jid, current);
+}
+
+function readableChatLabel(jid, value) {
+  const name = String(value || '').trim();
+  if (!/^\d+$/.test(name)) return name;
+  const key = String(jid || '');
+  if (key.endsWith('@lid')) return `Kayıtlı olmayan kişi · ${name}`;
+  if (key.endsWith('@g.us')) return 'Grup';
+  if (key.endsWith('@newsletter')) return 'Kanal';
+  return `Kişi · ${name}`;
+}
+
+/** Chat display name helper that also honours learned group/channel subjects. */
+function resolveChatDisplay(cache, jid, current) {
+  const known = cache && cache.contactBook && cache.contactBook.getChatName(jid);
+  if (isUsableSubject(known, jid)) return known;
+  return readableChatLabel(jid, resolveDisplayName(cache, jid, current));
 }
 
 /** Contact list used by GET /api/contacts. */
@@ -223,7 +355,14 @@ module.exports = {
   ContactBook,
   createContactBook,
   attachContactSync,
+  isUsableSubject,
+  readableChatLabel,
+  resolveSenderName,
   resolveDisplayName,
+  resolveChatDisplay,
+  ensureChatSubject,
+  resetChatSubjectFailures,
+  isSubjectJid,
   collectContacts,
   isPlaceholder,
   digits,

@@ -1465,7 +1465,7 @@ def index(request):
             active_project = candidate
             request.session["active_project_explicit"] = True
         else:
-            active_project = project_store.find_latest_project(user_id=user_id)
+            # Proje bulunamadi; otomatik olarak son projeyi yukleme.
             request.session["active_project_explicit"] = False
     else:
         session_id = request.session.get("current_project_id") or request.session.get("current_project_guid")
@@ -1477,8 +1477,8 @@ def index(request):
                 request=request,
             ):
                 active_project = candidate
-        if not active_project:
-            active_project = project_store.find_latest_project(user_id=user_id)
+        # Yeni sohbette otomatik olarak son projeyi yukleme; kullanici acikca
+        # bir proje secmedikce aktif proje olmasin.
         request.session["active_project_explicit"] = False
 
     if active_project:
@@ -1679,6 +1679,59 @@ def _configured_tier_models():
 _MODELS_CACHE_TTL = int(os.environ.get("MODELS_CACHE_TTL", "600") or 600)
 _models_cache = {"at": 0.0, "payload": None}
 _models_cache_lock = threading.Lock()
+
+# Chat model adaptive sıralama: son başarı/latency'ye göre en hızlı modeli öne al.
+_chat_model_stats = {}  # model -> {ema_ms, ok, fail, ts}
+_chat_model_stats_lock = threading.Lock()
+
+
+def _record_chat_model_stat(model_name: str, latency_ms: float, ok: bool) -> None:
+    if not model_name:
+        return
+    now = time.time()
+    with _chat_model_stats_lock:
+        st = _chat_model_stats.get(model_name) or {"ema_ms": float(latency_ms), "ok": 0, "fail": 0, "ts": now}
+        # EMA: yeni ölçüme %35 ağırlık ver, hızlı adapte olsun.
+        st["ema_ms"] = (st.get("ema_ms", float(latency_ms)) * 0.65) + (float(latency_ms) * 0.35)
+        if ok:
+            st["ok"] = int(st.get("ok", 0)) + 1
+        else:
+            st["fail"] = int(st.get("fail", 0)) + 1
+        st["ts"] = now
+        _chat_model_stats[model_name] = st
+
+
+def _order_chat_models_for_speed(models: list[str]) -> list[str]:
+    """Yapılandırılmış model listesini son performansa göre sırala (stabil)."""
+    uniq = []
+    seen = set()
+    for m in models or []:
+        if m and m not in seen:
+            seen.add(m)
+            uniq.append(m)
+    if len(uniq) <= 1:
+        return uniq
+    now = time.time()
+    with _chat_model_stats_lock:
+        snapshot = {m: dict(_chat_model_stats.get(m, {})) for m in uniq}
+
+    def score(m: str):
+        st = snapshot.get(m) or {}
+        ok = int(st.get("ok", 0))
+        fail = int(st.get("fail", 0))
+        total = ok + fail
+        ema = float(st.get("ema_ms", 999999.0))
+        ts = float(st.get("ts", 0.0))
+        age_min = (now - ts) / 60.0 if ts else 9999.0
+        # Veri yoksa nötr kalsın; veri varsa başarı oranı ve EMA belirlesin.
+        if total == 0:
+            return (1, 0.0, 999999.0, age_min)
+        success_rate = ok / total
+        # Son 30 dk içindeki veriye güven; eskidikçe etkisini azalt.
+        recency_penalty = 0 if age_min <= 30 else min(age_min / 180.0, 1.0)
+        return (0, -success_rate + recency_penalty, ema, age_min)
+
+    return sorted(uniq, key=score)
 
 # Yalnizca NVIDIA modelleri listelenir (katalogdaki meta/, google/, deepseek/ vb. gizlenir).
 NVIDIA_MODEL_PREFIXES = ("nvidia/", "nemotron/", "nv-", "llama-3.1-nemotron", "nemoguard")
@@ -2080,6 +2133,35 @@ def _is_continuation_message(message: str) -> bool:
     return bool(_CONTINUATION_RE.match(message or ""))
 
 
+def _fast_intent_guess(message: str):
+    """LLM çağrısı yapmadan hızlı niyet tahmini. Emin değilse None döner."""
+    text = (message or "").strip().lower()
+    if not text:
+        return "chat"
+    # health
+    if len(text) < 80 and re.search(r"\b(sağlık|saglik|health check|erişiyor mu|erisiyor mu|servis.*ayakta|ping)\b", text):
+        return "health"
+    # models
+    if len(text) < 120 and re.search(r"\b(hangi model|model(ler|leri)?\s*(var|listesi|mevcut)|available models|list models|modeller)\b", text):
+        return "models"
+    # build - kesin sinyal varsa router'a gitme
+    if looks_like_project_build(message):
+        return "build"
+    # execute - kesin sinyal varsa router'a gitme; belirsizse None
+    exec_signals = re.search(
+        r"\b(düzelt|duzelt|fix|debug|refactor|test(leri)?\s*(çalıştır|calistir|run)|deploy|migration|migrate|"
+        r"dosya(yı|yi)?\s*(oku|sil|taşı|tasi|düzenle|duzenle)|komut(u)?\s*(çalıştır|calistir)|"
+        r"script\s*(yaz|çalıştır|calistir)|hata(yı|yi)?\s*(bul|düzelt|duzelt))\b",
+        text,
+    )
+    if exec_signals:
+        return "execute"
+    # Kısa/kavramsal sohbet - hızlı chat
+    if len(text) < 500:
+        return "chat"
+    return None
+
+
 def _task_display_text(task: dict) -> str:
     text = str(task.get("task") or "")
     marker = "Kullanıcı isteği:"
@@ -2151,6 +2233,15 @@ def _get_chat_conversation(request, user, project_id: str = None):
     return conv
 
 
+def _strip_ui_metadata(text: str) -> str:
+    """UI metadata (🤖 Model: ... | HTTP: ...) kalıntılarını metinden çıkarır."""
+    s = str(text or "")
+    s = re.sub(r"(?:\U0001F916\s*)?Model:[^\n]*?HTTP:\s*\d+\s*\|?\s*(?:\r?\n)*", "", s, flags=re.I)
+    s = re.sub(r"(?:\U0001F916\s*)?Model:[^\n]*(?:\r?\n)*", "", s, flags=re.I)
+    s = re.sub(r"(?:\r?\n)?\s*HTTP:\s*\d+\s*\|?\s*(?:\r?\n)*", "", s, flags=re.I)
+    return s.strip()
+
+
 def _chat_history_for_llm(conversation, limit: int = 10):
     """Son sohbet mesajlarini LLM mesaj formatinda dondur."""
     try:
@@ -2162,7 +2253,7 @@ def _chat_history_for_llm(conversation, limit: int = 10):
     for node in nodes:
         if node.role not in ("user", "assistant"):
             continue
-        content = str(node.content or "").strip()
+        content = _strip_ui_metadata(str(node.content or ""))
         if not content:
             continue
         messages.append({"role": node.role, "content": content[:1400]})
@@ -2177,7 +2268,7 @@ def _append_chat_message(conversation, role: str, content: str, model: str = "",
         return None
     try:
         last = conversation.nodes.order_by("-timestamp").first()
-        return ConversationManager.add_message(
+        result = ConversationManager.add_message(
             str(conversation.id),
             str(last.id) if last else None,
             role,
@@ -2185,6 +2276,19 @@ def _append_chat_message(conversation, role: str, content: str, model: str = "",
             model=model or "",
             meta_data=meta_data or None,
         )
+        if role == "assistant":
+            # İlk cevap gelince sohbete AI'nın anlattığı şeye göre isim ver.
+            try:
+                from .chat_titles import maybe_title_conversation
+                last_user = conversation.nodes.filter(role="user").order_by("-timestamp").first()
+                maybe_title_conversation(
+                    conversation,
+                    str(last_user.content or "")[:600] if last_user else "",
+                    content,
+                )
+            except Exception as exc:
+                logger.debug("sohbet başlığı otomatik atanamadı: %s", exc)
+        return result
     except Exception as exc:
         logger.debug("chat mesaji kaydedilemedi: %s", exc)
         return None
@@ -2200,6 +2304,130 @@ def _remember_conversation(conversation, **values) -> None:
         conversation.save()
     except Exception as exc:
         logger.debug("sohbet meta guncellenemedi: %s", exc)
+
+
+def _stream_chat_response(conversation, user_message, intent_model, saved_chat_attachments=None, req_id="", route="fast_path", history=None, models=None):
+    """Chat yanıtını SSE olarak stream eder - hızlı ilk token, model fallback destekli."""
+    import json as _json
+
+    def _sse(event, data):
+        return f"event: {event}\ndata: {_json.dumps(data, ensure_ascii=False)}\n\n"
+
+    def _fallbackable(exc):
+        status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+        msg = str(exc).lower()
+        return status in (404, 410, 429, 503) or any(x in msg for x in ["404", "410", "429", "503", "not found", "rate limit", "timeout", "connection", "unreachable"])
+
+    system_prompt = "Sen 'emog' adlı bir yapay zeka asistanısın. Kısa, net ve yardımcı cevap ver. Türkçe sorulara Türkçe cevap ver. Kimliğini yalnızca 'emog' olarak tanıml; kendini EMOG/Rodonsoft, NVIDIA veya üçüncü parti eğitim kaynağı olarak tanıtma. Kendini tanıtırken sadece 'emog' de."
+    history = list(history or [])
+    if history and history[-1].get("role") == "user" and str(history[-1].get("content", "")).strip() == str(user_message or "").strip():
+        history = history[:-1]
+    prompt_chars = len(system_prompt) + len(user_message or "") + sum(len(str(m.get("content",""))) for m in history[-6:])
+    model_chain = [m for m in (models or [intent_model]) if m]
+    if not model_chain:
+        model_chain = [intent_model]
+    model_chain = _order_chat_models_for_speed(model_chain)
+
+    def generate():
+        started = time.time()
+        tried_models = []
+        last_exc = None
+        for model_idx, model_name in enumerate(model_chain):
+            full_text = []
+            first_token_at = None
+            chunk_count = 0
+            tried_models.append(model_name)
+            model_started = time.time()
+            try:
+                yield _sse("meta", {
+                    "ok": True,
+                    "intent": "chat",
+                    "conversation_id": str(conversation.id) if conversation else None,
+                    "tried_models": tried_models[:],
+                })
+                stream = client.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        *history[-6:],
+                        {"role": "user", "content": user_message},
+                    ],
+                    temperature=0.7,
+                    max_tokens=2048,
+                    reasoning_effort="none",
+                    stream=True,
+                )
+                for chunk in stream:
+                    try:
+                        delta = chunk.choices[0].delta
+                        token = getattr(delta, "content", None) or ""
+                        if token:
+                            chunk_count += 1
+                            if first_token_at is None:
+                                first_token_at = time.time()
+                                logger.info(
+                                    "stream_chat req_id=%s route=%s model=%s ttft_ms=%s prompt_chars=%s tried_models=%s",
+                                    req_id, route, model_name, int((first_token_at - started) * 1000), prompt_chars, ",".join(tried_models),
+                                )
+                            full_text.append(token)
+                            yield _sse("token", {"token": token})
+                    except Exception:
+                        continue
+                reply = "".join(full_text).strip() or "Anlayamadım, lütfen tekrar eder misiniz?"
+                if conversation:
+                    try:
+                        _append_chat_message(conversation, "assistant", reply)
+                        _remember_conversation(conversation, last_intent="chat", last_topic=(user_message or "")[:1000])
+                    except Exception:
+                        pass
+                total_ms = int((time.time() - started) * 1000)
+                ttft_ms = int((first_token_at - started) * 1000) if first_token_at else -1
+                _record_chat_model_stat(model_name, (time.time() - model_started) * 1000, True)
+                logger.info(
+                    "stream_chat_done req_id=%s route=%s selected_model=%s tried_models=%s ttft_ms=%s total_ms=%s prompt_chars=%s chunk_count=%s reply_chars=%s",
+                    req_id, route, model_name, ",".join(tried_models), ttft_ms, total_ms, prompt_chars, chunk_count, len(reply),
+                )
+                yield _sse("done", {
+                    "ok": True,
+                    "intent": "chat",
+                    "reply": reply,
+                    "tried_models": tried_models[:],
+                    "attachments": saved_chat_attachments or [],
+                    "conversation_id": str(conversation.id) if conversation else None,
+                })
+                return
+            except Exception as exc:
+                last_exc = exc
+                total_ms = int((time.time() - started) * 1000)
+                _record_chat_model_stat(model_name, (time.time() - model_started) * 1000, False)
+                logger.warning(
+                    "stream_chat_model_error req_id=%s route=%s model=%s total_ms=%s prompt_chars=%s chunk_count=%s fallbackable=%s tried_models=%s err=%s",
+                    req_id, route, model_name, total_ms, prompt_chars, chunk_count, _fallbackable(exc), ",".join(tried_models), str(exc)[:200],
+                )
+                # Token akmaya basladiysa fallback guvenli degil; hata ver.
+                if chunk_count > 0 or not _fallbackable(exc) or model_idx == len(model_chain) - 1:
+                    logger.exception(
+                        "stream_chat_error req_id=%s route=%s selected_model=%s tried_models=%s total_ms=%s prompt_chars=%s chunk_count=%s",
+                        req_id, route, model_name, ",".join(tried_models), total_ms, prompt_chars, chunk_count,
+                    )
+                    yield _sse("error", {
+                        "ok": False,
+                        "error": "Model yanıt üretemedi.",
+                        "detail": str(exc)[:500],
+                        "tried_models": tried_models[:],
+                    })
+                    return
+                # fallback: sonraki model denenecek
+                continue
+        # Should not reach
+        err = str(last_exc)[:500] if last_exc else "unknown"
+        yield _sse("error", {"ok": False, "error": "Model yanıt üretemedi.", "detail": err, "tried_models": tried_models})
+
+    resp = StreamingHttpResponse(generate(), content_type="text/event-stream; charset=utf-8")
+    resp["Cache-Control"] = "no-cache, no-transform"
+    resp["X-Accel-Buffering"] = "no"
+    resp["Content-Encoding"] = "identity"
+    return resp
 
 
 @csrf_exempt
@@ -2499,32 +2727,81 @@ def assistant_message(request):
 
         # Devam edilecek basarisiz gorev yok: sohbet gecmisiyle normal akisa devam et.
 
-    system_prompt = """You are EMOG's intent router. Read the user's Turkish or English message and return ONLY valid JSON.
-Choose exactly one intent:
-- chat: the user wants an explanation, answer, brainstorming, or conversation, or suggestions (e.g. username ideas). Put a concise helpful answer in message.
-  Examples: "bana username öner", "kullanıcı adı öner", "isimime göre username öner",
-  "nasıl çalışır?", "hakkında bilgi ver".
-- build: the user asks for a COMPLETE NEW product/app/site/game/system/platform or creative content to be created.
-  Examples: "haber sitesi yap", "bana bir e-ticaret sitesi kur", "3d oyun yap",
-  "androidde çalışan bir forum sistemi yap", "sosyal medya uygulaması geliştir",
-  "yönetim paneli oluştur", "sağlık takip uygulaması yap", "bir SaaS platformu kur",
-  "bir şarkı sözü yaz", "şiir yaz", "kısa bir hikaye yaz", "senaryo hazırla",
-  "kullanıcı için bir logo tasarla".
-  Put the full request in task.
-- execute: the user asks EMOG to modify, fix, test, explain or run EXISTING code — a NARROW job
-  on an already existing project. Examples: "bu fonksiyonda hata var düzelt", "testleri çalıştır",
-  "bu dosyayı oku ve açıkla", "bir script yaz", "şu SQL'i yaz", "refactor et".
-  Put the complete task instruction in task.
-- health: the user asks to check whether the model service/OmniRoute is reachable.
-- models: the user asks which models are available.
+    # Hızlı yol: LLM intent router'ı mümkünse atla.
+    req_id = uuid.uuid4().hex[:12]
+    intent_model = getattr(settings, "NVIDIA_INTENT_MODEL", None) or getattr(settings, "OMNIROUTE_DEFAULT_MODEL", "auto/best-chat")
+    chat_fast_models = list(getattr(settings, "CHAT_FAST_MODELS", None) or []) or [getattr(settings, "CHAT_FAST_MODEL", None) or intent_model]
+    chat_fast_models = _order_chat_models_for_speed(chat_fast_models)
+    chat_fast_model = chat_fast_models[0]
+    fast_guess = _fast_intent_guess(message)
+    decision = None
+    logger.info("assistant_message req_id=%s route_guess=%s msg_chars=%s intent_model=%s chat_models=%s", req_id, fast_guess, len(message or ""), intent_model, ",".join(chat_fast_models))
+    if fast_guess == "health":
+        return omni_health(request)
+    if fast_guess == "models":
+        return omni_models(request)
+    if fast_guess == "chat":
+        chat_history = _chat_history_for_llm(conversation, limit=8)
+        if request.POST.get("stream") == "1":
+            return _stream_chat_response(conversation, message, chat_fast_model, saved_chat_attachments, req_id=req_id, route="fast_path", history=chat_history, models=chat_fast_models)
+        # Non-streaming fast chat (test/compat) - fallback zinciri ile
+        started = time.time()
+        tried_models = []
+        last_exc = None
+        system_prompt = "Sen 'emog' adlı bir yapay zeka asistanısın. Kısa, net ve yardımcı cevap ver. Türkçe sorulara Türkçe cevap ver. Kimliğini yalnızca 'emog' olarak tanıml; kendini EMOG/Rodonsoft, NVIDIA veya üçüncü parti eğitim kaynağı olarak tanıtma. Kendini tanıtırken sadece 'emog' de."
+        hist = list(chat_history or [])
+        if hist and hist[-1].get("role") == "user" and str(hist[-1].get("content", "")).strip() == str(message or "").strip():
+            hist = hist[:-1]
+        prompt_chars = len(system_prompt) + len(message or "") + sum(len(str(m.get('content',''))) for m in hist[-6:])
+        for idx, model_name in enumerate(chat_fast_models):
+            tried_models.append(model_name)
+            model_started = time.time()
+            try:
+                resp = llm_create_resilient(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        *hist[-6:],
+                        {"role": "user", "content": message},
+                    ],
+                    temperature=0.7,
+                    max_tokens=2048,
+                    reasoning_effort="none",
+                )
+                reply = (resp.choices[0].message.content or "").strip() or "Anlayamadım, lütfen tekrar eder misiniz?"
+                _append_chat_message(conversation, "assistant", reply)
+                _remember_conversation(conversation, last_intent="chat", last_topic=(message or "")[:1000])
+                _record_chat_model_stat(model_name, (time.time() - model_started) * 1000, True)
+                logger.info("fast_chat_done req_id=%s route=fast_path selected_model=%s tried_models=%s total_ms=%s prompt_chars=%s reply_chars=%s", req_id, model_name, ",".join(tried_models), int((time.time()-started)*1000), prompt_chars, len(reply))
+                return JsonResponse({"ok": True, "intent": "chat", "reply": reply, "tried_models": tried_models, "attachments": saved_chat_attachments or [], "conversation_id": str(conversation.id)})
+            except Exception as exc:
+                last_exc = exc
+                _record_chat_model_stat(model_name, (time.time() - model_started) * 1000, False)
+                status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+                msg = str(exc).lower()
+                fallbackable = status in (404, 410, 429, 503) or any(x in msg for x in ["404", "410", "429", "503", "not found", "rate limit", "timeout", "connection", "unreachable"])
+                logger.warning("fast_chat_model_error req_id=%s route=fast_path model=%s fallbackable=%s tried_models=%s err=%s", req_id, model_name, fallbackable, ",".join(tried_models), str(exc)[:200])
+                if not fallbackable or idx == len(chat_fast_models) - 1:
+                    logger.exception("fast_chat_error req_id=%s route=fast_path selected_model=%s tried_models=%s", req_id, model_name, ",".join(tried_models))
+                    return JsonResponse({"ok": False, "error": "Model yanıt üretemedi.", "detail": str(exc)[:500], "tried_models": tried_models}, status=502)
+                continue
+        return JsonResponse({"ok": False, "error": "Model yanıt üretemedi.", "detail": str(last_exc)[:500] if last_exc else "unknown", "tried_models": tried_models}, status=502)
+    if fast_guess == "build":
+        decision = {"intent": "build", "message": "", "task": message, "model": "", "priority": "medium"}
+    elif fast_guess == "execute":
+        decision = {"intent": "execute", "message": "", "task": message, "model": "", "priority": "medium"}
 
-Tie-breakers:
-- If the user wants a brand new product that did not exist before -> build.
-- If the user wants to change, fix, add a small feature to, or run something in an existing project -> execute.
-- If the user only asks "how do I make X" (a question) -> chat.
-Never execute code for a question that only asks for an explanation. Never invent a result.
-Priority must be one of low, medium, high, urgent. Use urgent only when the user explicitly says it is urgent or blocking.
-JSON shape: {"intent":"chat|execute|build|health|models","message":"...","task":"...","model":"","priority":"low|medium|high|urgent"}"""
+    system_prompt = """Classify the user message. Return ONLY valid JSON, nothing else.
+
+Intents: chat (conversation/answer), build (create new product/app), execute (fix/run existing code), health (check service), models (list models).
+
+JSON: {"intent":"chat|execute|build|health|models","message":"answer or empty","task":"task or empty","model":"","priority":"low|medium|high|urgent"}
+
+User: "naber" -> {"intent":"chat","message":"İyidir! Nasılsın?","task":"","model":"","priority":"low"}
+User: "haber sitesi yap" -> {"intent":"build","message":"","task":"haber sitesi yap","model":"","priority":"medium"}
+User: "bu fonksiyonu düzelt" -> {"intent":"execute","message":"","task":"bu fonksiyonu düzelt","model":"","priority":"medium"}
+
+Return ONLY JSON."""
 
     if latest_task:
         system_prompt += (
@@ -2540,36 +2817,33 @@ JSON shape: {"intent":"chat|execute|build|health|models","message":"...","task":
         "Sana verilen mesaj geçmişini bağlam olarak kullan. 'devam et', 'bunu', 'önceki', "
         "'az önce' gibi ifadeleri bu geçmişe göre yorumla; kullanıcıya bağlamı hatırladığını göster."
     )
-    # Hizli yoklama: ag engeli varsa bilgi olarak logla. Yoklama basarisiz olsa
-    # bile LLM cagrisini dene — HTTP katmaninda IP failover var ve gercek cagri
-    # bazi IP'ler engellenirken calisabilir; yalnizca gercek cagri da
-    # ag hatasi verirse o zaman hata dondur.
-    reachable, net_detail = provider_reachable(budget=4.0)
-    if not reachable:
-        logger.warning("assistant_message: NVIDIA yoklamasi basarisiz (%s); cagri yine de denenecek", net_detail)
-
+    net_detail = ""
     try:
         started = time.time()
-        intent_model = getattr(settings, "NVIDIA_INTENT_MODEL", None) or getattr(settings, "OMNIROUTE_DEFAULT_MODEL", "auto/best-chat")
-        decision = None
-        # Model bazen bos/gecersiz JSON dondurebilir; 3 kez dene.
-        for attempt in range(3):
-            response = llm_create_resilient(
-                model=intent_model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    *chat_history,
-                    {"role": "user", "content": message},
-                ],
-                temperature=0,
-                max_tokens=300,
-            )
-            content = response.choices[0].message.content or ""
-            decision = _parse_assistant_decision(content)
-            if decision:
-                break
-            logger.warning("assistant_message: gecersiz JSON (deneme %d): %r", attempt + 1, content[:200])
-        logger.info("assistant_message: intent yanit %.1fs (model: %s, decision: %s)", time.time() - started, intent_model, bool(decision))
+        content = ""
+        # Model bazen bos/gecersiz JSON dondurebilir; 2 kez dene.
+        if decision is None:
+            for attempt in range(2):
+                response = llm_create_resilient(
+                    model=intent_model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": message},
+                    ],
+                    temperature=0,
+                    max_tokens=8192,
+                    reasoning_effort="none",
+                )
+                content = response.choices[0].message.content or ""
+                decision = _parse_assistant_decision(content)
+                if decision:
+                    break
+                logger.warning("assistant_message: gecersiz JSON (deneme %d): %r", attempt + 1, content[:200])
+                if attempt < 1:
+                    time.sleep(0.3)
+            logger.info("assistant_message: intent yanit %.1fs (model: %s, decision: %s)", time.time() - started, intent_model, bool(decision))
+        else:
+            logger.info("assistant_message: fast-path intent=%s (model: %s)", decision.get("intent"), intent_model)
     except Exception as exc:
         logger.exception("assistant_message: intent router LLM call failed")
         omni_cfg = getattr(settings, "OMNIROUTE", {})
@@ -2628,9 +2902,22 @@ JSON shape: {"intent":"chat|execute|build|health|models","message":"...","task":
         )
 
     if decision is None:
+        # Intent router model cok kez denemesine ragmen gecerli JSON dondermedi.
+        # Fallback (sahte sohbet) yapmayip, kullaniciya gercegi soyleyen bir hata dondur.
+        # HTTP 502 degil, 200 OK ile ok:false doner: Cloudflare gibi proxy'ler
+        # 5xx u HTML hata sayfasi ile engelleyecegi icin frontend JSON'i okuyamaz.
+        logger.warning("assistant_message: intent router cok kez denemesine ragmen gecerli JSON dondurmedi")
         return JsonResponse(
-            {"ok": False, "error": "Model, isteğin niyetini geçerli biçimle belirleyemedi."},
-            status=502,
+            {
+                "ok": False,
+                "error": "Model, isteğin niyetini geçerli biçimle belirleyemedi. Lütfen tekrar deneyin.",
+                "code": "intent_undetermined",
+                "detail": (
+                    f"Son gelen cevap: {(content or '')[:300]}\n\n"
+                    "Model gosterdigi metni JSON cikaramadigi icin niyet tespiti basarisiz oldu. "
+                    "Lutfen mesajinizi baska bir ifade ile tekrar gonderin."
+                ),
+            }
         )
 
     # Guvenlik agi: niyet router "execute" dese bile ifade belirgin bir
@@ -2656,6 +2943,21 @@ JSON shape: {"intent":"chat|execute|build|health|models","message":"...","task":
             last_intent="chat",
             last_topic=message[:1000],
         )
+        if request.POST.get("stream") == "1":
+            def _sse(event, data):
+                return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+            def _gen():
+                yield _sse("meta", {"ok": True, "intent": "chat", "conversation_id": str(conversation.id)})
+                # Router zaten yanıtı üretti; chunk'layarak akıt
+                for i in range(0, len(reply), 60):
+                    yield _sse("token", {"token": reply[i:i+60]})
+                logger.info("router_chat_done req_id=%s route=intent_router model=%s reply_chars=%s", locals().get('req_id',''), intent_model, len(reply))
+                yield _sse("done", {"ok": True, "intent": "chat", "reply": reply, "attachments": saved_chat_attachments or [], "conversation_id": str(conversation.id)})
+            resp = StreamingHttpResponse(_gen(), content_type="text/event-stream; charset=utf-8")
+            resp["Cache-Control"] = "no-cache, no-transform"
+            resp["X-Accel-Buffering"] = "no"
+            resp["Content-Encoding"] = "identity"
+            return resp
         return JsonResponse(
             {
                 "ok": True,
@@ -2796,7 +3098,7 @@ def chat_history(request):
     for node in nodes:
         if node.role not in ("user", "assistant"):
             continue
-        content = str(node.content or "").strip()
+        content = _strip_ui_metadata(str(node.content or "")) if node.role == "assistant" else str(node.content or "").strip()
         if not content:
             continue
         try:
@@ -2904,8 +3206,146 @@ def chat_history(request):
     return JsonResponse({
         "ok": True,
         "conversation_id": str(conversation.id),
+        "title": conversation.title,
         "messages": messages,
         "runs": runs,
+    })
+
+
+def chat_queue_status(request):
+    """Kullanici icin sohbet gorev kuyrugu durumu (bekleyen sayi, duraklama vb.)."""
+    from agent_app.permissions import current_user
+    user = current_user(request)
+    user_id = str(user.id) if user else None
+    project_id = request.session.get("current_project_id")
+
+    paused = is_user_paused(user_id) if user_id else False
+    count = 0
+    items = []
+    with TASK_QUEUE_LOCK:
+        if project_id and project_id in TASK_QUEUES and user_id in TASK_QUEUES[project_id]:
+            user_queue = TASK_QUEUES[project_id][user_id]
+        else:
+            user_queue = []
+        count = len(user_queue)
+        items = [
+            {
+                "run_id": item.get("run_id"),
+                "title": item.get("task"),
+                "priority": item.get("priority", "medium"),
+                "enqueued_at": item.get("enqueued_at"),
+            }
+            for item in user_queue
+        ]
+    return JsonResponse({
+        "ok": True,
+        "paused": paused,
+        "count": count,
+        "queue": items,
+    })
+
+
+def chat_queue_next(request):
+    """Kuyrugun siradaki gorevini dondurur (cikarmadan/peek)."""
+    from agent_app.permissions import current_user
+    user = current_user(request)
+    user_id = str(user.id) if user else None
+    project_id = request.session.get("current_project_id")
+
+    with TASK_QUEUE_LOCK:
+        if project_id and project_id in TASK_QUEUES and user_id in TASK_QUEUES[project_id]:
+            user_queue = TASK_QUEUES[project_id][user_id]
+        else:
+            user_queue = []
+        item = user_queue[0] if user_queue else None
+        payload = None
+        if item:
+            payload = {
+                "run_id": item.get("run_id"),
+                "title": item.get("task"),
+                "task": item.get("task"),
+                "model": item.get("model"),
+                "priority": item.get("priority", "medium"),
+                "enqueued_at": item.get("enqueued_at"),
+                "project_id": item.get("project_id"),
+            }
+    return JsonResponse({"ok": True, "next": payload})
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def chat_new(request):
+    """Yeni bir sohbet konusumu acar (onceki sohbeti oturumdan ayirir)."""
+    from agent_app.permissions import current_user
+    user = current_user(request)
+    if not user:
+        return JsonResponse({"ok": False, "error": "Authentication required"}, status=401)
+
+    # Onceki sohbet oturumunu birak, yeni bir tane olustur.
+    request.session.pop("chat_conversation_id", None)
+    request.session.modified = True
+
+    project_id = (
+        request.session.get("current_project_id")
+        or request.session.get("current_project_guid")
+    )
+    meta = {"project_id": project_id} if project_id else {}
+    conv = Conversation.objects.create(app_user=user, title="Yeni Sohbet", meta_data=meta)
+    request.session["chat_conversation_id"] = str(conv.id)
+    request.session.modified = True
+
+    # GET isteği ise chat sayfasına yönlendir
+    if request.method == "GET":
+        return redirect("/chat/")
+
+    return JsonResponse({
+        "ok": True,
+        "conversation_id": str(conv.id),
+        "title": conv.title,
+    })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def create_project_from_chat(request):
+    """Sohbetten proje olusturur: conversation'in ilk kullanici mesajini baslik olarak kullanir."""
+    from agent_app.permissions import current_user
+    user = current_user(request)
+    if not user:
+        return JsonResponse({"ok": False, "error": "Authentication required"}, status=401)
+
+    conv_id = request.POST.get("conversation_id") or request.session.get("chat_conversation_id")
+    conv = None
+    if conv_id:
+        try:
+            conv = Conversation.objects.get(id=conv_id, app_user=user)
+        except Exception:
+            conv = None
+
+    # Ilk kullanici mesajini baslik olarak kullan
+    title = "Yeni Proje"
+    if conv:
+        try:
+            first_user_node = conv.nodes.filter(role="user").order_by("timestamp").first()
+            if first_user_node and first_user_node.content:
+                title = str(first_user_node.content)[:80]
+        except Exception:
+            pass
+
+    user_id = str(user.id)
+    created = project_store.create_project(user_id, task_text=title, status="ready")
+    project_id = created["id"]
+
+    # Session'a proje id'sini kaydet
+    request.session["current_project_id"] = project_id
+    request.session["current_project_guid"] = project_id
+    request.session.modified = True
+
+    return JsonResponse({
+        "ok": True,
+        "project_id": project_id,
+        "name": created.get("name", title),
+        "redirect_url": f"/projects/?project={project_id}",
     })
 
 

@@ -50,6 +50,28 @@ CSRF_PROTECTED_PREFIXES = (
 
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS", "TRACE")
 
+# Tarayıcı ikon/manifest isteklerini Client-Hints başlıkları olmadan yapar;
+# parmak izi farklı çıkar ve yanlışlıkla token ailesi iptal edilir. Bunlar
+# oturum güvenliği açısından anlamlı istekler değildir.
+BINDING_EXEMPT_PATHS = (
+    "/favicon.ico",
+    "/apple-touch-icon.png",
+    "/apple-touch-icon-precomposed.png",
+    "/manifest.json",
+    "/robots.txt",
+)
+
+# Giriş/kayıt/çıkış: eski, iptal edilmiş emog_at çerezi kalmış olabilir.
+# Bu yollar yeni oturum kurduğu için token binding'i uygulanmaz; aksi halde
+# kullanıcı giriş yapamaz (revoked token yüzünden 401 döner).
+AUTH_ENTRY_PATHS = (
+    "/auth/login/",
+    "/auth/login/api/",
+    "/auth/register/",
+    "/auth/register/api/",
+    "/auth/logout/",
+)
+
 # CSRF cookie'si henuz olmayabilen yollar (kimlik dogrulamanin kendisi).
 # Saldirgan kurbanin tarayicisinda oturum acamaz; ayrica SameSite=Lax
 # korumasi uygulanir. Cookie varsa yine de dogrulanir.
@@ -71,7 +93,11 @@ class RequestBindingMiddleware(MiddlewareMixin):
         )
         from agent_app.tokens import decode_access_token, read_tokens
 
-        if request.path.startswith(("/static/", "/media/")):
+        if (
+            request.path.startswith(("/static/", "/media/"))
+            or request.path in BINDING_EXEMPT_PATHS
+            or request.path in AUTH_ENTRY_PATHS
+        ):
             return None
 
         access, _ = read_tokens(request)
@@ -125,3 +151,13 @@ class RequestBindingMiddleware(MiddlewareMixin):
                 )
 
         return None
+
+    def process_response(self, request, response):
+        """Eksik CSRF çerezini oturum açık kullanıcıda kendiliğinden yeniler."""
+        user = getattr(request, "user", None)
+        if user and getattr(user, "is_authenticated", False):
+            from agent_app.binding import CSRF_COOKIE, set_csrf_cookie
+
+            if not request.COOKIES.get(CSRF_COOKIE):
+                set_csrf_cookie(response)
+        return response

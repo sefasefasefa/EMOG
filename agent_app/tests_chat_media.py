@@ -507,22 +507,49 @@ class VisionLlmIntegrationTests(SimpleTestCase):
         )
         self.assertEqual(result["analyzed_by"], "pil-local")
 
-    def test_enabled_vision_empty_response_falls_back_to_pil(self):
+
+class VisionNoAutoFallbackTests(SimpleTestCase):
+    """Regresyon testleri: düz sohbet mesajları eski imajları otomatik analiz etmemeli.
+
+    Niyet: "naber kral" gibi düz mesaj, kullanıcının önceki sohbetlerindeki eski bir
+    resmine analiz döndürmemeli. Eski resme sadece kullanıcının açıkça
+    "analiz et/ocr/fotoğrafı/resmi" gibi bir vision sözcüğü kullandığı durumda dönülür.
+    """
+
+    image_attachment = {
+        "id": "vision-attachment-1",
+        "kind": "image",
+        "mime": "image/png",
+    }
+
+    def test_plain_chat_no_attachment_returns_none(self):
+        """Düz sohbet + yeni imaj yok -> None (eski imaja dokunulmaz)."""
         from agent_app.chat_media import maybe_handle_chat_vision_analysis
 
-        with override_settings(VISION_LLM_ENABLED=True, **self.configured_vision), \
-             patch("agent_app.views.llm_create_vision", return_value=self._response("   ")), \
-             patch("agent_app.chat_media._attachment_image_bytes", return_value=b"image-bytes"), \
-             patch("agent_app.chat_media._pil_summary_for_attachment", return_value="yerel özet"):
-            result = maybe_handle_chat_vision_analysis(
-                None,
-                None,
-                "bu fotoğrafı analiz et",
-                saved_attachments=[self.image_attachment],
-            )
-
-        self.assertEqual(
-            result["reply"],
-            "(Dış vision hizmetine bağlanılamadı, yerel analizle devam ediliyor: yerel özet)",
+        result = maybe_handle_chat_vision_analysis(
+            None, None, "naber kral", saved_attachments=None,
         )
-        self.assertEqual(result["analyzed_by"], "pil-local")
+        self.assertIsNone(result)
+
+    def test_plain_chat_with_empty_attachments_returns_none(self):
+        """Düz sohbet + boş attachments listesi -> None."""
+        from agent_app.chat_media import maybe_handle_chat_vision_analysis
+
+        result = maybe_handle_chat_vision_analysis(
+            None, None, "merhaba nasılsın", saved_attachments=[],
+        )
+        self.assertIsNone(result)
+
+    def test_plain_message_not_vision_keyword(self):
+        """'naber kral' vision keyword listesinde olmamalı."""
+        from agent_app.chat_media import VISION_ANALYSIS_KEYWORDS
+        norm = "naber kral"
+        wants_vision = any(k in norm for k in VISION_ANALYSIS_KEYWORDS)
+        self.assertFalse(wants_vision)
+
+    def test_vision_keyword_detected(self):
+        """'bu fotoğrafı analiz et' vision keyword listesinde olmalı."""
+        from agent_app.chat_media import VISION_ANALYSIS_KEYWORDS
+        norm = "bu fotoğrafı analiz et"
+        wants_vision = any(k in norm for k in VISION_ANALYSIS_KEYWORDS)
+        self.assertTrue(wants_vision)

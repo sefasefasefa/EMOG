@@ -34,8 +34,12 @@
   .wa-code-box { display:none; margin-top:14px; padding:14px; border:1px solid var(--accent-border); border-radius:var(--radius-md); background:var(--accent-bg); }
   .wa-code { font-size:1.8rem; letter-spacing:.18em; font-weight:800; color:var(--accent); font-family:var(--font-mono); }
   .wa-code-hint { color:var(--fg-muted); font-size:.78rem; line-height:1.5; margin-top:6px; }
+  .wa-code-progress { color:var(--warning); font-size:.78rem; line-height:1.5; margin-top:8px; }
   .wa-remote-note { margin-top:16px; color:var(--fg-muted); font-size:.78rem; line-height:1.5; }
   .wa-error { color:var(--error); font-size:.82rem; margin-top:10px; min-height:1.2em; }
+  .wa-debug-list { max-height:220px; overflow:auto; font-family:var(--font-mono); font-size:.72rem; line-height:1.5; background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:8px; }
+  .wa-debug-row { padding:3px 0; border-bottom:1px solid var(--border); word-break:break-word; }
+  .wa-debug-row.error { color:var(--error); }
 </style>
 {% endblock %}
 
@@ -73,6 +77,12 @@
         <button id="wa-disconnect" class="btn btn-ghost" style="display:none;">Bağlantıyı Kes</button>
       </div>
       <div id="wa-error" class="wa-error"></div>
+      <div style="margin-top:10px;">
+        <button id="wa-debug-toggle" class="btn btn-ghost btn-sm" type="button">Tanılama loglarını göster</button>
+        <div id="wa-debug-panel" style="display:none;margin-top:8px;">
+          <div id="wa-debug-list" class="wa-debug-list">Henüz log yok.</div>
+        </div>
+      </div>
     </section>
 
     <aside style="display:flex;flex-direction:column;gap:16px;">
@@ -93,6 +103,8 @@
             <button id="wa-copy-code" class="btn btn-ghost btn-sm" type="button" style="display:none;">Kopyala</button>
           </div>
           <div class="wa-code-hint">Telefonunda WhatsApp → Ayarlar → Bağlı Cihazlar → Cihaz Bağla → Telefon numarasıyla bağlan yolunu aç ve bu kodu gir.</div>
+          <div id="wa-pair-progress" class="wa-code-progress" style="display:none;"></div>
+          <div id="wa-pair-countdown" class="wa-code-hint" style="display:none;"></div>
         </div>
       </section>
 
@@ -127,7 +139,47 @@
   const lostNotice = document.getElementById('wa-lost-notice');
   const countryCodeInput = document.getElementById('wa-country-code');
   const phoneInput = document.getElementById('wa-phone');
+  const progressEl = document.getElementById('wa-pair-progress');
+  const countdownEl = document.getElementById('wa-pair-countdown');
   let pollTimer = null;
+  const POLL_MS = 2000;
+  const REQUEST_TIMEOUT_MS = 25000;
+
+  function stopPolling() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = null;
+  }
+
+  function startPolling() {
+    if (pollTimer) return;
+    pollTimer = setInterval(poll, POLL_MS);
+  }
+
+  async function loadDiagnostics() {
+    const list = document.getElementById('wa-debug-list');
+    try {
+      const response = await fetch('/api/whatsapp/diagnostics/', { credentials: 'include' });
+      const data = await readJson(response);
+      if (!response.ok || !Array.isArray(data.events)) {
+        list.textContent = data.error || 'Log alınamadı.';
+        return;
+      }
+      if (!data.events.length) {
+        list.textContent = 'Henüz log yok.';
+        return;
+      }
+      list.innerHTML = '';
+      for (const ev of data.events.slice().reverse()) {
+        const row = document.createElement('div');
+        row.className = 'wa-debug-row' + (ev.level === 'error' || ev.level === 'warn' ? ' error' : '');
+        row.textContent = ev.at + ' · ' + ev.step + ' · ' + JSON.stringify(ev.detail || {});
+        list.appendChild(row);
+      }
+      document.getElementById('wa-debug-panel').style.display = 'block';
+    } catch (e) {
+      list.textContent = 'Log alınamadı.';
+    }
+  }
 
   async function readJson(response) {
     const text = await response.text();
@@ -162,10 +214,59 @@
 
   const labels = {
     connected: 'Bağlı', initializing: 'Başlatılıyor...', qr_ready: 'QR hazır',
-    pairing_code: 'Kod bekleniyor', authenticated: 'Doğrulanıyor...',
+    pairing_code: 'Kod bekleniyor', pairing_retry: 'Yeniden deneniyor...',
+    pairing_failed: 'Kod alınamadı', authenticated: 'Doğrulanıyor...',
     disconnected: 'Bağlantı kesildi', auth_failed: 'Doğrulama başarısız',
-    not_initialized: 'Başlatılmadı'
+    'wa-expired': 'Kodun süresi doldu', not_initialized: 'Başlatılmadı'
   };
+
+  /** Pairing kodunu, yeniden deneme sayacını ve kalan süreyi gösterir. */
+  function updatePairingInfo(data) {
+    if (data.status === 'pairing_failed') {
+      errorEl.textContent = data.pairingError || 'Kod alınamadı. Lütfen tekrar dene.';
+      codeBox.style.display = 'none';
+      copyBtn.style.display = 'none';
+      progressEl.style.display = 'none';
+      countdownEl.style.display = 'none';
+      stopPolling();
+      loadDiagnostics();
+      return false;
+    }
+    if (data.retryAttempt && data.nextRetryAt) {
+      const seconds = Math.max(0, Math.ceil((Number(data.nextRetryAt) - Date.now()) / 1000));
+      progressEl.textContent = data.retryAttempt
+        + '. deneme başarısız oldu; ' + seconds + ' saniye içinde yeniden deneniyor...';
+      progressEl.style.display = 'block';
+      countdownEl.style.display = 'none';
+      codeEl.textContent = '--------';
+      codeBox.style.display = 'none';
+      copyBtn.style.display = 'none';
+      return true;
+    }
+    if (data.pairingCode) {
+      codeEl.textContent = data.pairingCode;
+      codeBox.style.display = 'block';
+      copyBtn.style.display = 'inline-flex';
+      progressEl.style.display = 'none';
+      if (data.deadlineAt) {
+        const seconds = Math.max(0, Math.ceil((Number(data.deadlineAt) - Date.now()) / 1000));
+        if (seconds <= 0) {
+          errorEl.textContent = 'Kodun süresi doldu, tekrar dene.';
+          codeEl.textContent = '--------';
+          codeBox.style.display = 'none';
+          copyBtn.style.display = 'none';
+          countdownEl.style.display = 'none';
+          stopPolling();
+          return false;
+        }
+        countdownEl.textContent = 'Kodun geçerliliği: ' + seconds + ' saniye';
+        countdownEl.style.display = 'block';
+      } else {
+        countdownEl.style.display = 'none';
+      }
+    }
+    return true;
+  }
 
   function setStatus(data) {
     const status = data.status || 'not_initialized';
@@ -210,8 +311,10 @@
     }
   }
 
-  async function loadQR() {
-    const response = await fetch('/api/whatsapp/qr/', { credentials: 'include' });
+  async function loadQR(refresh = false) {
+    const response = await fetch(
+      '/api/whatsapp/qr/' + (refresh ? '?refresh=1' : ''), { credentials: 'include' }
+    );
     const data = await readJson(response);
     if (!response.ok || !data.qr) return;
     qrImage.src = String(data.qr).startsWith('data:')
@@ -228,16 +331,12 @@
       if (!response.ok) return;
       setStatus(data);
       if (data.connected) {
-        if (pollTimer) clearInterval(pollTimer);
+        stopPolling();
         window.location.replace('/whatsapp/');
         return;
       }
       if (data.hasQr) await loadQR();
-      if (data.pairingCode) {
-        codeEl.textContent = data.pairingCode;
-        codeBox.style.display = 'block';
-        copyBtn.style.display = 'inline-flex';
-      }
+      if (!updatePairingInfo(data)) return;
     } catch (e) {
       // Servis geçici olarak kapalı olabilir.
     }
@@ -256,8 +355,8 @@
         return;
       }
       await poll();
-      if (pollTimer) clearInterval(pollTimer);
-      pollTimer = setInterval(poll, 2000);
+      stopPolling();
+      startPolling();
     } catch (e) {
       errorEl.textContent = 'Sunucuya ulaşılamıyor. Django ve WhatsApp servisinin çalıştığını kontrol et.';
     }
@@ -275,16 +374,29 @@
     const old = button.textContent;
     button.disabled = true;
     button.textContent = 'Kod alınıyor...';
+    const controller = new AbortController();
+    const requestTimer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
       const response = await fetch('/api/whatsapp/pair/', {
         method: 'POST', credentials: 'include',
         headers: {'Content-Type': 'application/json'},
+        signal: controller.signal,
         body: JSON.stringify({
           phone: phone,
           country_code: String(countryCodeInput.value || '+90').trim() || '+90',
         }),
       });
       const data = await readJson(response);
+      if (data.retrying) {
+        errorEl.textContent = 'Kod alınamadı; ' + data.attempt
+          + '. denemeden sonra otomatik yeniden denenecek.';
+        codeEl.textContent = '--------';
+        codeBox.style.display = 'none';
+        copyBtn.style.display = 'none';
+        countdownEl.style.display = 'none';
+        startPolling();
+        return;
+      }
       if (!response.ok || data.success === false) {
         errorEl.textContent = data.error || 'Kod alınamadı.';
         return;
@@ -293,11 +405,19 @@
         codeEl.textContent = data.code;
         codeBox.style.display = 'block';
         copyBtn.style.display = 'inline-flex';
-        if (!pollTimer) pollTimer = setInterval(poll, 2000);
+        if (data.deadlineAt) {
+          countdownEl.textContent = 'Kodun geçerliliği: '
+            + Math.max(0, Math.ceil((Number(data.deadlineAt) - Date.now()) / 1000)) + ' saniye';
+          countdownEl.style.display = 'block';
+        }
+        startPolling();
       }
     } catch (e) {
-      errorEl.textContent = 'Sunucuya ulaşılamıyor. Django ve WhatsApp servisinin çalıştığını kontrol et.';
+      errorEl.textContent = e && e.name === 'AbortError'
+        ? 'İstek zaman aşımına uğradı (25 sn). Lütfen tekrar dene.'
+        : 'Sunucuya ulaşılamıyor. Django ve WhatsApp servisinin çalıştığını kontrol et.';
     } finally {
+      clearTimeout(requestTimer);
       button.disabled = false;
       button.textContent = old;
     }
@@ -325,8 +445,14 @@
     }
   });
 
+  document.getElementById('wa-debug-toggle').addEventListener('click', () => {
+    const panel = document.getElementById('wa-debug-panel');
+    const open = panel.style.display === 'none';
+    panel.style.display = open ? 'block' : 'none';
+    if (open) loadDiagnostics();
+  });
   document.getElementById('wa-start-qr').addEventListener('click', startQR);
-  document.getElementById('wa-refresh-qr').addEventListener('click', loadQR);
+  document.getElementById('wa-refresh-qr').addEventListener('click', () => loadQR(true));
   document.getElementById('wa-pair-form').addEventListener('submit', getPairingCode);
   countryCodeInput.addEventListener('blur', () => {
     const digits = String(countryCodeInput.value || '').replace(/\D/g, '');
@@ -339,9 +465,12 @@
   });
 
   poll();
-  if (['initializing', 'qr_ready', 'pairing_code'].includes(page.dataset.status)) {
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(poll, 2000);
+  if (['pairing_retry', 'pairing_failed', 'auth_failed'].includes(page.dataset.status)) {
+    loadDiagnostics();
+  }
+  if (['initializing', 'qr_ready', 'pairing_code', 'pairing_retry'].includes(page.dataset.status)) {
+    stopPolling();
+    startPolling();
   }
 })();
 </script>

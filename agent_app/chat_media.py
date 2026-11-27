@@ -275,6 +275,26 @@ def is_3d_attachment(att: dict | ChatAttachment | None) -> bool:
     return False
 
 
+# Kullanicinin acikca gorsel (resim/foto) analizi istedigini bildiren sozcukler.
+# Bu liste, maybe_handle_chat_vision_analysis'da "eski imaja geri donme" kararin
+# arkaplaninda kullanilir. Duz sohbet mesajlari (orn. "naber kral") bu listede
+# olmamalidir; aksi halde eski bir fotografin analizi yanlislikla sohbet cevabi
+# olarak donderebilirdi.
+VISION_ANALYSIS_KEYWORDS = (
+    # Turkiyece
+    "analiz", "analiz et", "gorsel analiz", "foto analizi", "resim analizi",
+    "fotografi", "fotoğraf", "fotoğrafı", "resmi", "gorseli", "görseli",
+    "imaji", "imajı", "goruntu", "görüntü", "nesne", "nesneleri",
+    "metni oku", "yaziyi oku", "yazıyı oku", "ocr", "metin cikar", "metin çıkarı",
+    "ne iceriyor", "ne içeriyor", "bu ne", "bu nedir", "bak bu", "buna bak",
+    "bu foto", "bu resim", "bu gorsel", "bu görsel", "bu imaj", "bu imajı",
+    # Ingilizce
+    "analyze", "image analysis", "photo", "picture", "image", "picture of",
+    "look at this", "what is in this", "what's in this", "text in image",
+    "ocr this", "read this image", "describe this image",
+)
+
+
 def _norm_text(value: str) -> str:
     value = str(value or "").strip().lower()
     # basic Turkish fold for matching
@@ -2052,7 +2072,7 @@ def maybe_handle_chat_vision_analysis(conversation, user, message: str, saved_at
         return None
     # Kullanici sadece fotoğraf paylaşmış olabilir, analiz istemiş olmayabilir.
     # Analiz istemiyorsa sessiz kal ve normal akışa devam et.
-    if not any(k in norm for k in ("analiz", "incele", "tara", "ne gore", "bak")):
+    if not any(k in norm for k in VISION_ANALYSIS_KEYWORDS):
         return None
 
     # External vision API disabled by default: serve local PIL analysis only

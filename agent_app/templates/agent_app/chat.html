@@ -1,6 +1,7 @@
 {% extends "agent_app/base.html" %}
 
 {% block head %}
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
 <style>
   /* ===== Full-height layout for chat page ===== */
   .wrap {
@@ -185,6 +186,25 @@
   .bubble-time { font-size: 9px; color: var(--fg-subtle); margin-top: 2px; text-align: right; }
   .bubble.error .bubble-text { color: var(--error); }
   .bubble.typing .bubble-text { display: flex; gap: 4px; }
+
+  /* ===== AI yanıt embed kartı ===== */
+  .bubble.ai .bubble-content {
+    background: linear-gradient(135deg, var(--card) 0%, var(--bg-elev) 100%);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 12px;
+    padding: 10px 14px 8px;
+    box-shadow: 0 2px 10px rgba(0,0,0,.16);
+  }
+  .bubble.ai.error .bubble-content { border-left-color: var(--error); }
+  .ai-embed-head { display:flex; align-items:center; gap:7px; margin:0 0 7px; font-size:10px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); }
+  .ai-embed-head .embed-dot { width:6px; height:6px; border-radius:50%; background:var(--accent); box-shadow:0 0 0 3px var(--accent-bg); flex-shrink:0; }
+  .ai-embed-head .embed-name { color:var(--fg); font-size:11px; }
+  .ai-embed-head .embed-label { color:var(--fg-subtle); font-weight:600; }
+  .bubble.ai .bubble-text { line-height:1.65; }
+  .katex { font-size:1.08em; }
+  .katex-display { margin:.6em 0; padding:.5em; overflow-x:auto; overflow-y:hidden; background:var(--bg); border:1px solid var(--border); border-radius:8px; }
+  .bubble.ai .bubble-text .katex { color:var(--fg); }
   .bubble.typing .bubble-text span { width: 6px; height: 6px; background: var(--border); border-radius: 50%; animation: bounce 1.4s infinite ease-in-out; }
   .bubble.typing .bubble-text span:nth-child(2) { animation-delay: 0.16s; }
   .bubble.typing .bubble-text span:nth-child(3) { animation-delay: 0.32s; }
@@ -626,6 +646,7 @@
   .integration-status { font-size: 11px; color: var(--fg-muted); }
   .integration-status.connected { color: var(--success); }
   .integration-desc { font-size: 12px; color: var(--fg-muted); margin-bottom: 12px; }
+  #whatsapp-recipient[readonly] { opacity: .85; cursor: default; }
   .integration-actions { display: flex; gap: 8px; flex-wrap: wrap; }
   .integration-actions .btn { font-size: 12px; padding: 8px 14px; height: 36px; }
 
@@ -869,25 +890,14 @@
 <div class="wrap" data-provider="{{ provider|default:'nvidia' }}" data-authenticated="true">
   <meta name="csrf-token" content="{{ csrf_token }}">
   {{ active_project|json_script:"active-project-data" }}
-  {% if active_project %}
-  <div id="active-project-bar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;margin-bottom:.75rem;background:var(--card);border:1px solid var(--border);border-radius:10px;font-size:13px;">
-    <a href="/projects/" style="color:var(--accent);text-decoration:none;font-weight:600;">Projeler</a>
-    <span style="color:var(--fg-subtle);">/</span>
-    <strong id="active-project-name">{{ active_project.name }}</strong>
-    <span id="active-project-status" class="badge badge-neutral">{{ active_project.status }}</span>
-    <a href="/chat/" style="margin-left:auto;color:var(--fg-muted);text-decoration:none;">Yeni sohbet</a>
-  </div>
-  {% endif %}
   <header class="page-header" style="margin-bottom:1rem;">
     <div style="display:flex;flex-direction:column;align-items:stretch;gap:0.75rem;">
-      <div style="display:flex;align-items:center;gap:1rem;">
-        <a href="/" class="btn btn-ghost" aria-label="Back to menu" style="padding:10px;border-radius:10px;display:flex;align-items:center;justify-content:center;" title="Back to menu">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
-        </a>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;">
         <div>
           <h1 style="font-size:1.6rem;font-weight:700;margin:0;">Chat</h1>
           <p style="color:var(--fg-muted);margin:.25rem 0 0;">AI Assistant — Write, test, and debug code</p>
         </div>
+        <a href="/chat/new/" class="btn btn-primary">Yeni Sohbet</a>
       </div>
       <nav id="panel-tabs" class="panel-tabs" role="tablist" aria-label="Panel selection" style="display:flex;gap:6px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius-lg);padding:6px;">
         {% if "chat" in EMOG_FEATURES %}
@@ -915,17 +925,15 @@
           <span>Tools</span>
         </button>
         {% endif %}
+        <button class="panel-tab" role="tab" aria-selected="false" aria-controls="panel-studio" data-panel="studio" style="flex:1;min-width:0;padding:10px 16px;font-size:14px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:8px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius-md);color:var(--fg-muted);transition:all 150ms ease;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"></polygon><rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect></svg>
+          <span>Studio</span>
+        </button>
       </nav>
     </div>
   </header>
 
-  <div id="onboarding-banner" class="onboarding-banner" style="display:none;">
-    <div class="icon">💡</div>
-    <div class="content">
-      <h4>New to EMOG?</h4>
-      <p>Type a coding task like <code style="background:var(--bg);padding:2px 6px;border-radius:4px;font-size:11px;">"Create a REST API with FastAPI"</code> and press Enter. EMOG will write, test, and iterate until it works.</p>
-    </div>
-  </div>
+
 
   <div class="panels-container">
     <!-- CHAT PANEL -->
@@ -959,6 +967,7 @@
           <input type="file" id="chat-attach-input" multiple accept="image/*,video/*,audio/*,.txt,.md,.csv,.json,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.glb,.gltf,.obj,.fbx,.stl,.zip" hidden>
           <div class="input-actions">
             <button type="button" id="chat-attach-btn" class="btn btn-ghost chat-attach-btn" aria-label="Dosya ekle" title="Dosya ekle">📎</button>
+            <button type="button" id="chat-search-btn" class="btn btn-ghost chat-search-btn" aria-label="Deep Search" title="Deep Search (#deepsearch)"><svg stroke="currentColor" fill="none" stroke-width="2" viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" height="1em" width="1em" xmlns="http://www.w3.org/2000/svg"><path d="M14 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"></path><path d="M4 6l8 0"></path><path d="M16 6l4 0"></path><path d="M8 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"></path><path d="M4 12l2 0"></path><path d="M10 12l10 0"></path><path d="M17 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"></path><path d="M4 18l11 0"></path><path d="M19 18l1 0"></path></svg></button>
           </div>
           <div style="flex:1;min-width:0;">
             <textarea id="chat-input" class="form-textarea" rows="2" placeholder="Mesaj yaz veya dosya ekle..." aria-label="Chat message"></textarea>
@@ -1016,7 +1025,7 @@
             </div>
             <p class="integration-desc">Bu projenin görev raporlarını WhatsApp üzerinden al.</p>
             <div id="whatsapp-project-config" style="display:none;flex-direction:column;gap:8px;margin-bottom:10px;">
-              <input type="tel" id="whatsapp-recipient" class="form-input" placeholder="Alıcı numara: +90 5xx xxx xx xx" autocomplete="tel">
+              <input type="tel" id="whatsapp-recipient" class="form-input" placeholder="Alıcı numara: +90 5xx xxx xx xx" autocomplete="tel" readonly title="Düzenlemek için Düzenle butonuna bas">
               <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--fg-muted);cursor:pointer;">
                 <input type="checkbox" id="whatsapp-enabled" style="accent-color:var(--accent);">
                 Görev raporlarını WhatsApp'a gönder
@@ -1031,9 +1040,9 @@
               </label>
             </div>
             <div class="integration-actions">
-              <button id="whatsapp-save" class="btn btn-secondary btn-sm">Kaydet</button>
+              <a id="whatsapp-edit" href="/whatsapp/" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">✏️ WP'de Düzenle</a>
               <button id="whatsapp-test" class="btn btn-ghost btn-sm">Test Mesajı</button>
-              <a id="whatsapp-open" href="/whatsapp/" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">WhatsApp'ı Bağla</a>
+              <a id="whatsapp-open" href="/whatsapp/connect/" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">WP Bağla</a>
             </div>
           </div>
 
@@ -1117,23 +1126,7 @@
           </div>
 
           <!-- WhatsApp eski kart kaldırıldı: proje bazlı kart GitHub'ın altında. -->
-
-
-          <!-- Docker -->
-          <div class="integration-card" data-integration="docker">
-            <div class="integration-header">
-              <div class="integration-icon docker">🐳</div>
-              <div class="integration-info">
-                <div class="integration-title">Docker</div>
-                <div id="docker-status" class="integration-status connected">Available</div>
-              </div>
-            </div>
-            <p class="integration-desc">Build images, run containers, manage deployments.</p>
-            <div class="integration-actions">
-              <button id="docker-build" class="btn btn-secondary btn-sm">Build Image</button>
-              <button id="docker-run" class="btn btn-ghost btn-sm">Run Container</button>
-            </div>
-          </div>
+        
         </div>
       </div>
     </section>
@@ -1172,7 +1165,7 @@
       </header>
       <div class="panel-content" style="padding:0;overflow:hidden;">
         <div class="tools-toolbar">
-          <button id="tools-filetree-btn" class="btn btn-secondary btn-sm" title="Dosya ağacını aç / yenile">📁 Filetree</button>
+          <button id="tools-filetree-btn" class="btn btn-secondary btn-sm" title="Dosya ağacını aç / yenile" disabled style="opacity:0.5;cursor:not-allowed;">📁 Filetree</button>
           <button id="tools-back-btn" class="btn btn-ghost btn-sm" style="display:none;" title="Proje listesi">← Geri</button>
           <span id="tools-project-name" style="font-weight:600;font-size:13px;color:var(--fg);">Proje Seçili Değil</span>
           <div style="flex:1;"></div>
@@ -1196,6 +1189,24 @@
             <span id="tools-editor-status" class="badge">idle</span>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- STUDIO PANEL -->
+    <section class="panel" id="panel-studio" role="tabpanel" aria-labelledby="studio-tab">
+      <header class="panel-header">
+        <h2>Studio</h2>
+        <p class="subtitle">Video, Görsel, Düzenleme, Müzik ve Film üretimi</p>
+      </header>
+      <div style="display:flex;gap:6px;padding:8px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap;">
+        <button type="button" class="studio-mode-btn active" data-mode="video" style="padding:6px 14px;font-size:12px;font-weight:600;border:1px solid var(--accent);border-radius:6px;background:var(--accent-bg);color:var(--accent);cursor:pointer;">🎬 Video</button>
+        <button type="button" class="studio-mode-btn" data-mode="image" style="padding:6px 14px;font-size:12px;font-weight:600;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg-muted);cursor:pointer;">🖼️ Image</button>
+        <button type="button" class="studio-mode-btn" data-mode="edit" style="padding:6px 14px;font-size:12px;font-weight:600;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg-muted);cursor:pointer;">✏️ Edit</button>
+        <button type="button" class="studio-mode-btn" data-mode="song" style="padding:6px 14px;font-size:12px;font-weight:600;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg-muted);cursor:pointer;">🎵 Song</button>
+        <button type="button" class="studio-mode-btn" data-mode="movie" style="padding:6px 14px;font-size:12px;font-weight:600;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg-muted);cursor:pointer;">🎞️ Movie</button>
+      </div>
+      <div class="panel-content" style="padding:0;overflow:hidden;flex:1;">
+        <iframe id="studio-iframe" style="flex:1;border:none;width:100%;height:100%;min-height:500px;" src="about:blank"></iframe>
       </div>
     </section>
 
@@ -1272,6 +1283,8 @@
   </div>
 </div>
 
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
 <script>
 (function() {
   const $ = (id) => document.getElementById(id);
@@ -1340,11 +1353,46 @@
   const chatSend = $('chat-send');
   const emptyChat = $('empty-chat');
   let isSending = false;
+
+  // --- Scroll to bottom helper (robust) ---
+  // Sayfa ilk acildiginda, yenilendiginde ve her yeni mesajda en alta iner.
+  function scrollToBottom(full = true) {
+    if (!chatWindow) return;
+    const doScroll = () => { chatWindow.scrollTop = chatWindow.scrollHeight; };
+    doScroll();
+    requestAnimationFrame(doScroll);
+    if (full) {
+      requestAnimationFrame(() => requestAnimationFrame(doScroll));
+      setTimeout(doScroll, 50);
+      setTimeout(doScroll, 200);
+      setTimeout(doScroll, 500);
+    }
+  }
+  // Resimler yuklenince de en alta in (asenkron icerik degisikligi)
+  if (chatWindow) {
+    chatWindow.addEventListener('load', (e) => {
+      if (e.target && e.target.tagName === 'IMG') scrollToBottom(false);
+    }, true);
+  }
   let currentRunId = null;
   let activeProject = null;
   try {
     activeProject = JSON.parse(document.getElementById('active-project-data')?.textContent || 'null');
   } catch (e) { activeProject = null; }
+
+  // Filetree butonunu aktif projeye gore enable/disable et
+  const filetreeBtn = document.getElementById('tools-filetree-btn');
+  if (filetreeBtn) {
+    if (activeProject) {
+      filetreeBtn.disabled = false;
+      filetreeBtn.style.opacity = '1';
+      filetreeBtn.style.cursor = 'pointer';
+    } else {
+      filetreeBtn.disabled = true;
+      filetreeBtn.style.opacity = '0.5';
+      filetreeBtn.style.cursor = 'not-allowed';
+    }
+  }
 
   const PROJECT_STATUS_LABELS = {
     ready: 'Hazır', building: 'Üretiliyor', queued: 'Sırada',
@@ -1364,7 +1412,14 @@
   // ===== Simple Markdown Renderer =====
   function renderMarkdown(text) {
     if (!text) return '';
-    let html = text
+    // Matematik ifadelerini markdown dönüşümünden koru; KaTeX DOM içinde render eder.
+    const mathStore = [];
+    const work = String(text).replace(/\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$/g, (m) => {
+      const token = '%%EMOGMATH' + mathStore.length + '%%';
+      mathStore.push(m);
+      return token;
+    });
+    let html = work
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
@@ -1405,7 +1460,42 @@
       .replace(/<p><\/p>/g, '')
       .replace(/<p>(<pre|<h|<blockquote|<ul|<ol|<table|<hr)/g, '$1')
       .replace(/(<\/pre>|<\/h\d>|<\/blockquote>|<\/ul>|<\/ol>|<\/table>|<\/hr>)<\/p>/g, '$1');
+    html = html.replace(/%%EMOGMATH(\d+)%%/g, (_, i) => escapeHtml(mathStore[Number(i)] || ''));
     return html;
+  }
+
+  // LaTeX'i KaTeX ile görsel formüle çevirir. CDN yüklenemezse ham metin kalır.
+  function renderMath(container) {
+    if (!container || typeof renderMathInElement !== 'function') return;
+    try {
+      renderMathInElement(container, {
+        delimiters: [
+          { left: '$$', right: '$$', display: true },
+          { left: '$', right: '$', display: false },
+          { left: '\\[', right: '\\]', display: true },
+          { left: '\\(', right: '\\)', display: false },
+        ],
+        throwOnError: false,
+        ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
+      });
+    } catch (e) { /* sessizce ham LaTeX bırak */ }
+  }
+
+  // AI cevabını embed kartı olarak sunarken kullanılan başlık.
+  function aiEmbedHead() {
+    return '<div class="ai-embed-head"><span class="embed-dot"></span><span class="embed-name">emog</span><span class="embed-label">yanıt</span></div>';
+  }
+
+  // Assistant reply temizleyici: UI metadata (🤖 Model: ... | HTTP: ...) varsa
+  // asla bubble içine yazılmasın; sadece akıcı metin kalmalı.
+  function cleanAssistantReply(text) {
+    if (typeof text !== 'string') return text;
+    return text
+      .replace(/(?:🤖\s*)?Model:[^\n]*?HTTP:\s*\d+\s*\|?\s*(?:\\n|[\r\n])*/gi, '')
+      .replace(/(?:🤖\s*)?Model:[^\n]*(?:\\n|[\r\n])*/gi, '')
+      .replace(/(?:\\n|[\r\n])?\s*HTTP:\s*\d+\s*\|?\s*(?:\\n|[\r\n])*/gi, '')
+      .replace(/\\n/g, '\n')
+      .trim();
   }
 
   function enhanceCodeBlocks(container) {
@@ -1519,8 +1609,9 @@
     const avatarBg = who === 'me' ? 'var(--accent)' : 'var(--accent-bg)';
     const avatarColor = who === 'me' ? '#042027' : 'var(--accent)';
     const safeText = (text == null ? '' : String(text));
+    const cleanText = who === 'me' ? safeText : cleanAssistantReply(safeText);
     const attachmentsHtml = renderBubbleAttachmentsHtml(attachments);
-    const textHtml = safeText || attachmentsHtml ? renderMarkdown(safeText) : '';
+    const textHtml = cleanText || attachmentsHtml ? renderMarkdown(cleanText) : '';
 
     if (who === 'me') {
       row.innerHTML = `
@@ -1535,6 +1626,7 @@
       row.innerHTML = `
         <div class="bubble-avatar" style="background:${avatarBg};color:${avatarColor};">${avatar}</div>
         <div class="bubble-content">
+          ${aiEmbedHead()}
           <div class="bubble-text">${textHtml}</div>
           ${attachmentsHtml}
           <div class="bubble-time">${time}</div>
@@ -1544,7 +1636,8 @@
 
     chatWindow.appendChild(row);
     enhanceCodeBlocks(row.querySelector('.bubble-text'));
-    chatWindow.scrollTop = chatWindow.scrollHeight;
+    renderMath(row.querySelector('.bubble-text'));
+    scrollToBottom(false);
     return row;
   }
 
@@ -2212,7 +2305,7 @@
   function showTypingIndicator() {
     const row = document.createElement('div'); row.className = 'bubble ai typing';
     row.innerHTML = `<div class="bubble-avatar" style="background:var(--accent-bg);color:var(--accent);">🤖</div><div class="bubble-content"><div class="bubble-text" style="display:flex;gap:4px;"><span style="width:8px;height:8px;background:var(--border);border-radius:50%;animation:bounce 1.4s infinite ease-in-out;"></span><span style="width:8px;height:8px;background:var(--border);border-radius:50%;animation:bounce 1.4s infinite ease-in-out;animation-delay:0.16s;"></span><span style="width:8px;height:8px;background:var(--border);border-radius:50%;animation:bounce 1.4s infinite ease-in-out;animation-delay:0.32s;"></span></div></div>`;
-    chatWindow.appendChild(row); chatWindow.scrollTop = chatWindow.scrollHeight; return row;
+    chatWindow.appendChild(row); scrollToBottom(false); return row;
   }
 
   function renderPendingAttachmentsPreview() {
@@ -2321,44 +2414,153 @@
       const fd = new FormData();
       fd.append('message', txt);
       fd.append('model', DEFAULT_MODEL);
+      fd.append('stream', '1');
       fd.append('csrfmiddlewaretoken', CSRF_TOKEN || '');
       filesToSend.forEach((file) => fd.append('attachments[]', file, file.name));
 
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 120000);
       const resp = await fetch('/assistant/message/', {
         method: 'POST',
         body: fd,
         headers: { 'X-CSRFToken': CSRF_TOKEN || '' },
-        credentials: 'include'
+        credentials: 'include',
+        signal: controller.signal
       });
+      clearTimeout(timeoutId);
       console.log('[sendMessage] Response status:', resp.status, resp.statusText);
 
-      let j;
-      const contentType = resp.headers.get('content-type');
-      console.log('[sendMessage] Response content-type:', resp.headers.get('content-type'));
-      if (!contentType || !contentType.includes('application/json')) {
-        const text = await resp.text();
-        console.error('Non-JSON response:', text);
-        throw new Error('Server returned non-JSON response: ' + text.substring(0, 200));
-      }
-      try { j = await resp.json(); } catch(e) { throw new Error('Invalid JSON response'); }
-      console.log('[sendMessage] Response JSON:', j);
-      if (!resp.ok || !j.ok) throw new Error(j?.error || 'Request failed: ' + resp.status);
-      if (j.project_id) {
-        const url = '/chat/?project=' + encodeURIComponent(j.project_id);
-        if (window.location.pathname + window.location.search !== url) {
-          history.replaceState({}, '', url);
+      let j = null;
+      let row = null;
+      let respAttachments = [];
+      const isEventStream = (resp.headers.get('content-type') || '').includes('text/event-stream');
+
+      if (isEventStream) {
+        typingEl.remove();
+        row = document.createElement('div');
+        row.className = 'bubble ai';
+        row.dataset.bubbleId = 'bubble-' + (++bubbleCounter) + '-' + Date.now();
+        row.dataset.who = 'ai';
+        const now = new Date();
+        const time = String(now.getHours()).padStart(2,'0') + ':' + String(now.getMinutes()).padStart(2,'0') + ':' + String(now.getSeconds()).padStart(2,'0');
+        row.innerHTML = `
+          <div class="bubble-avatar" style="background:var(--accent-bg);color:var(--accent);">🤖</div>
+          <div class="bubble-content">
+            ${aiEmbedHead()}
+            <div class="bubble-text"></div>
+            <div class="bubble-time">${time}</div>
+          </div>
+        `;
+        chatWindow.appendChild(row);
+        const textEl = row.querySelector('.bubble-text');
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let streamReply = '';
+        let meta = {};
+        let doneData = null;
+        let renderPending = false;
+        const flushRender = () => {
+          renderPending = false;
+          if (meta.model || meta.status_code !== undefined) {
+            console.info('[Rodonsoft]', { model: meta.model, status_code: meta.status_code });
+          }
+          textEl.innerHTML = renderMarkdown(cleanAssistantReply(streamReply) || '...');
+          renderMath(textEl);
+          scrollToBottom(false);
+        };
+        const scheduleRender = () => {
+          if (renderPending) return;
+          renderPending = true;
+          requestAnimationFrame(flushRender);
+        };
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parts = buffer.split('\n\n');
+          buffer = parts.pop() || '';
+          for (const part of parts) {
+            const lines = part.split('\n');
+            let ev = 'message';
+            let dataStr = '';
+            for (const line of lines) {
+              if (line.startsWith('event:')) ev = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+            }
+            if (!dataStr) continue;
+            let data;
+            try { data = JSON.parse(dataStr); } catch { continue; }
+            if (ev === 'meta') { meta = data; scheduleRender(); }
+            else if (ev === 'token') { streamReply += data.token || ''; scheduleRender(); }
+            else if (ev === 'done') { doneData = data; }
+            else if (ev === 'error') { throw new Error((data.error || 'Stream error') + (data.detail ? ': ' + data.detail : '')); }
+          }
         }
+        if (renderPending) flushRender();
+        j = doneData || Object.assign({}, meta, { ok: true, intent: 'chat', reply: streamReply, attachments: [] });
+        if (!j.reply) j.reply = streamReply;
+        respAttachments = Array.isArray(j.attachments) ? j.attachments : (Array.isArray(j.media) ? j.media : []);
+        if (j.model || j.status_code !== undefined) {
+          console.info('[Rodonsoft]', { model: j.model, status_code: j.status_code });
+        }
+        textEl.innerHTML = renderMarkdown(cleanAssistantReply(j.reply) || '...');
+        enhanceCodeBlocks(textEl);
+        renderMath(textEl);
+        scrollToBottom(false);
+      } else {
+        try { j = await resp.json(); } catch(e) { throw new Error('Invalid JSON response'); }
+        console.log('[sendMessage] Response JSON:', j);
+        if (!resp.ok || !j.ok) {
+          let errMsg = j?.error || 'Request failed: ' + resp.status;
+          if (j?.model || j?.status_code !== undefined) {
+            console.info('[Rodonsoft]', { model: j?.model, status_code: j?.status_code });
+          }
+          throw new Error(errMsg);
+        }
+        if (j.project_id) {
+          const url = '/chat/?project=' + encodeURIComponent(j.project_id);
+          if (window.location.pathname + window.location.search !== url) {
+            history.replaceState({}, '', url);
+          }
+        }
+
+        typingEl.remove();
+        respAttachments = Array.isArray(j.attachments) ? j.attachments : (Array.isArray(j.media) ? j.media : []);
+        if (j.model || j.status_code !== undefined) {
+          console.info('[Rodonsoft]', { model: j.model, status_code: j.status_code });
+        }
+        const rawReply = cleanAssistantReply(j.reply) || 'İsteğinizi anlayamadım. Lütfen daha net bir ifade kullanın.';
+        const replyText = rawReply;
+        console.log('[sendMessage] Got reply:', replyText.substring(0, 60), 'attachments:', respAttachments.length);
+
+        row = document.createElement('div');
+        row.className = 'bubble ai';
+        row.dataset.bubbleId = 'bubble-' + (++bubbleCounter) + '-' + Date.now();
+        row.dataset.who = 'ai';
+        const now = new Date();
+        const time = String(now.getHours()).padStart(2,'0') + ':' + String(now.getMinutes()).padStart(2,'0') + ':' + String(now.getSeconds()).padStart(2,'0');
+        row.innerHTML = `
+          <div class="bubble-avatar" style="background:var(--accent-bg);color:var(--accent);">🤖</div>
+          <div class="bubble-content">
+            ${aiEmbedHead()}
+            <div class="bubble-text">${renderMarkdown(cleanAssistantReply(replyText))}</div>
+            <div class="bubble-time">${time}</div>
+          </div>
+        `;
+        chatWindow.appendChild(row);
+        enhanceCodeBlocks(row.querySelector('.bubble-text'));
+        renderMath(row.querySelector('.bubble-text'));
+        scrollToBottom(false);
+        console.log('[sendMessage] Bubble appended to chatWindow, total children:', chatWindow.children.length);
       }
 
-      typingEl.remove();
-      const respAttachments = Array.isArray(j.attachments) ? j.attachments : (Array.isArray(j.media) ? j.media : []);
-      aiBubble = renderBubble(j.reply || '', 'ai', false, '', respAttachments);
       if (j.intent === 'build' || j.intent === 'execute') {
-          createProgressTracker(aiBubble);
+          createProgressTracker(row);
       }
       if ((j.intent === 'execute' || j.intent === 'build') && j.run_id) {
         currentRunId = j.run_id;
-        startRunStream(j.run_id, aiBubble);
+        startRunStream(j.run_id, row);
         refreshQueue();
         if (j.intent === 'execute') startPreviewForTask(j.run_id);
       }
@@ -2387,9 +2589,13 @@
     } catch(e) {
       typingEl.remove();
       console.error('[sendMessage] Error:', e);
-      const errBubble = renderBubble('Error: ' + String(e), 'ai', true);
+      let errMsg = String(e);
+      if (e.name === 'AbortError') errMsg = 'İstek zaman aşımına uğradı (120s). Lütfen tekrar deneyin.';
+      const errBubble = renderBubble('Error: ' + errMsg, 'ai', true);
     }
-    finally { isSending = false; chatSend.disabled = false; chatSend.textContent = 'Send'; chatInput.focus(); }
+    finally { 
+      isSending = false; chatSend.disabled = false; chatSend.textContent = 'Send'; chatInput.focus(); 
+    }
   }
 
   function renderRunFailure(aiBubble, errorText, accumulatedText) {
@@ -2402,7 +2608,7 @@
         const combined = accumulatedText
           ? accumulatedText + '\n\n---\n\n**Hata:** ' + message
           : '**Görev başarısız oldu.**\n\n' + message;
-        textEl.innerHTML = renderMarkdown(combined);
+        textEl.innerHTML = renderMarkdown(cleanAssistantReply(combined));
         enhanceCodeBlocks(textEl);
       }
       ensureStage('error', 'Hata', '❌');
@@ -2567,7 +2773,7 @@
         if (row) row.classList.add('history');
       });
       renderHistoryRoadmaps(runs);
-      if (chatWindow) chatWindow.scrollTop = chatWindow.scrollHeight;
+      scrollToBottom(false);
     } catch (e) {
       console.warn('Sohbet geçmişi yüklenemedi:', e);
     }
@@ -2723,7 +2929,7 @@
           if (aiBubble) {
             const textEl = aiBubble.querySelector('.bubble-text');
             if (textEl) {
-              textEl.innerHTML = renderMarkdown(accumulatedText);
+              textEl.innerHTML = renderMarkdown(cleanAssistantReply(accumulatedText));
               enhanceCodeBlocks(textEl);
             }
             chatWindow.scrollTop = chatWindow.scrollHeight;
@@ -2744,7 +2950,7 @@
             aiBubble.classList.remove('live');
             const textEl = aiBubble.querySelector('.bubble-text');
             if (textEl) {
-              textEl.innerHTML = renderMarkdown(finalText);
+              textEl.innerHTML = renderMarkdown(cleanAssistantReply(finalText));
               enhanceCodeBlocks(textEl);
             }
             ensureStage('done', 'Tamamlandı', '✅');
@@ -2759,7 +2965,7 @@
               if (!fullText || !aiBubble) return;
               const textEl = aiBubble.querySelector('.bubble-text');
               if (textEl) {
-                textEl.innerHTML = renderMarkdown(fullText);
+                textEl.innerHTML = renderMarkdown(cleanAssistantReply(fullText));
                 enhanceCodeBlocks(textEl);
               }
             });
@@ -3424,6 +3630,23 @@
   }
 
   // ===== WhatsApp project integration (GitHub'ın altındaki kart) =====
+  let projectWaConnection = null;
+  let waEditing = false;
+  let waOriginalRecipient = '';
+
+  function waSetEditMode(editing) {
+    const input = document.getElementById('whatsapp-recipient');
+    const btn = document.getElementById('whatsapp-edit');
+    waEditing = editing;
+    if (input) input.readOnly = !editing;
+    if (btn) btn.textContent = editing ? 'Vazgeç' : '✏️ Düzenle';
+    if (editing && input) {
+      waOriginalRecipient = input.value;
+      input.focus();
+      input.select();
+    }
+  }
+
   async function loadProjectWhatsApp() {
     const card = document.getElementById('whatsapp-project-card');
     const statusEl = document.getElementById('whatsapp-status');
@@ -3442,7 +3665,21 @@
       if (!res.ok || !data.ok) throw new Error(data.error || 'WhatsApp ayarları yüklenemedi');
       const cfg = data.integration || {};
       const conn = data.connection || {};
+      projectWaConnection = conn;
+      const waOpen = document.getElementById('whatsapp-open');
+      if (waOpen) {
+        if (conn.connected) {
+          waOpen.textContent = "WP'ye gir";
+          waOpen.href = '/whatsapp/';
+          waOpen.title = 'Bağlı WhatsApp hesabını aç';
+        } else {
+          waOpen.textContent = 'WP Bağla';
+          waOpen.href = '/whatsapp/connect/';
+          waOpen.title = 'WhatsApp hesabını bağla';
+        }
+      }
       if (document.getElementById('whatsapp-recipient')) document.getElementById('whatsapp-recipient').value = cfg.recipient || '';
+      waSetEditMode(false);
       if (document.getElementById('whatsapp-enabled')) document.getElementById('whatsapp-enabled').checked = !!cfg.enabled;
       if (document.getElementById('whatsapp-notify-complete')) document.getElementById('whatsapp-notify-complete').checked = cfg.notify_on_complete !== false;
       if (document.getElementById('whatsapp-notify-error')) document.getElementById('whatsapp-notify-error').checked = cfg.notify_on_error !== false;
@@ -3466,10 +3703,10 @@
 
   async function saveProjectWhatsApp() {
     const projectId = activeProject && (activeProject.id || activeProject.guid);
-    if (!projectId) { showToast('Önce bir proje seç', 'error'); return; }
+    if (!projectId) { showToast('Önce bir proje seç', 'error'); return false; }
     const recipient = (document.getElementById('whatsapp-recipient')?.value || '').trim();
     const enabled = !!document.getElementById('whatsapp-enabled')?.checked;
-    if (enabled && !recipient) { showToast('Alıcı WhatsApp numarasını gir', 'error'); return; }
+    if (enabled && !recipient) { showToast('Alıcı WhatsApp numarasını gir', 'error'); return false; }
     try {
       const res = await fetch('/projects/api/' + encodeURIComponent(projectId) + '/integrations/whatsapp/', {
         method: 'POST', credentials: 'include',
@@ -3485,29 +3722,56 @@
       if (!res.ok || !data.ok) throw new Error(data.error || 'Kaydedilemedi');
       showToast('WhatsApp rapor ayarı kaydedildi', 'success');
       await loadProjectWhatsApp();
+      return true;
     } catch (e) {
       showToast('WhatsApp ayarı kaydedilemedi: ' + e.message, 'error');
+      return false;
     }
   }
 
+  async function commitWaRecipient() {
+    const input = document.getElementById('whatsapp-recipient');
+    if (!input || !waEditing) return;
+    if ((input.value || '').trim() === waOriginalRecipient) {
+      waSetEditMode(false);
+      return;
+    }
+    const ok = await saveProjectWhatsApp();
+    if (ok === false) input.value = waOriginalRecipient;
+    waSetEditMode(false);
+  }
+
+  async function sendSelfTestMessage() {
+    const statusRes = await fetch('/api/whatsapp/status/', {credentials: 'include'});
+    const status = await statusRes.json().catch(() => ({}));
+    if (!status.connected || !status.phone) throw new Error('WhatsApp bağlı değil');
+    const res = await fetch('/api/whatsapp/send/', {
+      method: 'POST', credentials: 'include',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        to: status.phone,
+        message: 'EMOG • WhatsApp test mesajı\n\nBağlantı çalışıyor. Görev raporları bu hesaptan gönderilecek.',
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) throw new Error(data.error || 'Test mesajı gönderilemedi');
+    showToast('Test mesajı gönderildi (kendine mesaj)', 'success');
+  }
+
   async function testProjectWhatsApp() {
-    const projectId = activeProject && (activeProject.id || activeProject.guid);
-    if (!projectId) { showToast('Önce bir proje seç', 'error'); return; }
+    // Proje/alıcı gerekmez: bağlı hesabın kendi sohbetine test mesajı gönder.
     try {
-      const res = await fetch('/projects/api/' + encodeURIComponent(projectId) + '/integrations/whatsapp/test/', {
-        method: 'POST', credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({}),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) throw new Error(data.detail || data.error || 'Test gönderilemedi');
-      showToast('WhatsApp test mesajı gönderildi', 'success');
+      await sendSelfTestMessage();
     } catch (e) {
       showToast('WhatsApp testi: ' + e.message, 'error');
     }
   }
 
-  document.getElementById('whatsapp-save')?.addEventListener('click', saveProjectWhatsApp);
+  const waInput = document.getElementById('whatsapp-recipient');
+  // Düzenle artık WhatsApp panelcine yönlendirir; satır içi düzenleme kaldırıldı.
+  ['whatsapp-enabled', 'whatsapp-notify-complete', 'whatsapp-notify-error'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', () => saveProjectWhatsApp());
+  });
   document.getElementById('whatsapp-test')?.addEventListener('click', testProjectWhatsApp);
 
   // ===== Inline Queue Badge =====
@@ -3742,7 +4006,32 @@
       if (typeof loadNeuralRuns === 'function') loadNeuralRuns();
       if (typeof loadNeuralGoals === 'function') loadNeuralGoals();
     }
+    if (panelName === 'studio') {
+      const iframe = $('studio-iframe');
+      if (iframe && (!iframe.src || iframe.src === 'about:blank')) {
+        iframe.src = '/studio/?tab=media&mode=video';
+      }
+    }
   }
+
+  // Studio mode buttons
+  document.querySelectorAll('.studio-mode-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.studio-mode-btn').forEach((b) => {
+        b.classList.remove('active');
+        b.style.border = '1px solid var(--border)';
+        b.style.background = 'var(--card)';
+        b.style.color = 'var(--fg-muted)';
+      });
+      btn.classList.add('active');
+      btn.style.border = '1px solid var(--accent)';
+      btn.style.background = 'var(--accent-bg)';
+      btn.style.color = 'var(--accent)';
+      const mode = btn.dataset.mode || 'video';
+      const iframe = $('studio-iframe');
+      if (iframe) iframe.src = '/studio/?tab=media&mode=' + encodeURIComponent(mode);
+    });
+  });
   window.switchPanel = switchPanel;
   window.switchToPreview = () => switchPanel('preview');
 
@@ -3776,6 +4065,20 @@
       chatAttachInput.value = '';
     });
   }
+  
+  // Deep search button - tek buton, tiklandiginda #deepsearch yazar
+  const chatSearchBtn = $('chat-search-btn');
+  if (chatSearchBtn) {
+    chatSearchBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      // Sadece chat input'una #deepsearch yaz, gonderme
+      chatInput.value = '#deepsearch';
+      chatInput.style.height = 'auto';
+      chatInput.style.height = chatInput.scrollHeight + 'px';
+      chatInput.focus();
+    });
+  }
+
   if (chatAttachmentsPreview) {
     chatAttachmentsPreview.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-remove-attach]');
@@ -3968,11 +4271,6 @@
   refreshQueue();
   setInterval(refreshQueue, 5000);
 
-  if (!localStorage.getItem('chat_onboarding_dismissed')) {
-    const banner = document.getElementById('onboarding-banner');
-    if (banner) banner.style.display = 'flex';
-  }
-
   loadChatHistory().finally(() => {
     if (activeProject) {
       updateActiveProjectStatus(activeProject.status);
@@ -3980,6 +4278,19 @@
     }
     loadProjectWhatsApp();
     restorePreviewIfAvailable();
+    // Tüm içeriğin DOM'a yazildigindan emin ol ve en alta scroll yap
+    scrollToBottom();
+    setTimeout(() => scrollToBottom(), 100);
+    setTimeout(() => scrollToBottom(), 300);
+    setTimeout(() => scrollToBottom(), 800);
+  });
+
+  // Sayfa tamamen yüklendiğinde de en alta scroll yap (F5 refresh sonrası)
+  window.addEventListener('load', () => {
+    renderMath(chatWindow); // defer ile yüklenen KaTeX geçmiş mesajlarda da çalışsın
+    setTimeout(() => scrollToBottom(), 100);
+    setTimeout(() => scrollToBottom(), 500);
+    setTimeout(() => scrollToBottom(), 1000);
   });
 
   // Input auto-resize

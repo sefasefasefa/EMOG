@@ -8,6 +8,13 @@ const {
   attachContactSync,
   resolveDisplayName,
   collectContacts,
+  ensureChatSubject,
+  isUsableSubject,
+  resolveSenderName,
+  readableChatLabel,
+  resolveChatDisplay,
+  isSubjectJid,
+  resetChatSubjectFailures,
 } = require('../src/contact-book');
 
 function makeCache() {
@@ -111,4 +118,129 @@ test('collectContacts exposes saved name, pushname and number', () => {
   assert.equal(contacts[0].name, 'Defter');
   assert.equal(contacts[0].pushname, 'Takma');
   assert.equal(contacts[0].number, '905550000007');
+});
+
+test('ensureChatSubject resolves a group subject via groupMetadata', async () => {
+  const cache = makeCache();
+  let calls = 0;
+  const sock = {
+    groupMetadata: async (jid) => {
+      calls += 1;
+      return { id: jid, subject: 'Aile Grubu' };
+    },
+  };
+
+  assert.equal(await ensureChatSubject(cache, sock, '120363431605328449@g.us'), 'Aile Grubu');
+  assert.equal(cache.contactBook.getChatName('120363431605328449@g.us'), 'Aile Grubu');
+  // Ikinci cagirida ag istegi tekrarlanmamali.
+  assert.equal(await ensureChatSubject(cache, sock, '120363431605328449@g.us'), 'Aile Grubu');
+  assert.equal(calls, 1);
+});
+
+test('ensureChatSubject resolves newsletter name via newsletterMetadata(jid, ...)', async () => {
+  const cache = makeCache();
+  let seenType = '';
+  const sock = {
+    newsletterMetadata: async (type, key) => {
+      seenType = type;
+      return { id: key, name: 'Haber Kanali' };
+    },
+  };
+
+  assert.equal(await ensureChatSubject(cache, sock, '120363431605328449@newsletter'), 'Haber Kanali');
+  assert.equal(seenType, 'jid');
+});
+
+test('ensureChatSubject unwraps { text } newsletter names and heals bad cache', async () => {
+  const cache = makeCache();
+  cache.contactBook.upsertChats([{ id: 'chan@newsletter', name: '[object Object]' }]);
+  let calls = 0;
+  const sock = {
+    newsletterMetadata: async (type, key) => {
+      calls += 1;
+      return { id: key, thread_metadata: { name: { text: 'Haber Kanali' } } };
+    },
+  };
+
+  assert.equal(await ensureChatSubject(cache, sock, 'chan@newsletter'), 'Haber Kanali');
+  assert.equal(cache.contactBook.getChatName('chan@newsletter'), 'Haber Kanali');
+  assert.equal(calls, 1);
+  assert.equal(resolveChatDisplay(cache, 'chan@newsletter', '123'), 'Haber Kanali');
+});
+
+test('ensureChatSubject negative-caches failures and retries after reset', async () => {
+  const cache = makeCache();
+  let calls = 0;
+  const sock = {
+    groupMetadata: async () => {
+      calls += 1;
+      throw new Error('offline');
+    },
+  };
+
+  assert.equal(await ensureChatSubject(cache, sock, '111@g.us'), '');
+  assert.equal(await ensureChatSubject(cache, sock, '111@g.us'), '');
+  assert.equal(calls, 1);
+
+  resetChatSubjectFailures(cache);
+  assert.equal(await ensureChatSubject(cache, sock, '111@g.us'), '');
+  assert.equal(calls, 2);
+});
+
+test('numeric JID digits are not treated as a usable subject', async () => {
+  const cache = makeCache();
+  cache.contactBook.upsertChats([{ id: '999@g.us', name: '120363431605328449' }]);
+  assert.equal(isUsableSubject('120363431605328449', '999@g.us'), false);
+
+  const sock = { groupMetadata: async (jid) => ({ id: jid, subject: 'Gerçek Grup Adı' }) };
+  assert.equal(await ensureChatSubject(cache, sock, '999@g.us'), 'Gerçek Grup Adı');
+  assert.equal(resolveChatDisplay(cache, '999@g.us', '120363431605328449'), 'Gerçek Grup Adı');
+});
+
+test('resolveSenderName uses saved contact name for group participants', () => {
+  const cache = makeCache();
+  cache.contactBook.upsertAll([{ id: '905551234567@s.whatsapp.net', name: 'Ebru' }]);
+  assert.equal(
+    resolveSenderName(cache, '905551234567@s.whatsapp.net', 'Pushname', 'self@s.whatsapp.net', 'Sefa'),
+    'Ebru',
+  );
+  assert.equal(
+    resolveSenderName(cache, '999@lid', 'Pushname', 'self@s.whatsapp.net', 'Sefa'),
+    'Pushname',
+  );
+  assert.equal(
+    resolveSenderName(cache, 'self@s.whatsapp.net', '', 'self@s.whatsapp.net', 'Sefa'),
+    'Sefa',
+  );
+});
+
+test('numeric-only chat names get a readable label', () => {
+  const cache = makeCache();
+  assert.equal(
+    resolveChatDisplay(cache, '109307035156543@lid', '109307035156543'),
+    'Kayıtlı olmayan kişi · 109307035156543',
+  );
+  assert.equal(resolveChatDisplay(cache, '999@g.us', '999'), 'Grup');
+  assert.equal(resolveChatDisplay(cache, '888@newsletter', '888'), 'Kanal');
+  assert.equal(
+    resolveSenderName(cache, '232422272700658@lid', '', 'self@s.whatsapp.net', 'Sefa'),
+    'Kayıtlı olmayan kişi · 232422272700658',
+  );
+  assert.equal(readableChatLabel('x@y.com', 'Ahmet'), 'Ahmet');
+});
+
+test('resolveDisplay treats broken cached values as placeholders', () => {
+  const cache = makeCache();
+  assert.equal(cache.contactBook.resolveDisplay('888@newsletter', '[object Object]'), '888');
+  assert.equal(cache.contactBook.resolveDisplay('888@newsletter', 'undefined'), '888');
+});
+
+test('resolveChatDisplay prefers learned subject over raw JID digits', () => {
+  const cache = makeCache();
+  cache.contactBook.upsertChats([{ id: '333@g.us', name: 'Aile Grubu' }]);
+
+  assert.equal(resolveChatDisplay(cache, '333@g.us', '120363431605328449'), 'Aile Grubu');
+  assert.equal(isSubjectJid('333@g.us'), true);
+  assert.equal(isSubjectJid('120363431605328449@newsletter'), true);
+  assert.equal(isSubjectJid('905551234567@s.whatsapp.net'), false);
 });

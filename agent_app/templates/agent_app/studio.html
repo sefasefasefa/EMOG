@@ -1,240 +1,229 @@
 {% extends "agent_app/base.html" %}
-{% block title %}3D Studio — EMOG{% endblock %}
+{% load static %}
+{% block title %}Studio — EMOG{% endblock %}
 
 {% block head %}
-<style>
-  .studio-wrap { display: grid; grid-template-columns: 320px 1fr; gap: 16px; align-items: stretch; min-height: calc(100vh - 140px); }
-  .studio-panel { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 14px; overflow: auto; }
-  .studio-panel h2 { margin: 0 0 8px; font-size: 1rem; }
-  .studio-panel h3 { margin: 12px 0 6px; font-size: 0.9rem; color: var(--fg-muted); }
-  .studio-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-  .studio-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
-  .studio-item { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; background: var(--bg-elev); }
-  .studio-item.active { border-color: var(--accent); background: var(--accent-bg); }
-  .studio-item small { color: var(--fg-muted); display: block; }
-  .viewer-wrap { position: relative; background: #0b1020; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; min-height: 60vh; }
-  #viewer-canvas { width: 100%; height: 100%; display: block; }
-  .viewer-toolbar { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; gap: 8px; flex-wrap: wrap; z-index: 5; }
-  .viewer-toolbar .btn { backdrop-filter: blur(6px); }
-  .viewer-status { position: absolute; bottom: 10px; left: 10px; right: 10px; color: #cbd5e1; font-size: 12px; background: rgba(0,0,0,.35); padding: 6px 8px; border-radius: 6px; z-index: 5; }
-  .node-tree { font-size: 13px; }
-  .node-row { padding: 4px 6px; border-radius: 6px; }
-  .node-row:hover { background: var(--card-hover); }
-  .muted { color: var(--fg-muted); font-size: 12px; }
-  .field { width: 100%; margin-bottom: 8px; }
-  .field label { display: block; font-size: 12px; color: var(--fg-muted); margin-bottom: 4px; }
-  .field input, .field select, .field textarea { width: 100%; }
-  @media (max-width: 900px) {
-    .studio-wrap { grid-template-columns: 1fr; }
-    .viewer-wrap { min-height: 50vh; }
-  }
-
-  /* Studio tabs + media section */
-  .studio-tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
-  .studio-tab-btn { padding: 8px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); color: var(--fg); cursor: pointer; font: inherit; font-size: 0.9rem; }
-  .studio-tab-btn.active { border-color: var(--accent); background: var(--accent-bg); color: var(--accent-light, var(--fg)); }
-  .studio-tab-panel { display: block; }
-  .media-wrap { display: grid; grid-template-columns: 1fr; gap: 16px; }
-  .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; align-items: start; }
-  .media-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-lg, 14px); padding: 14px; }
-  .media-card h2 { margin: 0 0 6px; font-size: 1rem; }
-  .media-muted { color: var(--fg-muted); font-size: 0.82rem; line-height: 1.5; margin: 0 0 10px; }
-  .media-form { display: flex; flex-direction: column; gap: 8px; }
-  .media-form textarea, .media-form input[type=text], .media-form input[type=number], .media-form select, .media-form input[type=file] { width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; color: var(--fg); padding: 8px 10px; font: inherit; font-size: 0.88rem; }
-  .media-form textarea { min-height: 90px; resize: vertical; }
-  .media-row { display: flex; gap: 8px; flex-wrap: wrap; }
-  .media-row > * { flex: 1 1 140px; min-width: 0; }
-  .media-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 9px 14px; border-radius: 10px; border: 1px solid var(--accent-border); background: var(--accent-bg); color: var(--accent-light, var(--fg)); cursor: pointer; font: inherit; font-size: 0.86rem; font-weight: 600; }
-  .media-btn:disabled { opacity: .55; cursor: not-allowed; }
-  .media-btn.secondary { border-color: var(--border); background: var(--card); color: var(--fg); }
-  .media-status { font-size: 0.82rem; color: var(--fg-muted); margin-top: 6px; min-height: 1.2em; }
-  .media-progress { height: 8px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; margin-top: 6px; }
-  .media-progress > div { height: 100%; width: 0%; background: var(--accent, #3b82f6); transition: width .25s ease; }
-  .media-preview { width: 100%; max-height: 360px; border-radius: 10px; background: #000; margin-top: 8px; display: none; }
-  .media-preview-img { width: 100%; max-height: 360px; object-fit: contain; border-radius: 10px; background: #0b1020; margin-top: 8px; display: none; }
-  .media-jobs { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow: auto; }
-  .media-job { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg-elev, var(--bg)); cursor: pointer; font-size: 0.82rem; }
-  .media-job:hover { border-color: var(--accent); }
-  .media-job-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
-  .media-job p { margin: 4px 0 0; color: var(--fg-muted); font-size: 0.75rem; }
-  .media-pill { display: inline-block; font-size: 0.7rem; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--fg-muted); }
-  .media-pill.ok { border-color: rgba(34,197,94,.35); color: #4ade80; background: rgba(34,197,94,.08); }
-  .media-pill.warn { border-color: rgba(245,158,11,.35); color: #fbbf24; background: rgba(245,158,11,.08); }
-  .media-pill.err { border-color: rgba(239,68,68,.35); color: #f87171; background: rgba(239,68,68,.08); }
-  .media-empty { color: var(--fg-subtle, var(--fg-muted)); font-size: 0.82rem; padding: 6px 0; }
-</style>
+<link rel="stylesheet" href="{% static 'css/studio.css' %}">
 {% endblock %}
 
 {% block content %}
-<div class="container">
-  <div class="studio-tabs" role="tablist" aria-label="Studio sections">
-    <button type="button" class="studio-tab-btn active" id="tab-btn-3d" data-studio-tab="3d">3D Sahne</button>
-    <button type="button" class="studio-tab-btn" id="tab-btn-media" data-studio-tab="media">Video & Medya</button>
-  </div>
+<div class="container studio-shell">
+
+  <header class="studio-topbar">
+    <div class="studio-brand">
+      <span class="studio-brand-mark" aria-hidden="true">◆</span>
+      <span class="studio-brand-name">EMOG <span>/ STUDIO</span></span>
+    </div>
+    <div class="studio-topbar-meta"><span class="studio-live-dot"></span> PRODUCTION CONSOLE <span class="studio-meta-sep">·</span> OTURUM AKTİF</div>
+    <div class="studio-tabs" role="tablist" aria-label="Studio sections">
+      <button type="button" class="studio-tab-btn active" id="tab-btn-3d" data-studio-tab="3d">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.6 14 4.8v6.4L8 14.4 2 11.2V4.8L8 1.6Z"/><path d="M2 4.8 8 8l6-3.2M8 8v6.4"/></svg>
+        <span>3D Sahne</span>
+      </button>
+      <button type="button" class="studio-tab-btn" id="tab-btn-media" data-studio-tab="media">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><rect x="1.6" y="2.6" width="12.8" height="10.8" rx="2"/><path d="m6.6 5.6 4.4 2.6-4.4 2.6V5.6Z"/></svg>
+        <span>Video &amp; Medya</span>
+      </button>
+    </div>
+  </header>
 
   <div id="studio-tab-3d" class="studio-tab-panel">
-  <div class="page-header" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
-    <div>
-      <h1 style="margin:0;font-size:1.4rem;">3D Sahne Stüdyosu (MVP)</h1>
-      <p class="muted" style="margin:4px 0 0;">Obje/sahne/iskelet veri modeli + glTF görüntüleyici (her yönden bakış)</p>
+    <div class="studio-page-head">
+      <div>
+        <span class="studio-eyebrow">Çalışma alanı / 3D</span>
+        <h1>3D Sahne Stüdyosu <span class="studio-tag">MVP</span></h1>
+        <p>Obje/sahne/iskelet veri modeli + glTF görüntüleyici (her yönden bakış)</p>
+      </div>
+      <div class="studio-row">
+        <button class="btn btn-secondary btn-sm" id="btn-refresh">Yenile</button>
+        <button class="btn btn-primary btn-sm" id="btn-new-scene">Yeni Sahne</button>
+      </div>
     </div>
-    <div class="studio-row" style="margin:0;">
-      <button class="btn btn-secondary btn-sm" id="btn-refresh">Yenile</button>
-      <button class="btn btn-primary btn-sm" id="btn-new-scene">Yeni Sahne</button>
+
+    <div class="studio-wrap">
+      <aside class="studio-panel" aria-label="Sahne ve varlık yönetimi">
+        <div class="studio-panel-head">
+          <h2>Sahne &amp; Varlıklar</h2>
+          <span class="studio-panel-head-tag">RACK 01</span>
+        </div>
+        <div class="studio-panel-body">
+
+          <section class="studio-block">
+            <h3>Sahneler</h3>
+            <ul class="studio-list" id="scene-list"><li class="muted">Yükleniyor...</li></ul>
+          </section>
+
+          <section class="studio-block">
+            <h3>Varlık Sınıfları (Class → 3D → Sahne)</h3>
+            <p class="muted" style="margin:0 0 8px;">Sınıf seç → düzenle/üret → 3D render → sahneye yerleştir. (identity.locked_fields kimlik koruması)</p>
+            <div class="studio-row">
+              <button class="btn btn-secondary btn-sm" id="btn-new-class">Yeni Sınıf</button>
+              <button class="btn btn-primary btn-sm" id="btn-research-new-class">Araştır &amp; Öğren (Yeni)</button>
+              <button class="btn btn-secondary btn-sm" id="btn-reload-classes">Sınıfları Yenile</button>
+            </div>
+            <div id="class-list" class="studio-list"><li class="muted">Yükleniyor...</li></div>
+            <div id="class-editor" class="studio-editor" style="margin-top:10px;display:none;">
+              <h4>Sınıf Düzenleyici</h4>
+              <div class="field"><label>Ad</label><input id="ce-name" type="text"></div>
+              <div class="field"><label>Kategori</label>
+                <select id="ce-category">
+                  <option value="human">human</option><option value="character">character</option><option value="creature">creature</option>
+                  <option value="prop">prop</option><option value="weapon">weapon</option><option value="vehicle">vehicle</option>
+                  <option value="environment">environment</option><option value="camera">camera</option><option value="light">light</option><option value="other">other</option>
+                </select>
+              </div>
+              <div class="field"><label>Açıklama</label><input id="ce-desc" type="text"></div>
+              <div class="field"><label>Parametreler (JSON)</label><textarea id="ce-params" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="field"><label>Bileşen Şablonu (JSON: identity/transform/mesh/skeleton/animation/physics/render)</label><textarea id="ce-components" rows="5" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="field"><label>İskelet Şablonu (JSON)</label><textarea id="ce-skeleton" rows="4" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="field"><label>Render Şablonu (JSON)</label><textarea id="ce-render" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="studio-row">
+                <button class="btn btn-primary btn-sm" id="btn-save-class">Kaydet</button>
+                <button class="btn btn-secondary btn-sm" id="btn-delete-class">Sil</button>
+                <button class="btn btn-secondary btn-sm" id="btn-instantiate-class">Üret &amp; Yerleştir</button>
+                <button class="btn btn-secondary btn-sm" id="btn-research-class">Araştır &amp; Öğren (Güncelle)</button>
+              </div>
+              <div id="ce-meta" class="muted"></div>
+              <pre id="ce-knowledge" class="muted" style="margin-top:6px;white-space:pre-wrap;font-size:11px;max-height:160px;overflow:auto;"></pre>
+            </div>
+          </section>
+
+          <section class="studio-block">
+            <h3>Varlık (glTF/GLB) Yükle</h3>
+            <div class="field">
+              <label>Dosya</label>
+              <input type="file" id="asset-file" accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp">
+            </div>
+            <div class="field">
+              <label>Ad (opsiyonel)</label>
+              <input type="text" id="asset-name" placeholder="Model adı">
+            </div>
+            <button class="btn btn-primary btn-sm" id="btn-upload-asset">Yükle ve Sahneye Ekle</button>
+            <p class="muted" style="margin-top:6px;">Seçili sahneye glTF/glb yükler; mesh node olarak eklenir.</p>
+          </section>
+
+          <section class="studio-block">
+            <h3>Seçili Sahne Bilgisi</h3>
+            <div id="scene-meta" class="muted">Sahne seçilmedi.</div>
+          </section>
+
+          <section class="studio-block">
+            <h3>Düğümler (Nodes)</h3>
+            <div id="node-list" class="node-tree muted">Sahne seçilmedi.</div>
+            <div id="node-editor" class="studio-editor" style="margin-top:10px;display:none;">
+              <h4>Node Düzenleyici</h4>
+              <div class="field"><label>Ad</label><input id="ne-name" type="text"></div>
+              <div class="field"><label>Görünür</label><select id="ne-visible"><option value="true">Evet</option><option value="false">Hayır</option></select></div>
+              <div class="field"><label>Transform (JSON: position/rotation/scale)</label><textarea id="ne-transform" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="field"><label>Identity (JSON, locked_fields dahil)</label><textarea id="ne-identity" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="field"><label>Skeleton (JSON)</label><textarea id="ne-skeleton" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="field"><label>Animation/Pose (JSON)</label><textarea id="ne-animation" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="field"><label>Physics (JSON)</label><textarea id="ne-physics" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="studio-row">
+                <button class="btn btn-primary btn-sm" id="btn-save-node">Kaydet</button>
+                <button class="btn btn-secondary btn-sm" id="btn-dup-node">Çoğalt</button>
+                <button class="btn btn-secondary btn-sm" id="btn-delete-node">Sil</button>
+              </div>
+              <div class="field" style="margin-top:8px;"><label>Eylem / Pose Preset (animasyon/fizik)</label>
+                <select id="ne-action">
+                  <option value="idle">idle (Bekle / pose sıfırla)</option>
+                  <option value="walk">walk (Yürü)</option>
+                  <option value="run">run (Koş)</option>
+                  <option value="raise_arm">raise_arm (Kol kaldır)</option>
+                  <option value="wave">wave (El salla)</option>
+                  <option value="jump">jump (Zıpla)</option>
+                  <option value="crouch">crouch (Çömel)</option>
+                  <option value="turn_left">turn_left (Sola dön)</option>
+                  <option value="turn_right">turn_right (Sağa dön)</option>
+                  <option value="swing_sword">swing_sword (Kılıçla vur)</option>
+                </select>
+                <small class="muted">Eylem uygulanır; detaylı poz/fizik için JSON alanlarını düzenleyip Kaydet veya Keyframe Yakala kullanın. (Poz verisi bileşenlerde saklanır; statik mesh önizlemede transform uygulanır.)</small>
+              </div>
+              <div class="studio-row">
+                <button class="btn btn-secondary btn-sm" id="btn-apply-action">Eylemi Uygula</button>
+                <button class="btn btn-secondary btn-sm" id="btn-capture-keyframe">Keyframe Yakala</button>
+              </div>
+              <div id="ne-meta" class="muted"></div>
+            </div>
+          </section>
+
+          <section class="studio-block">
+            <h3>Timeline / Keyframe</h3>
+            <div class="field" style="margin-bottom:6px;">
+              <label>Zaman (scrub) — <span id="tl-time-label">0.00s</span> / <span id="tl-duration-label">10.00s</span></label>
+              <input type="range" id="tl-scrub" min="0" max="10" step="0.033" value="0" style="width:100%;">
+            </div>
+            <div class="studio-row">
+              <button class="btn btn-secondary btn-sm" id="btn-tl-play">Oynat</button>
+              <button class="btn btn-secondary btn-sm" id="btn-tl-pause">Duraklat</button>
+              <button class="btn btn-secondary btn-sm" id="btn-tl-step">Adım</button>
+              <button class="btn btn-secondary btn-sm" id="btn-tl-preview">Önizle (t)</button>
+            </div>
+            <div class="studio-row">
+              <button class="btn btn-secondary btn-sm" id="btn-load-timeline">Yükle</button>
+              <button class="btn btn-secondary btn-sm" id="btn-save-timeline">Kaydet</button>
+              <button class="btn btn-primary btn-sm" id="btn-tl-apply-save">Seçili Node'u Uygula &amp; Kaydet</button>
+            </div>
+            <div class="field"><label>Timeline (JSON: fps,duration,tracks,keyframes)</label><textarea id="tl-json" rows="5" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+            <div id="tl-keyframes" class="muted" style="max-height:120px;overflow:auto;margin-bottom:6px;"></div>
+            <div id="tl-status" class="muted"></div>
+          </section>
+
+          <section class="studio-block">
+            <h3>3D Üretim Sağlayıcıları / Async Job</h3>
+            <div id="providers-list" class="muted">Yükleniyor...</div>
+            <div class="studio-subblock">
+              <div class="field"><label>Provider</label><select id="job-provider"><option value="procedural">procedural</option><option value="external_text_to_3d">external_text_to_3d (hook)</option><option value="external_image_to_3d">external_image_to_3d (hook)</option></select></div>
+              <div class="field"><label>Mode</label><select id="job-mode"><option value="procedural">procedural</option><option value="text_to_3d">text_to_3d</option><option value="image_to_3d">image_to_3d</option></select></div>
+              <div class="field"><label>Prompt / İstek</label><input id="job-prompt" type="text" placeholder="örn: metal kılıç, ahşap masa, insan"></div>
+              <div class="field"><label>Sınıf (opsiyonel, seçili sınıf kullanılır)</label><input id="job-class-id" type="text" placeholder="class id (boş bırakılabilir)"></div>
+              <div class="studio-row">
+                <button class="btn btn-primary btn-sm" id="btn-create-3d-job">Job Oluştur &amp; Çalıştır</button>
+                <button class="btn btn-secondary btn-sm" id="btn-refresh-3d-jobs">Jobları Yenile</button>
+              </div>
+              <div id="jobs-list" class="muted" style="margin-top:6px;max-height:140px;overflow:auto;"></div>
+            </div>
+          </section>
+
+          <section class="studio-block">
+            <h3>Öğrenen Bilgi Modelleri</h3>
+            <div id="learned-knowledge-summary" class="muted">Yükleniyor...</div>
+          </section>
+
+        </div>
+      </aside>
+
+      <section class="viewer-wrap" id="viewer-wrap" aria-label="3D görünüm">
+        <div class="viewer-overlay" aria-hidden="true"></div>
+        <div class="viewer-chrome">
+          <span class="viewer-chrome-title"><span class="viewer-chrome-dot"></span> Perspektif / Viewport</span>
+          <span class="viewer-chrome-meta">glTF · WebGL <span class="studio-meta-sep">·</span> <span class="studio-live-dot"></span> Canlı</span>
+        </div>
+        <div class="viewer-toolbar">
+          <button class="btn btn-secondary btn-sm" id="btn-reset-camera">Kamerayı Sıfırla</button>
+          <button class="btn btn-secondary btn-sm" id="btn-frame">Kadrajla</button>
+          <button class="btn btn-secondary btn-sm" id="btn-toggle-grid">Grid</button>
+          <button class="btn btn-secondary btn-sm" id="btn-toggle-physics">Fizik: Kapalı</button>
+        </div>
+        <div id="viewer-canvas"></div>
+        <div class="viewer-axis" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="viewer-status" id="viewer-status">Hazır. Bir sahne seçin ve glTF yükleyin.</div>
+      </section>
     </div>
-  </div>
-
-  <div class="studio-wrap">
-    <aside class="studio-panel">
-      <h2>Sahneler</h2>
-      <ul class="studio-list" id="scene-list"><li class="muted">Yükleniyor...</li></ul>
-
-      <h3>Varlık Sınıfları (Class → 3D → Sahne)</h3>
-      <p class="muted" style="margin:0 0 8px;">Sınıf seç → düzenle/üret → 3D render → sahneye yerleştir. (identity.locked_fields kimlik koruması)</p>
-      <div class="studio-row">
-        <button class="btn btn-secondary btn-sm" id="btn-new-class">Yeni Sınıf</button>
-        <button class="btn btn-primary btn-sm" id="btn-research-new-class">Araştır & Öğren (Yeni)</button>
-        <button class="btn btn-secondary btn-sm" id="btn-reload-classes">Sınıfları Yenile</button>
-      </div>
-      <div id="class-list" class="studio-list"><li class="muted">Yükleniyor...</li></div>
-      <div id="class-editor" style="margin-top:10px;display:none;border-top:1px solid var(--border);padding-top:10px;">
-        <h4 style="margin:0 0 8px;font-size:0.9rem;">Sınıf Düzenleyici</h4>
-        <div class="field"><label>Ad</label><input id="ce-name" type="text"></div>
-        <div class="field"><label>Kategori</label>
-          <select id="ce-category">
-            <option value="human">human</option><option value="character">character</option><option value="creature">creature</option>
-            <option value="prop">prop</option><option value="weapon">weapon</option><option value="vehicle">vehicle</option>
-            <option value="environment">environment</option><option value="camera">camera</option><option value="light">light</option><option value="other">other</option>
-          </select>
-        </div>
-        <div class="field"><label>Açıklama</label><input id="ce-desc" type="text"></div>
-        <div class="field"><label>Parametreler (JSON)</label><textarea id="ce-params" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-        <div class="field"><label>Bileşen Şablonu (JSON: identity/transform/mesh/skeleton/animation/physics/render)</label><textarea id="ce-components" rows="5" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-        <div class="field"><label>İskelet Şablonu (JSON)</label><textarea id="ce-skeleton" rows="4" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-        <div class="field"><label>Render Şablonu (JSON)</label><textarea id="ce-render" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-        <div class="studio-row">
-          <button class="btn btn-primary btn-sm" id="btn-save-class">Kaydet</button>
-          <button class="btn btn-secondary btn-sm" id="btn-delete-class">Sil</button>
-          <button class="btn btn-secondary btn-sm" id="btn-instantiate-class">Üret & Yerleştir</button>
-          <button class="btn btn-secondary btn-sm" id="btn-research-class">Araştır & Öğren (Güncelle)</button>
-        </div>
-        <div id="ce-meta" class="muted"></div>
-        <pre id="ce-knowledge" class="muted" style="margin-top:6px;white-space:pre-wrap;font-size:11px;max-height:160px;overflow:auto;"></pre>
-      </div>
-
-      <h3>Varlık (glTF/GLB) Yükle</h3>
-      <div class="field">
-        <label>Dosya</label>
-        <input type="file" id="asset-file" accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp">
-      </div>
-      <div class="field">
-        <label>Ad (opsiyonel)</label>
-        <input type="text" id="asset-name" placeholder="Model adı">
-      </div>
-      <button class="btn btn-primary btn-sm" id="btn-upload-asset">Yükle ve Sahneye Ekle</button>
-      <p class="muted" style="margin-top:6px;">Seçili sahneye glTF/glb yükler; mesh node olarak eklenir.</p>
-
-      <h3>Seçili Sahne Bilgisi</h3>
-      <div id="scene-meta" class="muted">Sahne seçilmedi.</div>
-
-      <h3>Düğümler (Nodes)</h3>
-      <div id="node-list" class="node-tree muted">Sahne seçilmedi.</div>
-      <div id="node-editor" style="margin-top:10px;display:none;border-top:1px solid var(--border);padding-top:10px;">
-        <h4 style="margin:0 0 8px;font-size:0.9rem;">Node Düzenleyici</h4>
-        <div class="field"><label>Ad</label><input id="ne-name" type="text"></div>
-        <div class="field"><label>Görünür</label><select id="ne-visible"><option value="true">Evet</option><option value="false">Hayır</option></select></div>
-        <div class="field"><label>Transform (JSON: position/rotation/scale)</label><textarea id="ne-transform" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-        <div class="field"><label>Identity (JSON, locked_fields dahil)</label><textarea id="ne-identity" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-        <div class="field"><label>Skeleton (JSON)</label><textarea id="ne-skeleton" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-        <div class="field"><label>Animation/Pose (JSON)</label><textarea id="ne-animation" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-        <div class="field"><label>Physics (JSON)</label><textarea id="ne-physics" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-        <div class="studio-row">
-          <button class="btn btn-primary btn-sm" id="btn-save-node">Kaydet</button>
-          <button class="btn btn-secondary btn-sm" id="btn-dup-node">Çoğalt</button>
-          <button class="btn btn-secondary btn-sm" id="btn-delete-node">Sil</button>
-        </div>
-        <div class="field" style="margin-top:8px;"><label>Eylem / Pose Preset (animasyon/fizik)</label>
-          <select id="ne-action">
-            <option value="idle">idle (Bekle / pose sıfırla)</option>
-            <option value="walk">walk (Yürü)</option>
-            <option value="run">run (Koş)</option>
-            <option value="raise_arm">raise_arm (Kol kaldır)</option>
-            <option value="wave">wave (El salla)</option>
-            <option value="jump">jump (Zıpla)</option>
-            <option value="crouch">crouch (Çömel)</option>
-            <option value="turn_left">turn_left (Sola dön)</option>
-            <option value="turn_right">turn_right (Sağa dön)</option>
-            <option value="swing_sword">swing_sword (Kılıçla vur)</option>
-          </select>
-          <small class="muted">Eylem uygulanır; detaylı poz/fizik için JSON alanlarını düzenleyip Kaydet veya Keyframe Yakala kullanın. (Poz verisi bileşenlerde saklanır; statik mesh önizlemede transform uygulanır.)</small>
-        </div>
-        <div class="studio-row">
-          <button class="btn btn-secondary btn-sm" id="btn-apply-action">Eylemi Uygula</button>
-          <button class="btn btn-secondary btn-sm" id="btn-capture-keyframe">Keyframe Yakala</button>
-        </div>
-        <div id="ne-meta" class="muted"></div>
-      </div>
-
-      <h3>Timeline / Keyframe</h3>
-      <div class="field" style="margin-bottom:6px;">
-        <label>Zaman (scrub) — <span id="tl-time-label">0.00s</span> / <span id="tl-duration-label">10.00s</span></label>
-        <input type="range" id="tl-scrub" min="0" max="10" step="0.033" value="0" style="width:100%;">
-      </div>
-      <div class="studio-row">
-        <button class="btn btn-secondary btn-sm" id="btn-tl-play">Oynat</button>
-        <button class="btn btn-secondary btn-sm" id="btn-tl-pause">Duraklat</button>
-        <button class="btn btn-secondary btn-sm" id="btn-tl-step">Adım</button>
-        <button class="btn btn-secondary btn-sm" id="btn-tl-preview">Önizle (t)</button>
-      </div>
-      <div class="studio-row">
-        <button class="btn btn-secondary btn-sm" id="btn-load-timeline">Yükle</button>
-        <button class="btn btn-secondary btn-sm" id="btn-save-timeline">Kaydet</button>
-        <button class="btn btn-primary btn-sm" id="btn-tl-apply-save">Seçili Node'u Uygula & Kaydet</button>
-      </div>
-      <div class="field"><label>Timeline (JSON: fps,duration,tracks,keyframes)</label><textarea id="tl-json" rows="5" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-      <div id="tl-keyframes" class="muted" style="max-height:120px;overflow:auto;margin-bottom:6px;"></div>
-      <div id="tl-status" class="muted"></div>
-
-      <h3>3D Üretim Sağlayıcıları / Async Job</h3>
-      <div id="providers-list" class="muted">Yükleniyor...</div>
-      <div style="margin-top:8px;border-top:1px solid var(--border);padding-top:8px;">
-        <div class="field"><label>Provider</label><select id="job-provider"><option value="procedural">procedural</option><option value="external_text_to_3d">external_text_to_3d (hook)</option><option value="external_image_to_3d">external_image_to_3d (hook)</option></select></div>
-        <div class="field"><label>Mode</label><select id="job-mode"><option value="procedural">procedural</option><option value="text_to_3d">text_to_3d</option><option value="image_to_3d">image_to_3d</option></select></div>
-        <div class="field"><label>Prompt / İstek</label><input id="job-prompt" type="text" placeholder="örn: metal kılıç, ahşap masa, insan"></div>
-        <div class="field"><label>Sınıf (opsiyonel, seçili sınıf kullanılır)</label><input id="job-class-id" type="text" placeholder="class id (boş bırakılabilir)"></div>
-        <div class="studio-row">
-          <button class="btn btn-primary btn-sm" id="btn-create-3d-job">Job Oluştur & Çalıştır</button>
-          <button class="btn btn-secondary btn-sm" id="btn-refresh-3d-jobs">Jobları Yenile</button>
-        </div>
-        <div id="jobs-list" class="muted" style="margin-top:6px;max-height:140px;overflow:auto;"></div>
-      </div>
-
-      <h3>Öğrenen Bilgi Modelleri</h3>
-      <div id="learned-knowledge-summary" class="muted">Yükleniyor...</div>
-    </aside>
-
-    <section class="viewer-wrap" id="viewer-wrap">
-      <div class="viewer-toolbar">
-        <button class="btn btn-secondary btn-sm" id="btn-reset-camera">Kamerayı Sıfırla</button>
-        <button class="btn btn-secondary btn-sm" id="btn-frame">Kadrajla</button>
-        <button class="btn btn-secondary btn-sm" id="btn-toggle-grid">Grid</button>
-        <button class="btn btn-secondary btn-sm" id="btn-toggle-physics">Fizik: Kapalı</button>
-      </div>
-      <div id="viewer-canvas"></div>
-      <div class="viewer-status" id="viewer-status">Hazır. Bir sahne seçin ve glTF yükleyin.</div>
-    </section>
-  </div>
 
   </div><!-- /studio-tab-3d -->
 
   <div id="studio-tab-media" class="studio-tab-panel" style="display:none;">
-    <div class="page-header" style="margin-bottom:12px;">
+    <div class="studio-page-head">
       <div>
-        <h1 style="margin:0;font-size:1.4rem;">Video &amp; Medya</h1>
-        <p class="muted" style="margin:4px 0 0;">Video ve 2D görsel üretimi, listeleme, önizleme ve indirme. Studio bağımsız çalışır.</p>
+        <span class="studio-eyebrow">Çalışma alanı / Media</span>
+        <h1>Video &amp; Medya</h1>
+        <p>Video ve 2D görsel üretimi, listeleme, önizleme ve indirme. Studio bağımsız çalışır.</p>
       </div>
     </div>
+
     <div class="media-wrap">
+      <div class="media-section-head"><span class="studio-eyebrow">Pipeline 01 / Video</span></div>
       <div class="media-grid">
         <section class="media-card" aria-label="Video üretimi">
           <h2>Video Üretimi</h2>
@@ -243,15 +232,15 @@
             {% csrf_token %}
             <textarea id="media-video-prompt" name="prompt" placeholder="Örnek: Gün batımında deniz kenarında koşan bir at, sinematik..."></textarea>
             <div class="media-row">
-              <div><label class="media-muted" for="media-video-duration">Süre (sn)</label><input id="media-video-duration" name="duration" type="number" min="1" max="300" value="10"></div>
-              <div><label class="media-muted" for="media-video-format">Format</label><select id="media-video-format" name="format"><option value="mp4">MP4</option><option value="gif">GIF</option><option value="webm">WebM</option></select></div>
+              <div><label for="media-video-duration">Süre (sn)</label><input id="media-video-duration" name="duration" type="number" min="1" max="300" value="10"></div>
+              <div><label for="media-video-format">Format</label><select id="media-video-format" name="format"><option value="mp4">MP4</option><option value="gif">GIF</option><option value="webm">WebM</option></select></div>
             </div>
             <div class="media-row">
-              <div><label class="media-muted" for="media-video-resolution">Çözünürlük</label><input id="media-video-resolution" name="resolution" type="text" value="1920x1080" placeholder="1920x1080"></div>
-              <div><label class="media-muted" for="media-video-provider">Provider (opsiyonel)</label><input id="media-video-provider" name="provider" type="text" placeholder="varsayılan"></div>
+              <div><label for="media-video-resolution">Çözünürlük</label><input id="media-video-resolution" name="resolution" type="text" value="1920x1080" placeholder="1920x1080"></div>
+              <div><label for="media-video-provider">Provider (opsiyonel)</label><input id="media-video-provider" name="provider" type="text" placeholder="varsayılan"></div>
             </div>
             <div>
-              <label class="media-muted" for="media-video-file">Dosya (opsiyonel, görsel/video girdi)</label>
+              <label for="media-video-file">Dosya (opsiyonel, görsel/video girdi)</label>
               <input id="media-video-file" name="file" type="file" accept="video/*,image/*">
             </div>
             <div class="media-row">
@@ -263,8 +252,8 @@
           <div class="media-progress"><div id="media-video-progress"></div></div>
           <video id="media-video-preview" class="media-preview" controls playsinline></video>
           <div id="media-video-download-wrap" style="display:none;margin-top:8px;"><a id="media-video-download" class="media-btn" href="#" download>Videoyu indir</a></div>
-          <div id="media-video-edit-wrap" style="display:none;margin-top:12px;border-top:1px solid var(--border);padding-top:10px;">
-            <h3 style="margin:0 0 6px;font-size:0.95rem;">Video Düzenleme</h3>
+          <div id="media-video-edit-wrap" class="studio-editor" style="display:none;margin-top:12px;">
+            <h3>Video Düzenleme</h3>
             <form id="media-video-edit-form" class="media-form">
               <textarea id="media-video-edit-instruction" placeholder="Düzenleme talimatı (örn. ilk 3 saniyeyi kes, hızlandır...)"></textarea>
               <button type="submit" class="media-btn" id="media-video-edit-submit">Düzenleme isteği gönder</button>
@@ -274,15 +263,16 @@
         </section>
 
         <section class="media-card" aria-label="Video işleri">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-            <h2 style="margin:0;">Video İşleri</h2>
-            <button type="button" class="media-btn secondary" id="media-video-refresh" style="padding:6px 10px;font-size:0.8rem;">Yenile</button>
-          </div>
+          <header class="media-card-head">
+            <h2>Video İşleri</h2>
+            <button type="button" class="media-btn secondary" id="media-video-refresh">Yenile</button>
+          </header>
           <p class="media-muted">Son video üretim/düzenleme işleri. Seçerek önizleyin.</p>
           <div class="media-jobs" id="media-video-jobs"><div class="media-empty">Yükleniyor...</div></div>
         </section>
       </div>
 
+      <div class="media-section-head"><span class="studio-eyebrow">Pipeline 02 / Görsel</span></div>
       <div class="media-grid">
         <section class="media-card" aria-label="2D görsel üretimi">
           <h2>2D Görsel Üretimi</h2>
@@ -291,12 +281,12 @@
             {% csrf_token %}
             <textarea id="media-image-prompt" name="prompt" placeholder="Örnek: sisli bir ormanda parlayan mantarlar, dijital sanat..."></textarea>
             <div class="media-row">
-              <div><label class="media-muted" for="media-image-width">Genişlik</label><input id="media-image-width" name="width" type="number" min="64" max="2048" value="1024"></div>
-              <div><label class="media-muted" for="media-image-height">Yükseklik</label><input id="media-image-height" name="height" type="number" min="64" max="2048" value="1024"></div>
+              <div><label for="media-image-width">Genişlik</label><input id="media-image-width" name="width" type="number" min="64" max="2048" value="1024"></div>
+              <div><label for="media-image-height">Yükseklik</label><input id="media-image-height" name="height" type="number" min="64" max="2048" value="1024"></div>
             </div>
             <div class="media-row">
-              <div><label class="media-muted" for="media-image-format">Format</label><select id="media-image-format" name="format"><option value="png">PNG</option><option value="jpg">JPG</option><option value="webp">WEBP</option></select></div>
-              <div><label class="media-muted" for="media-image-provider">Provider (opsiyonel)</label><input id="media-image-provider" name="provider" type="text" placeholder="varsayılan"></div>
+              <div><label for="media-image-format">Format</label><select id="media-image-format" name="format"><option value="png">PNG</option><option value="jpg">JPG</option><option value="webp">WEBP</option></select></div>
+              <div><label for="media-image-provider">Provider (opsiyonel)</label><input id="media-image-provider" name="provider" type="text" placeholder="varsayılan"></div>
             </div>
             <div class="media-row">
               <button type="submit" class="media-btn" id="media-image-submit">Görsel Üret</button>
@@ -310,10 +300,10 @@
         </section>
 
         <section class="media-card" aria-label="Görsel işleri">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-            <h2 style="margin:0;">Görsel İşleri</h2>
-            <button type="button" class="media-btn secondary" id="media-image-refresh" style="padding:6px 10px;font-size:0.8rem;">Yenile</button>
-          </div>
+          <header class="media-card-head">
+            <h2>Görsel İşleri</h2>
+            <button type="button" class="media-btn secondary" id="media-image-refresh">Yenile</button>
+          </header>
           <p class="media-muted">Son 2D görsel işleri. Seçerek önizleyin.</p>
           <div class="media-jobs" id="media-image-jobs"><div class="media-empty">Yükleniyor...</div></div>
         </section>

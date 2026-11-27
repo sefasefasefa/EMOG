@@ -262,6 +262,9 @@ class WhatsAppSession(models.Model):
         ('not_initialized', 'Not Initialized'),
         ('initializing', 'Initializing'),
         ('qr_ready', 'QR Code Ready'),
+        ('pairing_code', 'Pairing Code'),
+        ('pairing_retry', 'Pairing Retrying'),
+        ('pairing_failed', 'Pairing Failed'),
         ('authenticated', 'Authenticated'),
         ('connected', 'Connected'),
         ('disconnected', 'Disconnected'),
@@ -333,12 +336,38 @@ class WhatsAppSession(models.Model):
         self.status = 'qr_ready'
         self.save(update_fields=['last_qr_code', 'last_qr_at', 'status', 'updated_at'])
 
+    def clear_identity(self):
+        """Bağlantı koptuğunda eski hesap bilgisini siler.
+
+        Aksi halde 'Bağlı hesap: X' yazısı, canlı bağlantı yokken bile
+        arayüzde görünmeye devam eder ve kullanıcıyı yanıltır.
+        """
+        self.phone_number = ''
+        self.pushname = ''
+        self.platform = ''
+        self.wid = ''
+
     def set_disconnected(self, reason=''):
         """Mark as disconnected."""
         self.status = 'disconnected'
         self.disconnected_at = timezone.now()
         self.session_data = {'disconnect_reason': reason}
-        self.save(update_fields=['status', 'disconnected_at', 'session_data', 'updated_at'])
+        self.clear_identity()
+        self.save(update_fields=[
+            'status', 'disconnected_at', 'session_data',
+            'phone_number', 'pushname', 'platform', 'wid', 'updated_at'
+        ])
+
+    def set_auth_failed(self, reason=''):
+        """Cihaz telefondan kaldırıldı / oturum geçersiz."""
+        self.status = 'auth_failed'
+        self.disconnected_at = timezone.now()
+        self.session_data = {'auth_error': reason}
+        self.clear_identity()
+        self.save(update_fields=[
+            'status', 'disconnected_at', 'session_data',
+            'phone_number', 'pushname', 'platform', 'wid', 'updated_at'
+        ])
 
 
 class WhatsAppMessage(models.Model):

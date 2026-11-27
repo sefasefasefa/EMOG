@@ -2,14 +2,18 @@
 WhatsApp API Views - REST endpoints for WhatsApp Web integration.
 Each user connects their own WhatsApp account via QR code.
 """
+import functools
 import json
 import logging
+import random
 import re
+import time
 import uuid
 from datetime import timedelta, datetime, timezone as dt_timezone
 
 import requests
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.http import JsonResponse
 from django.utils import timezone
 from django.utils.decorators import method_decorator
@@ -17,6 +21,7 @@ from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
 from django.db import models
+from django.db.utils import OperationalError
 from .models import (
     WhatsAppSession, WhatsAppMessage, WhatsAppChat, WhatsAppContact,
     User
@@ -30,12 +35,76 @@ WHATSAPP_SERVICE_URL = getattr(settings, 'WHATSAPP_SERVICE_URL', 'http://localho
 WHATSAPP_SERVICE_TOKEN = getattr(settings, 'WHATSAPP_SERVICE_TOKEN', '')
 
 
+def retry_on_db_lock(func):
+    """SQLite yazma kilitlerinde webhook işlemini kısa gecikmelerle tekrarla."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        for attempt in range(8):
+            try:
+                return func(*args, **kwargs)
+            except OperationalError as exc:
+                if 'locked' not in str(exc).lower() or attempt == 7:
+                    raise
+                time.sleep(0.1 * (attempt + 1) + random.random() * 0.1)
+    return wrapper
+
+
 def get_whatsapp_service_headers():
     """Headers for WhatsApp service API calls."""
     headers = {'Content-Type': 'application/json'}
     if WHATSAPP_SERVICE_TOKEN:
         headers['Authorization'] = f'Bearer {WHATSAPP_SERVICE_TOKEN}'
     return headers
+
+
+def fetch_diagnostics(user_id):
+    """Node servisinin kullanıcıya ait son tanılama olaylarını getirir."""
+    try:
+        response = requests.get(
+            f'{WHATSAPP_SERVICE_URL}/api/diagnostics/{user_id}?limit=100',
+            headers=get_whatsapp_service_headers(),
+            timeout=5,
+        )
+        if response.status_code == 200:
+            events = response.json().get('events') or []
+            return events if isinstance(events, list) else []
+    except requests.RequestException as exc:
+        logger.warning("WhatsApp diagnostics unavailable: %s", exc)
+    return []
+
+
+def fetch_history(user_id, chat_jid, data):
+    """Telefondan eski mesaj paketi iste (on-demand history sync)."""
+    try:
+        response = requests.post(
+            f'{WHATSAPP_SERVICE_URL}/api/history/{user_id}/{chat_jid}',
+            headers=get_whatsapp_service_headers(),
+            json=data,
+            timeout=15,
+        )
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {'success': False, 'error': response.text[:200]}
+        if response.status_code >= 400:
+            return {'success': False, 'error': payload.get('error', 'History request failed')}
+        return payload
+    except requests.RequestException as exc:
+        logger.warning("WhatsApp history request failed: %s", exc)
+        return {'success': False}
+
+
+PAIRING_ERROR_KEYS = (
+    'pairing_error', 'retry_attempt', 'next_retry_at', 'reason_code',
+)
+
+
+def clear_pairing_error_state(data):
+    """Yeni kod/ bağlantı sonrası eski hata ve retry alanlarını siler."""
+    result = dict(data) if isinstance(data, dict) else {}
+    for key in PAIRING_ERROR_KEYS:
+        result.pop(key, None)
+    return result
 
 
 def normalize_phone_number(country_code, phone):
@@ -119,6 +188,66 @@ class WhatsAppBaseView(View):
 class WhatsAppStatusView(WhatsAppBaseView):
     """Get WhatsApp connection status for current user."""
     
+    @staticmethod
+    def _build_payload(session, service_data=None, service_available=True):
+        """Servis yanıtı ve yerel oturum için tek durum sözlüğü üretir."""
+        service_data = service_data or {}
+        status = service_data.get('status') or getattr(session, 'status', 'not_initialized')
+        connected = bool(service_data.get('connected', getattr(session, 'is_connected', False)))
+        info = service_data.get('info')
+        session_data = getattr(session, 'session_data', None)
+        if not isinstance(session_data, dict):
+            session_data = {}
+        phone = service_data.get('phone') or getattr(session, 'phone_number', '') or ''
+        name = service_data.get('name') or getattr(session, 'pushname', '') or ''
+        if info and not name:
+            name = info.get('pushname') or ''
+        if not connected:
+            phone, name = '', ''
+
+        message = ''
+        if not connected:
+            if status in ('auth_failed', 'logged_out'):
+                message = 'WhatsApp bağlantısı koptu — cihaz yeniden bağlanmalı.'
+            elif status in ('disconnected', 'pairing_failed'):
+                message = 'Bağlantı koptu — yeniden bağlanın.'
+            if session_data.get('pairing_error'):
+                message = str(session_data['pairing_error'])
+
+        def first(*values):
+            for value in values:
+                if value is not None and value != '':
+                    return value
+            return None
+
+        # Yerel hata alanları yalnızca retry/failed durumlarında geçerlidir;
+        # yeni kod üretildikten sonra eski hata arayüzü gizlemesin.
+        local_pairing = session_data if status in ('pairing_retry', 'pairing_failed') else {}
+        # Servis yanıt vermiyorsa veritabanındaki eski kodu gösterme; kullanıcı
+        # "yeni kod al" diyip yine eski kodu görür.
+        local_code = (
+            session_data.get('pairing_code')
+            if service_available and status == 'pairing_code'
+            else None
+        )
+
+        return {
+            'connected': connected,
+            'status': status,
+            'info': info if connected else None,
+            'hasQr': bool(service_data.get('hasQr', getattr(session, 'last_qr_code', ''))),
+            'pairingCode': first(service_data.get('pairingCode'), local_code),
+            'pairingError': first(service_data.get('pairingError'), local_pairing.get('pairing_error')),
+            'retryAttempt': first(service_data.get('retryAttempt'), local_pairing.get('retry_attempt')),
+            'nextRetryAt': first(service_data.get('nextRetryAt'), local_pairing.get('next_retry_at')),
+            'deadlineAt': service_data.get('deadlineAt'),
+            'autoReconnect': service_data.get('autoReconnect', True),
+            'historyStats': service_data.get('historyStats'),
+            'phone': phone,
+            'name': name,
+            'message': message,
+        }
+
     def get(self, request):
         try:
             session = WhatsAppSession.objects.get(user=self.user)
@@ -126,9 +255,14 @@ class WhatsAppStatusView(WhatsAppBaseView):
             return JsonResponse({
                 'connected': False,
                 'status': 'not_initialized',
-                'message': 'WhatsApp not initialized. Call /api/whatsapp/init/ to start.'
+                'message': 'WhatsApp not initialized. Call /api/whatsapp/init/ to start.',
+                'pairingCode': None,
             })
-        
+
+        # Servis düşmüşse status isteği bile onu yeniden başlatır; aksi halde
+        # arayüz eski kod/soket durumuna takılır.
+        ensure_service_running(wait_seconds=2)
+
         # Also check with service for real-time status
         try:
             response = requests.get(
@@ -138,36 +272,14 @@ class WhatsAppStatusView(WhatsAppBaseView):
             )
             if response.status_code == 200:
                 service_data = response.json()
-                # Update local session if status changed
                 if service_data.get('status') != session.status:
                     self._update_session_from_service(session, service_data)
-                return JsonResponse({
-                    'connected': service_data.get('connected', False),
-                    'status': service_data.get('status'),
-                    'info': service_data.get('info'),
-                    'hasQr': service_data.get('hasQr', False),
-                    'pairingCode': service_data.get('pairingCode') or (session.session_data or {}).get('pairing_code'),
-                    'phone': session.phone_number,
-                    'name': session.pushname
-                })
+                return JsonResponse(self._build_payload(session, service_data))
         except requests.RequestException as e:
             logger.warning(f"WhatsApp service unreachable: {e}")
-        
-        # Fallback to local data
-        return JsonResponse({
-            'connected': session.is_connected,
-            'status': session.status,
-            'info': {
-                'phone': session.phone_number,
-                'pushname': session.pushname,
-                'platform': session.platform,
-                'wid': session.wid
-            } if session.is_connected else None,
-            'hasQr': bool(session.last_qr_code),
-            'pairingCode': (session.session_data or {}).get('pairing_code'),
-            'phone': session.phone_number,
-            'name': session.pushname
-        })
+
+        # Fallback to local data (eski pairing kodu gizlenir)
+        return JsonResponse(self._build_payload(session, service_available=False))
     
     def _update_session_from_service(self, session, service_data):
         """Update local session from service data."""
@@ -207,13 +319,21 @@ class WhatsAppQRView(WhatsAppBaseView):
         if session.is_connected:
             return JsonResponse({'qr': None, 'message': 'Already connected'})
         
-        # Try to get fresh QR from service
+        # "QR Yenile" düğmesi yeni bir oturum açıp taze QR ister.
+        refresh = str(request.GET.get('refresh', '')).lower() in ('1', 'true')
         try:
-            response = requests.get(
-                f'{WHATSAPP_SERVICE_URL}/api/qr/{self.user.id}',
-                headers=get_whatsapp_service_headers(),
-                timeout=5
-            )
+            if refresh:
+                response = requests.post(
+                    f'{WHATSAPP_SERVICE_URL}/api/refresh-qr/{self.user.id}',
+                    headers=get_whatsapp_service_headers(),
+                    timeout=40
+                )
+            else:
+                response = requests.get(
+                    f'{WHATSAPP_SERVICE_URL}/api/qr/{self.user.id}',
+                    headers=get_whatsapp_service_headers(),
+                    timeout=5
+                )
             if response.status_code == 200:
                 data = response.json()
                 qr = data.get('qr')
@@ -322,7 +442,13 @@ class WhatsAppPairView(WhatsAppBaseView):
             session, _ = WhatsAppSession.objects.get_or_create(user=self.user)
             if payload.get('code'):
                 session.status = 'pairing_code'
-                session.save(update_fields=['status', 'updated_at'])
+                session.last_qr_code = ''
+                session.session_data = {
+                    **clear_pairing_error_state(session.session_data),
+                    'pairing_code': payload['code'],
+                    'pairing_phone': payload.get('phone', ''),
+                }
+                session.save(update_fields=['status', 'last_qr_code', 'session_data', 'updated_at'])
             return JsonResponse(payload)
         except requests.RequestException as exc:
             logger.warning("WhatsApp pairing code isteği başarısız: %s", exc)
@@ -330,6 +456,54 @@ class WhatsAppPairView(WhatsAppBaseView):
                 {'success': False, 'error': f'WhatsApp servisi çalışmıyor: {exc}'},
                 status=503,
             )
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class WhatsAppDiagnosticsView(WhatsAppBaseView):
+    """Pairing adımlarının sunucu tarafı loglarını arayüze verir."""
+
+    def get(self, request):
+        return JsonResponse({'events': fetch_diagnostics(self.user.id)})
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class WhatsAppHistoryView(WhatsAppBaseView):
+    """Eski mesajları on-demand olarak telefondan ister."""
+
+    def post(self, request):
+        try:
+            data = json.loads(request.body or b'{}')
+        except (TypeError, json.JSONDecodeError):
+            data = {}
+        chat_id = str(data.get('chat_id') or '').strip()
+        if not chat_id or '@' not in chat_id:
+            return JsonResponse({'success': False, 'error': 'Geçerli bir sohbet gerekli'}, status=400)
+        result = fetch_history(self.user.id, chat_id, {
+            'count': data.get('count', 50),
+            'oldestMsgId': data.get('oldest_msg_id', ''),
+            'oldestMsgTimestamp': data.get('oldest_msg_timestamp', 0),
+            'oldestMsgFromMe': bool(data.get('oldest_msg_from_me', False)),
+        })
+        status = 200 if result.get('success') else 400
+        return JsonResponse(result, status=status)
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class WhatsAppServiceConfigView(View):
+    """Node servisinin kullanıcı ayarlarını servis token'ı ile okuması."""
+
+    def get(self, request, user_id):
+        auth_header = request.headers.get('Authorization', '')
+        if not WHATSAPP_SERVICE_TOKEN or auth_header != f'Bearer {WHATSAPP_SERVICE_TOKEN}':
+            return JsonResponse({'error': 'Unauthorized'}, status=401)
+        try:
+            user = User.objects.filter(id=user_id).first()
+        except (ValueError, ValidationError):
+            return JsonResponse({'error': 'Invalid user id'}, status=400)
+        if not user:
+            return JsonResponse({'error': 'User not found'}, status=404)
+        session = WhatsAppSession.objects.filter(user=user).first()
+        return JsonResponse({'auto_reconnect': bool(session.auto_reconnect) if session else True})
 
 
 @method_decorator(csrf_exempt, name='dispatch')
@@ -434,7 +608,8 @@ class WhatsAppSendView(WhatsAppBaseView):
 @method_decorator(csrf_exempt, name='dispatch')
 class WhatsAppChatsView(WhatsAppBaseView):
     """Get WhatsApp chats for current user."""
-    
+
+    @retry_on_db_lock
     def get(self, request):
         try:
             session = WhatsAppSession.objects.get(user=self.user)
@@ -518,7 +693,14 @@ class WhatsAppChatsView(WhatsAppBaseView):
                     'unread_count': chat_data.get('unreadCount', 0),
                     'last_message_body': chat_data.get('lastMessage', {}).get('body', '') if chat_data.get('lastMessage') else '',
                     'last_message_from_me': chat_data.get('lastMessage', {}).get('fromMe', False) if chat_data.get('lastMessage') else False,
-                    'last_message_at': timezone.datetime.fromtimestamp(chat_data['lastMessage']['timestamp'] / 1000, tz=timezone.utc) if chat_data.get('lastMessage', {}).get('timestamp') else None,
+                    'last_message_at': (
+                        timezone.datetime.fromtimestamp(
+                            chat_data['lastMessage']['timestamp'] / 1000, tz=timezone.utc
+                        )
+                        if isinstance(chat_data.get('lastMessage'), dict)
+                        and chat_data['lastMessage'].get('timestamp')
+                        else None
+                    ),
                     'raw_data': chat_data
                 }
             )
@@ -527,7 +709,8 @@ class WhatsAppChatsView(WhatsAppBaseView):
 @method_decorator(csrf_exempt, name='dispatch')
 class WhatsAppContactsView(WhatsAppBaseView):
     """Get WhatsApp contacts for current user."""
-    
+
+    @retry_on_db_lock
     def get(self, request):
         try:
             session = WhatsAppSession.objects.get(user=self.user)
@@ -596,7 +779,8 @@ class WhatsAppContactsView(WhatsAppBaseView):
 @method_decorator(csrf_exempt, name='dispatch')
 class WhatsAppMessagesView(WhatsAppBaseView):
     """Get messages for a specific chat."""
-    
+
+    @retry_on_db_lock
     def get(self, request, chat_id):
         try:
             session = WhatsAppSession.objects.get(user=self.user)
@@ -671,7 +855,7 @@ class WhatsAppMessagesView(WhatsAppBaseView):
                     'media_data': msg_data.get('media', {}).get('data', '') if msg_data.get('media') else '',
                     'media_filename': msg_data.get('media', {}).get('filename', '') if msg_data.get('media') else '',
                     'from_number': msg_data.get('from', ''),
-                    'from_name': msg_data.get('contact', {}).get('name', ''),
+                    'from_name': msg_data.get('fromName') or msg_data.get('contact', {}).get('name', ''),
                     'to_number': msg_data.get('to', '').replace('@c.us', ''),
                     'chat_name': msg_data.get('chat', {}).get('name', ''),
                     'chat_is_group': msg_data.get('chat', {}).get('isGroup', False),
@@ -679,6 +863,93 @@ class WhatsAppMessagesView(WhatsAppBaseView):
                     'raw_data': msg_data
                 }
             )
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class WhatsAppSearchView(WhatsAppBaseView):
+    """Sohbet adı ve mesaj metninde arama."""
+
+    def get(self, request):
+        query = str(request.GET.get('q', '')).strip()
+        if not query:
+            return JsonResponse({'chats': [], 'messages': []})
+        try:
+            session = WhatsAppSession.objects.get(user=self.user)
+        except WhatsAppSession.DoesNotExist:
+            return JsonResponse({'chats': [], 'messages': []})
+
+        if session.is_connected:
+            try:
+                response = requests.get(
+                    f'{WHATSAPP_SERVICE_URL}/api/search/{self.user.id}',
+                    headers=get_whatsapp_service_headers(),
+                    params={'q': query},
+                    timeout=10,
+                )
+                if response.status_code == 200:
+                    data = response.json()
+                    return JsonResponse({
+                        'chats': data.get('chats', []),
+                        'messages': data.get('messages', []),
+                    })
+            except requests.RequestException as exc:
+                logger.warning('WhatsApp search failed: %s', exc)
+
+        chats = [{
+            'id': chat.chat_id,
+            'name': chat.name,
+            'isGroup': chat.is_group,
+            'unreadCount': chat.unread_count,
+            'lastMessage': {
+                'body': chat.last_message_body,
+                'fromMe': chat.last_message_from_me,
+                'timestamp': int(chat.last_message_at.timestamp() * 1000) if chat.last_message_at else None,
+            } if chat.last_message_at else None,
+        } for chat in WhatsAppChat.objects.filter(session=session, name__icontains=query)[:20]]
+        messages = [{
+            'id': message.whatsapp_id,
+            'chatId': message.chat_id,
+            'chatName': message.chat_name or message.chat_id,
+            'isGroup': message.chat_is_group,
+            'fromName': message.from_name,
+            'body': message.body,
+            'timestamp': int(message.timestamp.timestamp() * 1000) if message.timestamp else 0,
+            'fromMe': message.direction == 'outbound',
+        } for message in WhatsAppMessage.objects.filter(
+            session=session, body__icontains=query
+        ).order_by('-timestamp')[:50]]
+        return JsonResponse({'chats': chats, 'messages': messages})
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class WhatsAppNicknameView(WhatsAppBaseView):
+    """Kayıtlı olmayan bir sohbete elle isim verir."""
+
+    def post(self, request, chat_id):
+        try:
+            data = json.loads(request.body or b'{}')
+        except (TypeError, json.JSONDecodeError):
+            data = {}
+        name = str(data.get('name') or '').strip()
+        if not name:
+            return JsonResponse({'success': False, 'error': 'İsim gerekli'}, status=400)
+        try:
+            response = requests.post(
+                f'{WHATSAPP_SERVICE_URL}/api/nickname/{self.user.id}/{chat_id}',
+                headers=get_whatsapp_service_headers(),
+                json={'name': name},
+                timeout=10,
+            )
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = {}
+            if response.status_code >= 400:
+                return JsonResponse(payload, status=response.status_code)
+            WhatsAppChat.objects.filter(session__user=self.user, chat_id=chat_id).update(name=name)
+            return JsonResponse({'success': True, 'name': name})
+        except requests.RequestException as exc:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=503)
 
 
 @method_decorator(csrf_exempt, name='dispatch')
@@ -719,15 +990,47 @@ class WhatsAppWebhookView(View):
 
         elif event == 'pairing_code':
             session.status = 'pairing_code'
+            # Kod akışında eski QR görünmesin.
+            session.last_qr_code = ''
             session.session_data = {
-                **(session.session_data if isinstance(session.session_data, dict) else {}),
+                **clear_pairing_error_state(session.session_data),
                 'pairing_code': event_data.get('code', ''),
                 'pairing_phone': event_data.get('phone', ''),
             }
-            session.save(update_fields=['status', 'session_data', 'updated_at'])
+            session.save(update_fields=['status', 'last_qr_code', 'session_data', 'updated_at'])
         
+        elif event == 'pairing_retry':
+            session.status = 'pairing_retry'
+            session.last_qr_code = ''
+            session.session_data = {
+                **(session.session_data if isinstance(session.session_data, dict) else {}),
+                'retry_attempt': event_data.get('attempt', 1),
+                'next_retry_at': event_data.get('nextRetryAt'),
+                'pairing_error': event_data.get('error') or event_data.get('reason', ''),
+                'reason_code': event_data.get('reasonCode'),
+            }
+            session.save(update_fields=['status', 'last_qr_code', 'session_data', 'updated_at'])
+
+        elif event == 'pairing_failed':
+            session.status = 'pairing_failed'
+            session.last_qr_code = ''
+            session.session_data = {
+                **(session.session_data if isinstance(session.session_data, dict) else {}),
+                'retry_attempt': event_data.get('attempt'),
+                'pairing_error': event_data.get('reason') or event_data.get('error', ''),
+                'reason_code': event_data.get('reasonCode'),
+            }
+            session.clear_identity()
+            session.save(update_fields=[
+                'status', 'last_qr_code', 'session_data',
+                'phone_number', 'pushname', 'platform', 'wid', 'updated_at',
+            ])
+
         elif event == 'connected':
             info = event_data.get('info', {})
+            session.session_data = clear_pairing_error_state(session.session_data)
+            session.session_data.pop('pairing_code', None)
+            session.save(update_fields=['session_data', 'updated_at'])
             session.update_from_client(info)
         
         elif event == 'disconnected':
@@ -741,7 +1044,10 @@ class WhatsAppWebhookView(View):
         
         elif event == 'message_received':
             self._handle_incoming_message(session, event_data)
-        
+
+        elif event == 'history_messages':
+            self._handle_history_messages(session, event_data.get('messages', []))
+
         elif event == 'message_ack':
             self._handle_message_ack(session, event_data)
         
@@ -752,7 +1058,48 @@ class WhatsAppWebhookView(View):
             WhatsAppContact.objects.filter(session=session).delete()
         
         return JsonResponse({'ok': True})
-    
+
+    @retry_on_db_lock
+    def _handle_history_messages(self, session, messages):
+        """Node geçmiş cache'inden gelen mesajları toplu olarak kaydet."""
+        if not isinstance(messages, list):
+            return
+        for msg_data in messages:
+            message_id = str(msg_data.get('id') or '').strip()
+            if not message_id:
+                continue
+            chat_data = msg_data.get('chat') or {}
+            chat_id = str(chat_data.get('id') or msg_data.get('to') or '')
+            raw_timestamp = msg_data.get('timestamp')
+            try:
+                timestamp = timezone.datetime.fromtimestamp(
+                    float(raw_timestamp) / 1000, tz=dt_timezone.utc
+                )
+            except (TypeError, ValueError, OSError, OverflowError):
+                timestamp = timezone.now()
+
+            WhatsAppMessage.objects.update_or_create(
+                session=session,
+                whatsapp_id=message_id,
+                defaults={
+                    'chat_id': chat_id,
+                    'direction': 'outbound' if msg_data.get('fromMe') else 'inbound',
+                    'status': 'sent' if msg_data.get('fromMe') else 'delivered',
+                    'message_type': msg_data.get('type') or 'text',
+                    'body': str(msg_data.get('body') or ''),
+                    'from_number': str(msg_data.get('from') or ''),
+                    'from_name': str(
+                        msg_data.get('fromName') or chat_data.get('name') or ''
+                    ),
+                    'to_number': str(msg_data.get('to') or '').replace('@c.us', ''),
+                    'chat_name': str(chat_data.get('name') or ''),
+                    'chat_is_group': bool(chat_data.get('isGroup')),
+                    'timestamp': timestamp,
+                    'raw_data': msg_data,
+                },
+            )
+
+    @retry_on_db_lock
     def _handle_incoming_message(self, session, msg_data):
         """Process incoming message from webhook."""
         message_id = str(msg_data.get('id') or '')
@@ -784,7 +1131,7 @@ class WhatsAppWebhookView(View):
             media_data=msg_data.get('media', {}).get('data', '') if msg_data.get('media') else '',
             media_filename=msg_data.get('media', {}).get('filename', '') if msg_data.get('media') else '',
             from_number=str(msg_data.get('from', '')).replace('@c.us', '').replace('@s.whatsapp.net', ''),
-            from_name=msg_data.get('contact', {}).get('name', ''),
+            from_name=msg_data.get('fromName') or msg_data.get('contact', {}).get('name', ''),
             to_number=chat_id if from_me else session.phone_number,
             chat_name=chat_data.get('name', ''),
             chat_is_group=chat_data.get('isGroup', False),
@@ -844,6 +1191,7 @@ class WhatsAppWebhookView(View):
         except Exception as exc:
             logger.debug("WhatsApp remote kuyruğa alınamadı: %s", exc)
     
+    @retry_on_db_lock
     def _handle_message_ack(self, session, ack_data):
         """Update message status on acknowledgment."""
         message_id = ack_data.get('messageId')

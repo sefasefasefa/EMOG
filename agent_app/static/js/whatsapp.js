@@ -19,6 +19,16 @@
             this.maxReconnectAttempts = 5;
         }
 
+        setMobileView(view) {
+            const page = document.getElementById('whatsapp-page');
+            if (!page) return;
+            page.classList.remove('mobile-chat-open');
+            const className = window.whatsappUI
+                ? window.whatsappUI.mobileViewClass(view)
+                : (view === 'chat' ? 'mobile-chat-open' : '');
+            if (className) page.classList.add(className);
+        }
+
         init(userId) {
             this.userId = userId;
             // socket.io sunucusu ile ham WebSocket uyumsuz; QR/durum için
@@ -313,9 +323,9 @@
             }
         }
 
-        async loadQRCode() {
+        async loadQRCode(refresh = false) {
             try {
-                const response = await fetch('/api/whatsapp/qr/', {
+                const response = await fetch(refresh ? '/api/whatsapp/qr/?refresh=1' : '/api/whatsapp/qr/', {
                     credentials: 'include'
                 });
                 const data = await response.json();
@@ -398,16 +408,21 @@
 
             this.chats.forEach(chat => {
                 const el = document.createElement('div');
-                el.className = 'chat-item' + (chat.unreadCount > 0 ? ' unread' : '');
+                const isActive = chat.id === this.currentChatId;
+                el.className = 'chat-item' + (chat.unreadCount > 0 ? ' unread' : '') + (isActive ? ' active' : '');
                 el.dataset.chatId = chat.id;
                 el.dataset.unread = chat.unreadCount;
+                const needsName = /^(Kayıtlı olmayan kişi|Grup|Kanal|Kişi ·)/.test(chat.name || '');
+                const renameBtn = needsName
+                    ? `<button type="button" class="wa-rename-btn" data-chat-id="${this.escapeHtml(chat.id)}" title="İsim ver" aria-label="İsim ver">✎</button>`
+                    : '';
                 el.innerHTML = `
                     <div class="chat-avatar">
                         ${chat.isGroup ? '👥' : '👤'}
                     </div>
                     <div class="chat-info">
-                        <div class="chat-name">${this.escapeHtml(chat.name || 'Bilinmeyen')}</div>
-                        <div class="chat-preview">${this.escapeHtml(chat.lastMessage?.body || 'Mesaj yok')}</div>
+                        <div class="chat-name"><span class="wa-chat-name-text">${this.escapeHtml(chat.name || 'Bilinmeyen')}</span>${renameBtn}</div>
+                        <div class="chat-preview">${this.escapeHtml(chat.lastMessage?.body || 'Geçmiş yüklenmedi')}</div>
                     </div>
                     <div class="chat-meta">
                         <span class="chat-time">${chat.lastMessage ? this.formatTime(new Date(chat.lastMessage.timestamp).getTime()) : ''}</span>
@@ -419,7 +434,7 @@
             });
         }
 
-        async openChat(chatId, name, isGroup) {
+        async openChat(chatId, name, isGroup, focusMessageId = null) {
             this.currentChatId = chatId;
             
             // Update UI
@@ -439,11 +454,29 @@
 
             // Load messages
             await this.loadMessages(chatId);
+            // Mobilde konuşma tam ekran açılır.
+            this.setMobileView('chat');
+            if (focusMessageId) this.focusMessage(focusMessageId);
+        }
+
+        focusMessage(messageId) {
+            let attempts = 0;
+            const find = () => {
+                const el = document.querySelector(`[data-message-id="${messageId}"]`);
+                if (el) {
+                    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    el.classList.add('message-focused');
+                    setTimeout(() => el.classList.remove('message-focused'), 2500);
+                    return;
+                }
+                if (attempts++ < 20) setTimeout(find, 100);
+            };
+            find();
         }
 
         async loadMessages(chatId) {
             try {
-                const response = await fetch(`/api/whatsapp/messages/${chatId}/?limit=100`, {
+                const response = await fetch(`/api/whatsapp/messages/${chatId}/?limit=5000`, {
                     credentials: 'include'
                 });
                 const data = await response.json();

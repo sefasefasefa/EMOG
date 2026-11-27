@@ -338,6 +338,10 @@ def check_path_permission(request):
     ):
         return None
 
+    # Node servisi kullanıcı ayarlarını servis token'ı ile okur (view doğrular).
+    if path.startswith("/api/whatsapp/service-config/"):
+        return None
+
     if path.startswith("/static/") or path.startswith("/media/"):
         return None
 

@@ -4,11 +4,50 @@
 {% block title %}WhatsApp - EMOG{% endblock %}
 
 {% block head %}
-<link rel="stylesheet" href="{% static 'css/whatsapp.css' %}?v=2">
+<script>document.documentElement.classList.add('whatsapp-fullscreen');</script>
+<style>
+  /* WhatsApp sayfası tam ekran: site header/footer sohbet listesini ve
+     mesaj yazma alanını ekranın altına itmesin. */
+  html.whatsapp-fullscreen body .header,
+  html.whatsapp-fullscreen body .footer { display: none !important; }
+  html.whatsapp-fullscreen body .main-content {
+    padding: 0 !important;
+    margin: 0 !important;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  html.whatsapp-fullscreen body .wrap {
+    min-height: 0 !important;
+    height: 100% !important;
+  }
+  html.whatsapp-fullscreen #whatsapp-page {
+    height: 100vh;
+    height: 100dvh;
+  }
+</style>
+<link rel="stylesheet" href="{% static 'css/whatsapp.css' %}?v=9">
 {% endblock %}
 
 {% block content %}
 <div id="whatsapp-page" data-user-id="{{ user_id }}">
+  <!-- Mobil üst çubuk: sohbet listesi varsayılan görünüm, ayarlar burada -->
+  <header id="wa-mobile-topbar" class="wa-mobile-topbar">
+    <div class="wa-mobile-identity">
+      <div class="wa-mobile-avatar">👤</div>
+      <div>
+        <div class="wa-mobile-title">Sohbetler</div>
+        <div class="wa-mobile-subtitle">{{ whatsapp_name|default:whatsapp_phone|default:"WhatsApp" }}</div>
+      </div>
+    </div>
+    <div class="wa-mobile-actions">
+      <button type="button" class="btn btn-ghost btn-sm" id="wa-settings-btn" title="Ayarlar" aria-label="Ayarlar">⚙️</button>
+      <div id="wa-settings-menu" class="wa-settings-menu" hidden>
+        <button type="button" id="wa-settings-disconnect">🔌 Bağlantıyı Kes</button>
+        <a href="/chat/">🤖 EMOG'a dön</a>
+        {% if remote_enabled %}<span class="wa-settings-hint">Kendine mesaj: durum / projeler / yardım</span>{% endif %}
+      </div>
+    </div>
+  </header>
   {% if remote_enabled %}
   <div class="whatsapp-remote-hint" style="padding:10px 16px;background:var(--accent-bg);border-bottom:1px solid var(--accent-border);color:var(--fg-muted);font-size:12px;line-height:1.5;">
     🤖 <strong style="color:var(--fg);">Uzaktan EMOG:</strong>
@@ -18,6 +57,7 @@
   {% endif %}
   <div class="whatsapp-container">
     <!-- Sidebar: Chat List -->
+    <div id="wa-chat-list-view" class="wa-chat-list-view">
     <aside class="whatsapp-sidebar">
       <div class="sidebar-header">
         <div class="sidebar-title">
@@ -54,7 +94,8 @@
 
       <!-- Search -->
       <div class="sidebar-search">
-        <input type="text" id="whatsapp-search" placeholder="Sohbet ara..." class="form-input">
+        <input type="text" id="whatsapp-search" placeholder="Sohbet veya mesaj ara..." class="form-input" autocomplete="off">
+        <div id="whatsapp-search-results" class="wa-search-results" hidden></div>
       </div>
 
       <!-- Chat List -->
@@ -64,12 +105,15 @@
         </div>
       </div>
     </aside>
+    </div>
 
     <!-- Main: Chat View -->
+    <div id="wa-conversation-view" class="wa-conversation-view">
     <main class="whatsapp-main">
       <!-- Chat Header -->
       <header class="chat-header">
         <div class="chat-header-info">
+          <button type="button" id="wa-back-btn" class="btn btn-ghost btn-sm wa-back-btn" title="Sohbet listesine dön" aria-label="Geri">←</button>
           <div class="chat-header-avatar" id="chat-header-avatar">👤</div>
           <div class="chat-header-details">
             <h3 id="whatsapp-chat-header-name">Sohbet Seçin</h3>
@@ -77,6 +121,7 @@
           </div>
         </div>
         <div class="chat-header-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-load-history" title="Daha eski mesajları telefondan yükle">⏳</button>
           <button class="btn btn-ghost btn-sm" id="btn-chat-info" title="Sohbet Bilgileri">ℹ️</button>
           <button class="btn btn-ghost btn-sm" id="btn-chat-mute" title="Sessize Al">🔕</button>
           <button class="btn btn-ghost btn-sm" id="btn-chat-archive" title="Arşivle">📦</button>
@@ -112,12 +157,14 @@
         </button>
       </div>
     </main>
+    </div>
   </div>
 </div>
 {% endblock %}
 
 {% block scripts %}
-<script src="{% static 'js/whatsapp.js' %}?v=3"></script>
+<script src="{% static 'js/whatsapp-ui.js' %}?v=1"></script>
+<script src="{% static 'js/whatsapp.js' %}?v=9"></script>
 <script>
 document.addEventListener('DOMContentLoaded', function() {
   // Elements
@@ -183,24 +230,209 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // Refresh QR
     if (btnRefreshQr) {
-      btnRefreshQr.addEventListener('click', () => wa.loadQRCode());
+      btnRefreshQr.addEventListener('click', () => wa.loadQRCode(true));
     }
 
-    // Search filter
+    // Kayıtlı olmayan kişiye elle isim verme
+    const chatListEl = document.getElementById('whatsapp-chat-list');
+    if (chatListEl) {
+      chatListEl.addEventListener('click', async (event) => {
+        const btn = event.target.closest('.wa-rename-btn');
+        if (!btn) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const chatId = btn.dataset.chatId;
+        const name = window.prompt('Bu sohbete vermek istediğiniz adı yazın:');
+        if (!name || !name.trim()) return;
+        try {
+          const encoded = encodeURIComponent(chatId).replace(/%40/g, '@');
+          const response = await fetch('/api/whatsapp/nickname/' + encoded + '/', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: name.trim() }),
+          });
+          const data = await response.json();
+          if (!data.success) {
+            window.alert(data.error || 'İsim kaydedilemedi');
+            return;
+          }
+          await wa.loadChats();
+        } catch (e) {
+          console.error('İsim kaydedilemedi:', e);
+        }
+      });
+    }
+
+    // Search: sohbetler + mesajlar
     if (searchInput) {
+      const resultsPanel = document.getElementById('whatsapp-search-results');
+      let searchTimer = null;
+      const esc = (value) => String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => (
+        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+      ));
+      const closeSearch = () => {
+        resultsPanel.hidden = true;
+        resultsPanel.innerHTML = '';
+      };
+      const renderSearch = (data) => {
+        const chats = data.chats || [];
+        const messages = data.messages || [];
+        if (!chats.length && !messages.length) {
+          resultsPanel.innerHTML = '<div class="wa-search-empty">Sonuç bulunamadı</div>';
+          resultsPanel.hidden = false;
+          return;
+        }
+        let html = '';
+        if (chats.length) {
+          html += '<div class="wa-search-title">Sohbetler</div>';
+          chats.forEach((chat) => {
+            html += `<button type="button" class="wa-search-item" data-chat-id="${esc(chat.id)}" data-name="${esc(chat.name)}" data-group="${chat.isGroup ? '1' : '0'}">
+              <span class="wa-search-label">${esc(chat.name || chat.id)}</span>
+              <span class="wa-search-sub">${esc(chat.lastMessage?.body || 'Geçmiş yüklenmedi')}</span>
+            </button>`;
+          });
+        }
+        if (chats.length && messages.length) html += '<div class="wa-search-divider"></div>';
+        if (messages.length) {
+          html += '<div class="wa-search-title">Mesajlar</div>';
+          messages.forEach((msg) => {
+            html += `<button type="button" class="wa-search-item" data-chat-id="${esc(msg.chatId)}" data-chat-name="${esc(msg.chatName)}" data-group="${msg.isGroup ? '1' : '0'}" data-message-id="${esc(msg.id)}">
+              <span class="wa-search-label">${esc(msg.chatName || msg.chatId)}</span>
+              <span class="wa-search-sub">${esc(msg.fromName ? msg.fromName + ': ' : '')}${esc(msg.body || '📎 Medya')}</span>
+            </button>`;
+          });
+        }
+        resultsPanel.innerHTML = html;
+        resultsPanel.hidden = false;
+      };
       searchInput.addEventListener('input', function() {
-        const query = this.value.toLowerCase();
-        document.querySelectorAll('.chat-item').forEach(item => {
-          const name = item.querySelector('.chat-name')?.textContent.toLowerCase() || '';
-          const preview = item.querySelector('.chat-preview')?.textContent.toLowerCase() || '';
-          item.style.display = (name.includes(query) || preview.includes(query)) ? 'flex' : 'none';
-        });
+        const query = this.value.trim();
+        clearTimeout(searchTimer);
+        if (!query) { closeSearch(); return; }
+        searchTimer = setTimeout(async () => {
+          try {
+            const response = await fetch('/api/whatsapp/search/?q=' + encodeURIComponent(query), { credentials: 'include' });
+            renderSearch(await response.json());
+          } catch (e) {
+            console.error('Arama hatası:', e);
+          }
+        }, 250);
+      });
+      resultsPanel.addEventListener('click', (event) => {
+        const item = event.target.closest('.wa-search-item');
+        if (!item) return;
+        const chatId = item.dataset.chatId;
+        const name = item.dataset.chatName || item.dataset.name || chatId;
+        const isGroup = item.dataset.group === '1';
+        const messageId = item.dataset.messageId || null;
+        closeSearch();
+        searchInput.value = '';
+        wa.openChat(chatId, name, isGroup, messageId);
+      });
+      document.addEventListener('click', (event) => {
+        if (!resultsPanel.hidden && !resultsPanel.contains(event.target) && event.target !== searchInput) closeSearch();
       });
     }
 
     // Chat header actions
     const btnMute = document.getElementById('btn-chat-mute');
     const btnArchive = document.getElementById('btn-chat-archive');
+    const btnInfo = document.getElementById('btn-chat-info');
+    const btnMore = document.getElementById('btn-chat-more');
+    const btnHistory = document.getElementById('btn-load-history');
+
+    if (btnHistory) {
+      btnHistory.addEventListener('click', async () => {
+        if (!wa.currentChatId) return;
+        const oldest = (wa.messages || [])
+          .slice()
+          .sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0))[0];
+        if (!oldest || !oldest.id) {
+          wa.showToast('Bu sohbet için henüz mesaj yok.', 'info');
+          return;
+        }
+        btnHistory.disabled = true;
+        try {
+          const response = await fetch('/api/whatsapp/history/', {
+            method: 'POST', credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: wa.currentChatId,
+              count: 100,
+              oldest_msg_id: oldest.id,
+              oldest_msg_timestamp: oldest.timestamp || 0,
+              oldest_msg_from_me: Boolean(oldest.fromMe),
+            }),
+          });
+          const data = await response.json().catch(() => ({}));
+          wa.showToast(
+            data.success
+              ? 'Eski mesajlar istendi; gelince sohbete eklenecek.'
+              : (data.error || 'Geçmiş isteği başarısız.'),
+            data.success ? 'success' : 'error',
+          );
+          if (data.success) setTimeout(() => wa.loadMessages(wa.currentChatId), 4000);
+        } catch (e) {
+          wa.showToast('Geçmiş isteği başarısız.', 'error');
+        } finally {
+          btnHistory.disabled = false;
+        }
+      });
+    }
+    const headerActions = document.querySelector('.chat-header-actions');
+
+    if (btnInfo) {
+      btnInfo.addEventListener('click', () => {
+        if (!wa.currentChatId) return;
+        const chat = wa.chats.find(c => c.id === wa.currentChatId) || {};
+        window.alert(
+          'Ad: ' + (chat.name || 'Bilinmeyen') + '\n' +
+          'ID: ' + wa.currentChatId + '\n' +
+          'Tür: ' + (chat.isGroup ? 'Grup' : 'Kişisel') + '\n' +
+          'Okunmamış: ' + (chat.unreadCount || 0)
+        );
+      });
+    }
+
+    if (btnMore && headerActions) {
+      const moreMenu = document.createElement('div');
+      moreMenu.className = 'wa-settings-menu';
+      moreMenu.hidden = true;
+      moreMenu.innerHTML = `
+        <button type="button" data-action="read">✓ Okundu işaretle</button>
+        <button type="button" data-action="mute">🔕 Sessize al / aç</button>
+        <button type="button" data-action="archive">📦 Arşivle / çıkar</button>
+        <button type="button" data-action="info">ℹ️ Sohbet bilgileri</button>
+      `;
+      headerActions.appendChild(moreMenu);
+      btnMore.addEventListener('click', (e) => {
+        e.stopPropagation();
+        moreMenu.hidden = !moreMenu.hidden;
+      });
+      moreMenu.addEventListener('click', async (e) => {
+        const actionBtn = e.target.closest('button');
+        if (!actionBtn) return;
+        const action = actionBtn.dataset.action;
+        moreMenu.hidden = true;
+        if (!wa.currentChatId) return;
+        if (action === 'read') {
+          await wa.markAsRead(wa.currentChatId);
+          wa.showToast('Okundu işaretlendi', 'info');
+        } else if (action === 'mute') {
+          btnMute && btnMute.click();
+        } else if (action === 'archive') {
+          btnArchive && btnArchive.click();
+        } else if (action === 'info') {
+          btnInfo && btnInfo.click();
+        }
+      });
+      document.addEventListener('click', (e) => {
+        if (!moreMenu.hidden && !moreMenu.contains(e.target) && e.target !== btnMore) {
+          moreMenu.hidden = true;
+        }
+      });
+    }
     
     if (btnMute) {
       btnMute.addEventListener('click', async () => {
@@ -223,10 +455,41 @@ document.addEventListener('DOMContentLoaded', function() {
       });
     }
 
+    // Mobil: sohbet listesine geri dön
+    const btnBack = document.getElementById('wa-back-btn');
+    if (btnBack) {
+      btnBack.addEventListener('click', () => wa.setMobileView('list'));
+    }
+
+    // Mobil: ayarlar menüsü
+    const btnSettings = document.getElementById('wa-settings-btn');
+    const settingsMenu = document.getElementById('wa-settings-menu');
+    if (btnSettings && settingsMenu) {
+      btnSettings.addEventListener('click', (e) => {
+        e.stopPropagation();
+        settingsMenu.hidden = !settingsMenu.hidden;
+      });
+      document.addEventListener('click', (e) => {
+        if (!settingsMenu.hidden && !settingsMenu.contains(e.target) && e.target !== btnSettings) {
+          settingsMenu.hidden = true;
+        }
+      });
+      const btnDisconnect = document.getElementById('wa-settings-disconnect');
+      if (btnDisconnect) {
+        btnDisconnect.addEventListener('click', async () => {
+          if (!confirm('WhatsApp bağlantısını kesmek istiyor musun?')) return;
+          await fetch('/api/whatsapp/disconnect/', {
+            method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }
+          });
+          window.location.href = '/whatsapp/';
+        });
+      }
+    }
+
     // Mark as read when chat opened
     const originalOpenChat = wa.openChat.bind(wa);
-    wa.openChat = async function(chatId, name, isGroup) {
-      await originalOpenChat(chatId, name, isGroup);
+    wa.openChat = async function(chatId, name, isGroup, focusMessageId = null) {
+      await originalOpenChat(chatId, name, isGroup, focusMessageId);
       await wa.markAsRead(chatId);
     };
   });

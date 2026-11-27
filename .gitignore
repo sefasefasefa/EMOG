@@ -61,6 +61,8 @@ admin-2fa-qr.png
 # Calisma zamanı verileri
 *.log
 logs/
+# WhatsApp oturum kimlik bilgileri (sır dosyalar) repoya girmez
+whatsapp_service/sessions/
 audit_logs/
 approvals/
 media/

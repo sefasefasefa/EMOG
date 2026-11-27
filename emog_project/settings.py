@@ -174,8 +174,26 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': BASE_DIR / 'db.sqlite3',
+        # WhatsApp webhook'u + sohbet sync'i aynı anda yazınca kilit çakışıyordu.
+        'OPTIONS': {'timeout': 20},
     }
 }
+
+
+# SQLite WAL modu: okuyan ve yazan thread'lerin birbirini bloke etmesini önler.
+def _enable_sqlite_wal(sender, connection, **kwargs):
+    if connection.vendor == 'sqlite':
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute('PRAGMA journal_mode=WAL')
+                cursor.execute('PRAGMA busy_timeout=20000')
+                cursor.execute('PRAGMA synchronous=NORMAL')
+        except Exception:
+            pass
+
+
+from django.db.backends.signals import connection_created  # noqa: E402
+connection_created.connect(_enable_sqlite_wal, dispatch_uid='emog_sqlite_wal')
 
 
 # ============================================================
@@ -263,6 +281,10 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
 STATIC_URL = 'static/'
+
+# collectstatic çıktısı. docker/nginx.conf bu dizini /static/ olarak serve ediyor;
+# tanımlı olmadığı için whatsapp.css/js gibi dosyalar 404 dönüyordu.
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 # Media files (user uploads: images, videos, documents)
 MEDIA_URL = 'media/'
@@ -367,7 +389,12 @@ REQUEST_BINDING_IP_GRACE_SECONDS = int(os.getenv('REQUEST_BINDING_IP_GRACE_SECON
 # --- CSRF (double-submit) ---
 CSRF_BINDING_ENABLED = os.getenv('CSRF_BINDING_ENABLED', 'true').lower() in ('true', '1', 'yes')
 CSRF_COOKIE_SAMESITE = 'Lax'
-CSRF_COOKIE_MAX_AGE = 3600
+# Refresh token 30 gün yaşadığı için CSRF çerezi daha kısa ölürse oturum
+# bir saat sonra sessizce yenilenemez hale gelir (/auth/refresh/ 403).
+REFRESH_TOKEN_TTL_DAYS_FALLBACK = 30
+CSRF_COOKIE_MAX_AGE = int(
+    os.getenv('REFRESH_TOKEN_TTL_DAYS', str(REFRESH_TOKEN_TTL_DAYS_FALLBACK))
+) * 24 * 3600
 
 # --- Token yönetimi (kısa ömürlü access + yenilenen refresh) ---
 ACCESS_TOKEN_TTL_MINUTES = int(os.getenv('ACCESS_TOKEN_TTL_MINUTES', 15))
@@ -431,19 +458,42 @@ NVIDIA_TASK_MODELS = {
     "coding": os.environ.get("NVIDIA_CODING_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
     "agent": os.environ.get("NVIDIA_AGENT_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
     "fastest": os.environ.get("NVIDIA_FASTEST_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
+    "multimodal": os.environ.get("NVIDIA_MULTIMODAL_MODEL", "meta/muse-glimmer-30b"),
+    "glm_flash": os.environ.get("NVIDIA_GLM_MODEL", "z-ai/glm-5.3-flash"),
+    "super_vl": os.environ.get("NVIDIA_SUPER_VL_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    "minimax_flash": os.environ.get("NVIDIA_MINIMAX_MODEL", "minimaxai/minimax-m3.1-flash"),
+    "bolt": os.environ.get("NVIDIA_BOLT_MODEL", "nvidia/nemotron-3.5-bolt-e4b"),
+    "mistral_large": os.environ.get("NVIDIA_MISTRAL_LARGE_MODEL", "mistralai/mistral-large-4-1t-a52b"),
+    "gemma4": os.environ.get("NVIDIA_GEMMA4_MODEL", "google/gemma-4-31b-it"),
+    "ising_calibration": os.environ.get("NVIDIA_ISING_MODEL", "nvidia/ising-calibration-1.5-31b"),
+    "nano_omni_reasoning": os.environ.get("NVIDIA_NANO_OMNI_REASONING_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
 }
 
 # Niyet siniflandirmasi icin ayni hizli model
 NVIDIA_INTENT_MODEL = os.environ.get("NVIDIA_INTENT_MODEL", NVIDIA_TASK_MODELS.get("default"))
 
+# Chat fast-path icin dusuk TTFT modeli (sadece chat; build/execute'a dokunmaz)
+CHAT_FAST_MODEL = os.environ.get("CHAT_FAST_MODEL", os.environ.get("NVIDIA_FASTEST_MODEL", NVIDIA_TASK_MODELS.get("fastest", "nvidia/nemotron-3.5-lightning-30b-a3b")))
+_chat_fast_models_raw = os.environ.get("CHAT_FAST_MODELS", "") or ""
+CHAT_FAST_MODELS = [m.strip() for m in _chat_fast_models_raw.split(",") if m.strip()] or [CHAT_FAST_MODEL]
+
 # Vision (imaj) analizi icin model adaylari. Siralanarak denenir; 404/429 donenler sonrakiye geçilir.
 NVIDIA_VISION_MODEL = os.environ.get("NVIDIA_VISION_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b")
 NVIDIA_VISION_MODELS = [
     NVIDIA_VISION_MODEL,
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "minimaxai/minimax-m3.1-flash",
+    "mistralai/mistral-large-4-1t-a52b",
+    "nvidia/ising-calibration-1.5-31b",
     "nvidia/nemotron-3-nano-vl-20b",
     "nvidia/nemotron-3-vl-20b",
     "nvidia/nemotron-3-vl-8b",
 ]
+
+# Cosmos 3 Nano - text/image/video/action generation (ayri endpoint, chat/completions degil)
+NVIDIA_COSMOS3_NANO_ENDPOINT = os.environ.get("NVIDIA_COSMOS3_NANO_ENDPOINT", "https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano")
+NVIDIA_COSMOS3_NANO_MODEL = os.environ.get("NVIDIA_COSMOS3_NANO_MODEL", "nvidia/cosmos3-nano")
 
 # Arayuzde gosterilecek amac gruplari (etiket -> ayar anahtari)
 NVIDIA_TASK_LABELS = {
@@ -452,6 +502,15 @@ NVIDIA_TASK_LABELS = {
     "coding": ("Kodlama için", "Super 120B · hızlı kod yazma"),
     "agent": ("Hızlı yürütme", "Super 120B · tool calling"),
     "fastest": ("⚡ En hızlı", "Super 120B · anlık yanıtlar"),
+    "multimodal": ("🖼️ Multimodal", "Muse Glimmer 30B · görsel+metin, reasoning"),
+    "glm_flash": ("⚡ GLM 5.3 Flash", "Z.AI GLM 5.3 Flash · 320B MoE, reasoning, tool use"),
+    "super_vl": ("👁️ Super VL", "Nemotron 3.5 Super VL 120B · multimodal, reasoning, tool calling"),
+    "minimax_flash": ("⚡ MiniMax M3.1", "MiniMax M3.1 Flash · multimodal, coding, agentic"),
+    "bolt": ("⚡ Bolt E4B", "Nemotron 3.5 Bolt E4B · compact reasoning, tool calling"),
+    "mistral_large": ("🧠 Mistral Large 4", "Mistral Large 4 1T-A52B · multimodal, reasoning, tool use"),
+    "gemma4": ("💎 Gemma 4 31B", "Gemma 4 31B IT · agentic, coding, reasoning"),
+    "ising_calibration": ("🔬 Ising Calibration", "Ising Calibration 1.5 31B · quantum calibration VLM"),
+    "nano_omni_reasoning": ("🧠 Nano Omni Reasoning", "Nemotron 3 Nano Omni 30B · omni-modal reasoning"),
 }
 
 # Olcum sonuclari (saniye) - reasoning_effort=low ile
@@ -459,53 +518,157 @@ NVIDIA_MODEL_BENCH = {
     "nvidia/nemotron-3-super-120b-a12b": {"chat": 1.5, "tool": 1.5, "code": 2.0},
     "nvidia/nemotron-3.5-lightning-30b-a3b": {"chat": 42.0, "tool": 42.0, "code": 45.0},
     "nvidia/nemotron-3-ultra-550b-a55b": {"chat": None, "tool": None, "code": None},  # 400 hatasi
+    "meta/muse-glimmer-30b": {"chat": None, "tool": None, "code": None},
+    "z-ai/glm-5.3-flash": {"chat": None, "tool": None, "code": None},
+    "nvidia/nemotron-3.5-super-vl-120b-a12b": {"chat": None, "tool": None, "code": None},
+    "minimaxai/minimax-m3.1-flash": {"chat": None, "tool": None, "code": None},
+    "nvidia/nemotron-3.5-bolt-e4b": {"chat": None, "tool": None, "code": None},
+    "mistralai/mistral-large-4-1t-a52b": {"chat": None, "tool": None, "code": None},
+    "google/gemma-4-31b-it": {"chat": None, "tool": None, "code": None},
+    "nvidia/ising-calibration-1.5-31b": {"chat": None, "tool": None, "code": None},
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {"chat": None, "tool": None, "code": None},
 }
 
 NVIDIA_MODEL_TIERS = {
     "ultra": {
-        "model_id": "nvidia/nemotron-3-ultra-550b-a55b",
-        "name": "Ultra (550B)",
+        "model_id": os.environ.get("NVIDIA_ULTRA_TIER_MODEL", NVIDIA_TASK_MODELS.get("default", "nvidia/nemotron-3-super-120b-a12b")),
+        "name": "Ultra (en güçlü + hızlı)",
         "max_tokens": 8192,
-        "timeout": 90,
-        "speed": 6,
+        "timeout": 120,
+        "speed": 9,
         "capability": 9,
+        "reasoning_effort": "none",
         "best_for": ["complex_reasoning", "architecture_design", "complex_debugging", "algorithm_design", "system_design"],
     },
     "high": {
-        "model_id": "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "name": "Lightning (30B)",
+        "model_id": os.environ.get("NVIDIA_HIGH_TIER_MODEL", NVIDIA_TASK_MODELS.get("default", "nvidia/nemotron-3-super-120b-a12b")),
+        "name": "Yüksek (güçlü kodlama/refactor)",
         "max_tokens": 6144,
         "timeout": 60,
-        "speed": 6,
+        "speed": 8,
         "capability": 9,
+        "reasoning_effort": "none",
         "best_for": ["complex_coding", "refactoring", "multi_file_changes", "code_review"],
     },
     "standard": {
-        "model_id": "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "name": "Lightning (30B)",
+        "model_id": os.environ.get("NVIDIA_STANDARD_TIER_MODEL", NVIDIA_TASK_MODELS.get("default", "nvidia/nemotron-3-super-120b-a12b")),
+        "name": "Standart (genel uygulama)",
         "max_tokens": 4096,
         "timeout": 45,
-        "speed": 6,
+        "speed": 8,
         "capability": 8,
+        "reasoning_effort": "none",
         "best_for": ["general_coding", "feature_implementation", "bug_fixes", "testing"],
     },
     "fast": {
-        "model_id": "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "name": "Lightning (30B)",
+        "model_id": os.environ.get("NVIDIA_FAST_TIER_MODEL", NVIDIA_TASK_MODELS.get("fastest", NVIDIA_TASK_MODELS.get("default"))),
+        "name": "Hızlı (kısa işler)",
         "max_tokens": 4096,
         "timeout": 30,
-        "speed": 6,
+        "speed": 9,
         "capability": 8,
+        "reasoning_effort": "none",
         "best_for": ["quick_fixes", "simple_tasks", "code_explanation", "documentation"],
     },
     "lite": {
-        "model_id": "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "name": "Lightning (30B)",
+        "model_id": os.environ.get("NVIDIA_LITE_TIER_MODEL", NVIDIA_TASK_MODELS.get("fastest", NVIDIA_TASK_MODELS.get("default"))),
+        "name": "Hafif (anlık yanıt)",
         "max_tokens": 2048,
         "timeout": 30,
-        "speed": 6,
+        "speed": 9,
         "capability": 7,
+        "reasoning_effort": "none",
         "best_for": ["quick_answers", "simple_edits", "syntax_fixes", "formatting"],
+    },
+    "multimodal": {
+        "model_id": os.environ.get("NVIDIA_MULTIMODAL_TIER_MODEL", NVIDIA_TASK_MODELS.get("multimodal", "meta/muse-glimmer-30b")),
+        "name": "Multimodal (görsel+metin)",
+        "max_tokens": 4096,
+        "timeout": 90,
+        "speed": 6,
+        "capability": 8,
+        "reasoning_effort": "none",
+        "best_for": ["multimodal", "image_understanding", "reasoning", "tool_calling"],
+    },
+    "glm_flash": {
+        "model_id": os.environ.get("NVIDIA_GLM_TIER_MODEL", NVIDIA_TASK_MODELS.get("glm_flash", "z-ai/glm-5.3-flash")),
+        "name": "GLM 5.3 Flash",
+        "max_tokens": 1024,
+        "timeout": 90,
+        "speed": 7,
+        "capability": 8,
+        "reasoning_effort": "none",
+        "best_for": ["chat", "reasoning", "tool_calling", "multimodal"],
+    },
+    "super_vl": {
+        "model_id": os.environ.get("NVIDIA_SUPER_VL_TIER_MODEL", NVIDIA_TASK_MODELS.get("super_vl", "nvidia/nemotron-3.5-super-vl-120b-a12b")),
+        "name": "Nemotron 3.5 Super VL (120B)",
+        "max_tokens": 2048,
+        "timeout": 120,
+        "speed": 7,
+        "capability": 9,
+        "reasoning_effort": "none",
+        "best_for": ["multimodal", "image_understanding", "reasoning", "tool_calling", "agent"],
+    },
+    "minimax_flash": {
+        "model_id": os.environ.get("NVIDIA_MINIMAX_TIER_MODEL", NVIDIA_TASK_MODELS.get("minimax_flash", "minimaxai/minimax-m3.1-flash")),
+        "name": "MiniMax M3.1 Flash",
+        "max_tokens": 4096,
+        "timeout": 90,
+        "speed": 8,
+        "capability": 8,
+        "reasoning_effort": "none",
+        "best_for": ["chat", "coding", "agentic", "multimodal", "reasoning"],
+    },
+    "bolt": {
+        "model_id": os.environ.get("NVIDIA_BOLT_TIER_MODEL", NVIDIA_TASK_MODELS.get("bolt", "nvidia/nemotron-3.5-bolt-e4b")),
+        "name": "Nemotron 3.5 Bolt E4B",
+        "max_tokens": 8192,
+        "timeout": 90,
+        "speed": 9,
+        "capability": 7,
+        "reasoning_effort": "none",
+        "best_for": ["chat", "reasoning", "tool_calling", "agentic"],
+    },
+    "mistral_large": {
+        "model_id": os.environ.get("NVIDIA_MISTRAL_TIER_MODEL", NVIDIA_TASK_MODELS.get("mistral_large", "mistralai/mistral-large-4-1t-a52b")),
+        "name": "Mistral Large 4 (1T-A52B)",
+        "max_tokens": 4096,
+        "timeout": 120,
+        "speed": 6,
+        "capability": 9,
+        "reasoning_effort": "none",
+        "best_for": ["multimodal", "reasoning", "tool_calling", "agentic", "complex_reasoning"],
+    },
+    "gemma4": {
+        "model_id": os.environ.get("NVIDIA_GEMMA4_TIER_MODEL", NVIDIA_TASK_MODELS.get("gemma4", "google/gemma-4-31b-it")),
+        "name": "Gemma 4 31B IT",
+        "max_tokens": 1024,
+        "timeout": 90,
+        "speed": 8,
+        "capability": 8,
+        "reasoning_effort": "none",
+        "best_for": ["agentic", "coding", "reasoning", "chat"],
+    },
+    "ising_calibration": {
+        "model_id": os.environ.get("NVIDIA_ISING_TIER_MODEL", NVIDIA_TASK_MODELS.get("ising_calibration", "nvidia/ising-calibration-1.5-31b")),
+        "name": "Ising Calibration 1.5 31B",
+        "max_tokens": 32768,
+        "timeout": 120,
+        "speed": 6,
+        "capability": 8,
+        "reasoning_effort": "none",
+        "best_for": ["vision", "calibration", "quantum", "analysis"],
+    },
+    "nano_omni_reasoning": {
+        "model_id": os.environ.get("NVIDIA_NANO_OMNI_TIER_MODEL", NVIDIA_TASK_MODELS.get("nano_omni_reasoning", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")),
+        "name": "Nemotron 3 Nano Omni 30B Reasoning",
+        "max_tokens": 65536,
+        "timeout": 120,
+        "speed": 7,
+        "capability": 8,
+        "reasoning_effort": "none",
+        "best_for": ["multimodal", "omni", "reasoning", "vision", "video"],
     },
 }
 
