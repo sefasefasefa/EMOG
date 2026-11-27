@@ -77,6 +77,20 @@ const {
   updateHistoryStats,
 } = require('./history');
 const {
+  createBackfillState,
+  isExpired,
+  pendingChats,
+  runHistoryBackfill,
+  CHUNK_SIZE,
+  CHUNK_DELAY_MS,
+  HISTORY_WAIT_MS,
+} = require('./history-backfill');
+const {
+  createHistoryWaiterRegistry,
+  resolveHistoryWaiters,
+  resolveWaitersFromPayload,
+} = require('./history-waiters');
+const {
   applyWhatsAppPlatformPatch,
   pairingPlatformPlan,
 } = require('./wa-platform');
@@ -157,6 +171,7 @@ const MAX_PAIR_ATTEMPTS = Math.max(1, Math.min(5, Number(process.env.PAIR_MAX_AT
 const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
 const HISTORY_WEBHOOK_CHUNK_SIZE = 500;
 const HISTORY_PUSH_DELAY_MS = 2000;
+const BACKFILL_START_DELAY_MS = 12000;
 const logger = P({ level: process.env.WHATSAPP_LOG_LEVEL || 'warn' });
 
 fs.ensureDirSync(SESSION_DIR);
@@ -191,6 +206,8 @@ const autoReconnectCache = new Map();
 const clientGenerations = new Map();
 // userId -> messaging-history.set istatistikleri (disk cache'e de yazılır)
 const historyStats = new Map();
+// userId -> on-demand geçmiş yanıtlarını bekleyen sohbet waiter'ları
+const historyWaiters = new Map();
 // Kullanıcı başına son pairing denemesinin zaman/ durum bağlamı.
 const pairingContexts = new Map();
 
@@ -224,6 +241,7 @@ function scheduleCacheSave(userId) {
         savedAt: Date.now(),
         chatListLoaded: Boolean(cache.chatListLoaded),
         historyStats: cache.historyStats || null,
+        historyBackfill: cache.historyBackfill || null,
         chats: Array.from(cache.chats.values()),
         chatNames: Array.from(cache.contactBook.chatNames, ([id, name]) => ({ id, name })),
         customNames: Object.fromEntries(cache.customNames || []),
@@ -265,6 +283,7 @@ function userCache(userId) {
       chatListLoaded: false,
       chatListLoading: false,
       customNames: new Map(),
+      historyBackfill: createBackfillState(),
     };
     // Servis yeniden basladiginda sohbet listesini ve ogrenilen konulari geri yukle.
     try {
@@ -287,6 +306,7 @@ function userCache(userId) {
       }
       cache.chatListLoaded = Boolean(saved.chatListLoaded);
       cache.historyStats = saved.historyStats || null;
+      cache.historyBackfill = createBackfillState(saved.historyBackfill);
       if (cache.historyStats) historyStats.set(userId, cache.historyStats);
       if ((saved.messages || []).length) scheduleCacheSave(userId);
     } catch (error) {
@@ -337,6 +357,79 @@ async function pushHistoryMessagesToDjango(userId, messages) {
   }
   diag(userId, 'history_pushed', 'info', { messages: sent });
   return sent;
+}
+
+function historyWaiterRegistry(userId) {
+  if (!historyWaiters.has(userId)) historyWaiters.set(userId, createHistoryWaiterRegistry());
+  return historyWaiters.get(userId);
+}
+
+/**
+ * Bağlantı açılınca cache'de mesajı olan her sohbeti tur bazlı tarar.
+ * İlerleme cache.historyBackfill içinde tutulur; aynı soket yeniden
+ * başlatılmadığı sürece tek runner çalışır.
+ */
+function startHistoryBackfill(userId, sock, generation) {
+  const entry = clients.get(userId);
+  if (!entry || entry.backfillRunning) return null;
+  const current = clients.get(userId);
+  if (!isCurrentClient(current, sock, generation) || current?.status !== 'connected') return null;
+
+  const cache = userCache(userId);
+  if (!cache.historyBackfill) cache.historyBackfill = createBackfillState();
+  const state = cache.historyBackfill;
+  if (state.completedAt && !isExpired(state)) {
+    diag(userId, 'history_backfill_skipped', 'info', { completedAt: state.completedAt });
+    return null;
+  }
+
+  entry.backfillRunning = true;
+  diag(userId, 'history_backfill_start', 'info', {
+    generation,
+    chats: pendingChats(cache, state).length,
+    rounds: state.rounds,
+  });
+
+  const registry = historyWaiterRegistry(userId);
+  return runHistoryBackfill({
+    sock,
+    cache,
+    state,
+    buildRequest: (chatJid) => {
+      const oldest = oldestMessageForChat(cache.messages.values(), chatJid);
+      if (!oldest?.id || !Number(oldest.timestamp)) {
+        throw new Error(`No history cursor for ${chatJid}`);
+      }
+      return buildHistoryRequest({
+        chatJid,
+        count: CHUNK_SIZE,
+        oldestMsgId: oldest.id,
+        oldestMsgTimestamp: oldest.timestamp,
+        oldestMsgFromMe: Boolean(oldest.fromMe),
+      });
+    },
+    waitForHistory: (chatJid, timeoutMs) => registry.wait(chatJid, timeoutMs || HISTORY_WAIT_MS),
+    delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    isActive: () => {
+      const active = clients.get(userId);
+      return isCurrentClient(active, sock, generation) && active?.status === 'connected';
+    },
+    onStateChange: () => scheduleCacheSave(userId),
+    diag: (step, level, detail) => diag(userId, step, level, { ...detail, generation }),
+  }).then((result) => {
+    entry.backfillRunning = false;
+    diag(userId, 'history_backfill_done', result.aborted ? 'warn' : 'info', {
+      ...result,
+      completedAt: state.completedAt,
+    });
+    scheduleCacheSave(userId);
+    return result;
+  }).catch((error) => {
+    entry.backfillRunning = false;
+    diag(userId, 'history_backfill_error', 'error', { error: error.message, generation });
+    scheduleCacheSave(userId);
+    return null;
+  });
 }
 
 function numberFromJid(value) {
@@ -617,8 +710,10 @@ async function createClient(userId, opts = {}) {
     restoreAfterOpen: platformPlan.restoreAfterOpen,
     restartTimer: null,
     historyPushed: false,
+    backfillRunning: false,
   };
   clients.set(userId, entry);
+  historyWaiterRegistry(userId).cancelAll();
   diag(userId, 'client_created', 'info', {
     generation, sessionPath: sessionDir(userId), countryCode: countryCode || 'default',
   });
@@ -650,6 +745,24 @@ async function createClient(userId, opts = {}) {
         diag(userId, 'history_push_failed', 'warn', { error: error.message });
       });
     }
+
+    // On-demand isteğin yanıtı geldi; bekleyen runner'ı sohbet bazlı çöz.
+    const registry = historyWaiterRegistry(userId);
+    const resolved = resolveWaitersFromPayload(registry, newMessages);
+    const payloadJids = new Set();
+    for (const msg of payload?.messages || []) {
+      const jid = String(msg?.chat?.id || msg?.from || '');
+      if (jid) payloadJids.add(jid);
+    }
+    for (const jid of payloadJids) {
+      if (!Object.prototype.hasOwnProperty.call(resolved, jid)) {
+        resolveHistoryWaiters(registry, jid, 0);
+      }
+    }
+    if (Object.keys(resolved).length || payloadJids.size) {
+      diag(userId, 'history_waiters_resolved', 'info', { resolved, payloadChats: payloadJids.size });
+    }
+
     console.log(
       `[${userId}] geçmiş paket #${stats.batches}: ${payload?.chats?.length || 0} sohbet, `
       + `${payload?.messages?.length || 0} mesaj, isLatest=${Boolean(payload?.isLatest)}`,
@@ -762,11 +875,18 @@ async function createClient(userId, opts = {}) {
         }, 8000);
       }
 
+      // İlk history sync/chat resync tamamlandıktan sonra tüm sohbetleri
+      // 100'lük parçalarla geriye doğru taramaya başla.
+      setTimeout(() => {
+        startHistoryBackfill(userId, sock, generation);
+      }, BACKFILL_START_DELAY_MS);
+
     }
 
     if (connection === 'close') {
       const reason = describeDisconnect(lastDisconnect?.error);
       const loggedOut = reason.code === DisconnectReason.loggedOut;
+      historyWaiterRegistry(userId).cancelAll();
 
       // 515 = eşleşme başarılı, WA yeni creds ile yeniden bağlanmamızı ister.
       // Oturum dosyaları silinmez; kısa gecikmeyle taze soket açılır.
