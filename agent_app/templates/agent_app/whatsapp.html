@@ -121,7 +121,6 @@
           </div>
         </div>
         <div class="chat-header-actions">
-          <button class="btn btn-ghost btn-sm" id="btn-load-history" title="Daha eski mesajları telefondan yükle">⏳</button>
           <button class="btn btn-ghost btn-sm" id="btn-chat-info" title="Sohbet Bilgileri">ℹ️</button>
           <button class="btn btn-ghost btn-sm" id="btn-chat-mute" title="Sessize Al">🔕</button>
           <button class="btn btn-ghost btn-sm" id="btn-chat-archive" title="Arşivle">📦</button>
@@ -340,46 +339,6 @@ document.addEventListener('DOMContentLoaded', function() {
     const btnArchive = document.getElementById('btn-chat-archive');
     const btnInfo = document.getElementById('btn-chat-info');
     const btnMore = document.getElementById('btn-chat-more');
-    const btnHistory = document.getElementById('btn-load-history');
-
-    if (btnHistory) {
-      btnHistory.addEventListener('click', async () => {
-        if (!wa.currentChatId) return;
-        const oldest = (wa.messages || [])
-          .slice()
-          .sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0))[0];
-        if (!oldest || !oldest.id) {
-          wa.showToast('Bu sohbet için henüz mesaj yok.', 'info');
-          return;
-        }
-        btnHistory.disabled = true;
-        try {
-          const response = await fetch('/api/whatsapp/history/', {
-            method: 'POST', credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              chat_id: wa.currentChatId,
-              count: 100,
-              oldest_msg_id: oldest.id,
-              oldest_msg_timestamp: oldest.timestamp || 0,
-              oldest_msg_from_me: Boolean(oldest.fromMe),
-            }),
-          });
-          const data = await response.json().catch(() => ({}));
-          wa.showToast(
-            data.success
-              ? 'Eski mesajlar istendi; gelince sohbete eklenecek.'
-              : (data.error || 'Geçmiş isteği başarısız.'),
-            data.success ? 'success' : 'error',
-          );
-          if (data.success) setTimeout(() => wa.loadMessages(wa.currentChatId), 4000);
-        } catch (e) {
-          wa.showToast('Geçmiş isteği başarısız.', 'error');
-        } finally {
-          btnHistory.disabled = false;
-        }
-      });
-    }
     const headerActions = document.querySelector('.chat-header-actions');
 
     if (btnInfo) {

@@ -446,7 +446,7 @@ class WhatsAppStatusPayloadTests(SimpleTestCase):
         self.assertEqual(payload['name'], 'Sefa')
         self.assertEqual(payload['message'], '')
 
-    def test_chat_ui_has_on_demand_history_button(self):
+    def test_chat_ui_has_no_manual_history_button(self):
         html = render_to_string(
             "agent_app/whatsapp.html",
             {
@@ -458,8 +458,10 @@ class WhatsAppStatusPayloadTests(SimpleTestCase):
                 "remote_enabled": False,
             },
         )
-        self.assertIn('id="btn-load-history"', html)
-        self.assertIn('/api/whatsapp/history/', html)
+        self.assertNotIn('id="btn-load-history"', html)
+        self.assertNotIn('/api/whatsapp/history/', html)
+        # Endpoint uyumluluk için korunur; arayüz artık otomatik backfill kullanır.
+        self.assertEqual(resolve('/api/whatsapp/history/').url_name, 'whatsapp_history')
 
     def test_history_stats_reach_the_ui(self):
         stats = {'batches': 3, 'messages': 420, 'latest': True}
