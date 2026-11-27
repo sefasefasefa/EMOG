@@ -133,9 +133,9 @@ test('isIgnorableRuntimeError filters Baileys passive IQ timeouts only', () => {
   assert.equal(isIgnorableRuntimeError(new Error('boom')), false);
 });
 
-test('browser profile is stable so restored sessions match the registration', () => {
+test('browser profile is the macOS Desktop preset for full history sync', () => {
   const first = browserProfileForAttempt(1);
-  assert.equal(first[0], 'Ubuntu');
+  assert.deepEqual(first, ['Mac OS', 'Desktop', '14.4.1']);
   assert.deepEqual(browserProfileForAttempt(2), first);
   assert.deepEqual(browserProfileForAttempt(5), first);
   assert.deepEqual(persistentBrowserProfile(), first);

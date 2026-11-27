@@ -17,8 +17,8 @@ const {
 
 /**
  * WhatsApp pairing-code sunucusu companion_platform_display alanını
- * doğruluyor; marka adı içeren değerler 400 bad-request ile reddediliyor.
- * Upstream ölçümlerinde kabul edilen değer "Chrome (Windows)".
+ * doğruluyor; marka/işletim sistemi adı içeren değerler 400 bad-request ile
+ * reddediliyor. Upstream ölçümlerinde kabul edilen tek değer "Chrome (Windows)".
  */
 const COMPANION_PLATFORM_DISPLAY = 'Chrome (Windows)';
 
@@ -30,13 +30,14 @@ const PAIR_CODE_TIMEOUT_MS = 15000;
 // arası süre uzatılır. Son denemeden sonra retry yok.
 const PAIR_RETRY_DELAYS_MS = [15000, 60000, 300000, 900000];
 
-// Baileys yalnızca syncFullHistory açık ve profil Windows/Mac OS olduğunda
-// login node'unda WIN32/DARWIN bildirir. WEB_BROWSER profili (Ubuntu) telefondan
-// sadece son mesajların bir dilimini alır; eksik sohbetlerin sebebi buydu.
-// Profil cihaz kaydıyla birlikte sabitlenir: eşleştirme ve sonraki tüm
-// açılışlar aynı Windows profilini kullanmalı, aksi halde WA 428 verir.
+// Baileys dokümanlarına göre tam geçmiş yalnızca macOS Desktop profiliyle
+// gelir: syncFullHistory açıkken webSubPlatform DARWIN olarak bildirilir ve
+// telefon FULL history sync gönderir. Ubuntu/WEB_BROWSER yalnızca RECENT
+// dilimi veriyor; Windows/WIN32 ise bu kurulumda 428 ile reddediliyor.
+// Profil cihaz kaydına sabitlenir: eşleştirme ve sonraki açılışlar aynı
+// profili kullanmalı, aksi halde WA bağlantıyı kapatır.
 const BROWSER_PROFILES = [
-  ['Ubuntu', 'Chrome', '22.04.4'],
+  ['Mac OS', 'Desktop', '14.4.1'],
 ];
 
 function browserProfileForAttempt(attempt) {

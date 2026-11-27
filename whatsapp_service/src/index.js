@@ -78,7 +78,6 @@ const {
 } = require('./history');
 const {
   applyWhatsAppPlatformPatch,
-  restoreWhatsAppPlatform,
   pairingPlatformPlan,
 } = require('./wa-platform');
 
@@ -763,20 +762,6 @@ async function createClient(userId, opts = {}) {
         }, 8000);
       }
 
-      // Cihaz MACOS platformuyla kaydedildiyse, kalıcı oturumu WEB platformu
-      // ile yeniden aç: sohbet listesi/geçmiş senkronizasyonu etkilenmesin.
-      if (entry.restoreAfterOpen) {
-        diag(userId, 'restore_web_platform', 'info', { generation });
-        restoreWhatsAppPlatform();
-        entry.restoreAfterOpen = false;
-        entry.restartTimer = setTimeout(() => {
-          const current = clients.get(userId);
-          if (current?.generation !== generation) return;
-          createClient(userId).catch((error) => {
-            console.error(`[${userId}] WEB restart failed:`, error.message);
-          });
-        }, RESTART_RECONNECT_DELAY_MS);
-      }
     }
 
     if (connection === 'close') {
@@ -789,7 +774,6 @@ async function createClient(userId, opts = {}) {
         diag(userId, 'restart_required', 'info', { generation, delayMs: RESTART_RECONNECT_DELAY_MS });
         cancelPairingRetry(userId);
         if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
-        if (entry.platformPatched) restoreWhatsAppPlatform();
         entry.pairing = null;
         entry.status = 'disconnected';
         pairingContexts.delete(userId);
@@ -843,7 +827,6 @@ async function createClient(userId, opts = {}) {
         cancelPairingRetry(userId);
         if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
         if (entry.restartTimer) clearTimeout(entry.restartTimer);
-        if (entry.platformPatched) restoreWhatsAppPlatform();
         clients.delete(userId);
         caches.delete(userId);
         autoReconnectCache.delete(userId);
@@ -1047,7 +1030,6 @@ async function resetClient(userId) {
   const previous = clients.get(userId);
   if (previous?.reconnectTimer) clearTimeout(previous.reconnectTimer);
   if (previous?.restartTimer) clearTimeout(previous.restartTimer);
-  if (previous?.platformPatched) restoreWhatsAppPlatform();
   cancelPairingRetry(userId);
   if (previous?.sock) {
     try { previous.sock.end(undefined); } catch (e) { /* ignore */ }
@@ -1095,7 +1077,6 @@ async function recordPairingFailure(userId, phone, attempt, error) {
     const entry = clients.get(userId);
     if (entry) {
       if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
-      if (entry.platformPatched) restoreWhatsAppPlatform();
       entry.pairing = null;
       entry.status = 'pairing_failed';
     }
@@ -1158,7 +1139,6 @@ async function recordPairingFailure(userId, phone, attempt, error) {
   emitToUser(userId, 'pairing_failed', { reason: finalMessage, reasonCode: reason.code });
   if (isTerminalFailure(attempt, MAX_PAIR_ATTEMPTS)) {
     // Ölü oturum diske kalırsa servis yeniden başladığında restore eder.
-    restoreWhatsAppPlatform();
     cancelPairingRetry(userId);
     if (entry?.reconnectTimer) clearTimeout(entry.reconnectTimer);
     clients.delete(userId);
@@ -1382,7 +1362,6 @@ app.post('/api/disconnect/:userId', async (req, res) => {
     data.manualDisconnect = true;
     if (data.reconnectTimer) clearTimeout(data.reconnectTimer);
     if (data.restartTimer) clearTimeout(data.restartTimer);
-    if (data.platformPatched) restoreWhatsAppPlatform();
     cancelPairingRetry(userId);
     if (data.sock) {
       try { await data.sock.logout(); } catch (error) { /* zaten kapalı olabilir */ }

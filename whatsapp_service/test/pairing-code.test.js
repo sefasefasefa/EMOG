@@ -51,7 +51,7 @@ test('kayıt IQ companion_platform_display alanında WhatsApp tarafından kabul 
   assert.match(code, /^[A-Z0-9]{8}$/);
   assert.equal(queries.length, 1);
   assert.equal(companionField(queries[0], 'companion_platform_display'), 'Chrome (Windows)');
-  assert.equal(companionField(queries[0], 'companion_platform_id'), '1');
+  assert.equal(companionField(queries[0], 'companion_platform_id'), '7');
   assert.equal(companionRegNode(queries[0]).attrs.jid, '905425549734@s.whatsapp.net');
   assert.equal(companionRegNode(queries[0]).attrs.stage, 'companion_hello');
   assert.equal(queries[0].attrs.xmlns, 'md');

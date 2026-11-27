@@ -1,16 +1,16 @@
 /**
- * Baileys 6.x, login node'unda platformu sabit olarak WEB (14) bildirir.
- * WhatsApp sunucuları yeni cihaz kaydında bu değeri reddedip 401
- * "Connection Failure" döndürebiliyor (WhiskeySockets/Baileys #2364).
- * Süreç içinde enum değerini MACOS (24) olarak değiştiriyoruz; dosya
- * node_modules içinde değiştirilmediği için bağımlılık yeniden kurulabilir.
+ * Tam sohbet geçmişi için cihaz MACOS platformuyla kaydedilmelidir.
+ * Baileys 6.x login node'unda platformu sabit WEB (14) bildirir; macOS
+ * Desktop profiliyle birlikte WEB_BROWSER/DARWIN uyumsuzluğu 428 ile
+ * sonuçlanır. Enum değerini süreç başında MACOS (24) olarak sabitliyoruz;
+ * node_modules dosyası değişmediği için bağımlılık yeniden kurulabilir.
  */
 const { proto } = require('@whiskeysockets/baileys');
 
 let originalWebValue = null;
 
 function applyWhatsAppPlatformPatch(
-  force = ['1', 'true', 'yes'].includes(String(process.env.WHATSAPP_FORCE_MACOS_PLATFORM || '').toLowerCase()),
+  force = true,
 ) {
   const platforms = proto.ClientPayload.UserAgent.Platform;
   if (originalWebValue === null) originalWebValue = platforms.WEB;
@@ -27,14 +27,10 @@ function restoreWhatsAppPlatform() {
 }
 
 /**
- * Pairing sırasında MACOS platformuyla cihaz kaydı yapılır; bağlantı açılır
- * açılmaz WEB'e dönülür. Böylece geçmiş senkronizasyonu WEB davranışında
- * kalırken yeni cihaz kaydı WhatsApp tarafından reddedilmez.
+ * Platform patch süreç başında uygulanır ve geri alınmaz: cihaz kaydı,
+ * yeniden bağlanmalar ve tam geçmiş senkronizasyonu aynı kimlikle devam eder.
  */
 function pairingPlatformPlan(pairingMode) {
-  // WEB platformu, gerçek Ubuntu/Windows tarayıcı profilleriyle tutarlıdır;
-  // MACOS enum'u ile Ubuntu profili bildirmek WA'ın cihaz kaydını reddetmesine
-  // yol açabiliyordu. Bu yüzden pairing sırasında platform değiştirilmiyor.
   return { patchBeforeSocket: false, restoreAfterOpen: false };
 }
 
