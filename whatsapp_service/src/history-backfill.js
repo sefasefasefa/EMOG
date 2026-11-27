@@ -10,6 +10,8 @@ const CHUNK_DELAY_MS = 3000;
 const HISTORY_WAIT_MS = 12000;
 const MAX_ROUNDS = 200;
 const BACKFILL_TTL_MS = 86400000;
+const UNANSWERED_LIMIT = 2;
+const TERMINAL_REASONS = new Set(['empty', 'unanswered']);
 
 function emptyChatState() {
   return {
@@ -30,18 +32,25 @@ function createBackfillState(saved = null) {
     const reason = typeof record.reason === 'string' && record.reason
       ? record.reason
       : null;
-    // Yalnızca sebep kaydı olan gerçek boş yanıtlar tamamlanmış sayılır.
+    const failures = Number(record.failures) || 0;
+    // Yalnızca sebep kaydı olan gerçek yanıtlar tamamlanmış sayılır.
     // Eski sürüm timeout/hatayı "yok" sayıp exhausted yazıyordu; daha sonra
     // exhausted'u false'a çevrilmiş ama completedAt'i korunmuş kayıtlar da var.
-    const exhausted = Boolean(record.exhausted) && reason === 'empty';
+    // Birden fazla kez cevapsız kalan sohbet yeniden sorgulanmaz. Eski
+    // kayıtlar timeout nedenini yazmadığı için sebepsiz tekrarları da kapat.
+    const repeatedUnanswered = (reason === null || reason === 'timeout')
+      && failures >= UNANSWERED_LIMIT;
+    const restoredReason = repeatedUnanswered ? 'unanswered' : reason;
+    const exhausted = repeatedUnanswered
+      || (Boolean(record.exhausted) && TERMINAL_REASONS.has(reason));
     if (!exhausted) hasUnfinished = true;
     chats[String(jid)] = {
       attempts: Number(record.attempts) || 0,
       lastAdded: Number(record.lastAdded) || 0,
       exhausted,
       lastRequestedAt: Number(record.lastRequestedAt) || 0,
-      failures: Number(record.failures) || 0,
-      reason,
+      failures,
+      reason: restoredReason,
     };
   }
   // Bekleyen sohbet varken eski 24 saatlik kilidi korumak taramayı engeller.
@@ -111,6 +120,24 @@ function markFailed(state, chatJid, reason, now = Date.now()) {
   return state;
 }
 
+/**
+ * Telefon PDO isteğini alıp cevap vermediğinde sohbeti bu oturum için kapatır.
+ * İlk timeout geçici sayılır; ikinci kez cevap gelmezse 24 saatlik kilit
+ * kurulur ve aynı sohbet tekrar tekrar sorgulanmaz.
+ */
+function markUnanswered(state, chatJid, now = Date.now()) {
+  const jid = String(chatJid || '');
+  const previous = state.chats[jid] || emptyChatState();
+  state.chats[jid] = {
+    ...previous,
+    exhausted: true,
+    reason: 'unanswered',
+    lastRequestedAt: Number(now) || 0,
+  };
+  state.updatedAt = Number(now) || 0;
+  return state;
+}
+
 function markCompleted(state, now = Date.now()) {
   state.completedAt = Number(now) || 0;
   state.updatedAt = Number(now) || 0;
@@ -130,9 +157,10 @@ function hasBackfillEvidence(cache, historyStats) {
 
 /**
  * Tur bazlı on-demand geçmiş taraması. Her turda o anda aktif olan tüm
- * sohbetler için bir 100'lük chunk istenir. Yalnızca yanıtı gerçekten gelen
- * ve boş olan sohbet exhausted sayılır; timeout/hata sohbeti bir sonraki
- * çalıştırmaya bırakır.
+ * sohbetler için bir 100'lük chunk istenir. Yanıtı gelen ve boş olan sohbet
+ * exhausted sayılır. Telefon cevap vermediğinde ilk timeout bir sonraki
+ * çalıştırmaya bırakılır; ikinci timeout sohbeti "unanswered" olarak kapatır
+ * ve aynı isteğin tekrar tekrar gönderilmesini engeller.
  */
 async function runHistoryBackfill({
   sock,
@@ -194,6 +222,11 @@ async function runHistoryBackfill({
         } else {
           markFailed(state, jid, 'timeout');
           diag('history_backfill_timeout', 'warn', { chatJid: jid, round: round + 1 });
+          if (state.chats[jid].failures >= UNANSWERED_LIMIT) {
+            const failures = state.chats[jid].failures;
+            markUnanswered(state, jid);
+            diag('history_backfill_unanswered', 'warn', { chatJid: jid, failures, round: round + 1 });
+          }
         }
         diag('history_backfill_chunk', 'info', { chatJid: jid, added, answered: Boolean(reply?.answered), round: round + 1 });
         onStateChange();
@@ -228,11 +261,13 @@ module.exports = {
   HISTORY_WAIT_MS,
   MAX_ROUNDS,
   BACKFILL_TTL_MS,
+  UNANSWERED_LIMIT,
   createBackfillState,
   pendingChats,
   markChunk,
   markExhausted,
   markFailed,
+  markUnanswered,
   markCompleted,
   isExpired,
   hasBackfillEvidence,

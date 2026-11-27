@@ -254,3 +254,72 @@ test('runHistoryBackfill stops when isActive returns false', async () => {
   assert.equal(n, 1);
   assert.equal(result.aborted, true);
 });
+
+test('runHistoryBackfill stops asking a chat after a second unanswered timeout', async () => {
+  const cache = {
+    messages: new Map([['m1', { id: 'm1', chat: { id: 'a' }, timestamp: 1 }]]),
+  };
+  let requests = 0;
+  const state = createBackfillState({
+    chats: { a: { attempts: 1, failures: 1, reason: 'timeout', exhausted: false } },
+  });
+  const result = await runHistoryBackfill({
+    sock: { fetchMessageHistory: async () => { requests += 1; } },
+    cache,
+    state,
+    buildRequest: () => ({ count: 100, key: { remoteJid: 'a', id: 'm1', fromMe: false }, timestamp: 1 }),
+    waitForHistory: async () => ({ answered: false, added: 0 }),
+    delay: async () => {},
+    isActive: () => true,
+    onStateChange: () => {},
+    diag: () => {},
+  });
+
+  assert.equal(requests, 1);
+  assert.equal(state.chats.a.exhausted, true);
+  assert.equal(state.chats.a.reason, 'unanswered');
+  assert.deepEqual(pendingChats(cache, state), []);
+  assert.equal(result.completed, true);
+});
+
+test('restored unanswered chats stay excluded until the backfill lock expires', () => {
+  const cache = {
+    messages: new Map([['m1', { id: 'm1', chat: { id: 'a' }, timestamp: 1 }]]),
+  };
+  const completedAt = 1_700_000_000_000;
+  const state = createBackfillState({
+    completedAt,
+    chats: { a: { attempts: 2, exhausted: true, reason: 'unanswered', failures: 2 } },
+  });
+
+  assert.equal(state.chats.a.exhausted, true);
+  assert.equal(state.chats.a.reason, 'unanswered');
+  assert.equal(state.completedAt, completedAt);
+  assert.deepEqual(pendingChats(cache, state), []);
+});
+
+test('restored repeated timeouts are closed without another request', () => {
+  const cache = {
+    messages: new Map([['m1', { id: 'm1', chat: { id: 'a' }, timestamp: 1 }]]),
+  };
+  const state = createBackfillState({
+    chats: { a: { attempts: 1, failures: 2, reason: 'timeout', exhausted: false } },
+  });
+
+  assert.equal(state.chats.a.exhausted, true);
+  assert.equal(state.chats.a.reason, 'unanswered');
+  assert.deepEqual(pendingChats(cache, state), []);
+});
+
+test('restored repeated failures without a reason are closed too', () => {
+  const cache = {
+    messages: new Map([['m1', { id: 'm1', chat: { id: 'a' }, timestamp: 1 }]]),
+  };
+  const state = createBackfillState({
+    chats: { a: { attempts: 1, failures: 2, exhausted: false } },
+  });
+
+  assert.equal(state.chats.a.exhausted, true);
+  assert.equal(state.chats.a.reason, 'unanswered');
+  assert.deepEqual(pendingChats(cache, state), []);
+});
