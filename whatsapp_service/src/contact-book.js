@@ -66,14 +66,26 @@ function isUsableSubject(name, jid) {
     && !/^\d+$/.test(value);
 }
 
+/**
+ * Kişi etiketi: kayıtlı ad varsa o, yoksa LID kaydındaki gerçek telefon,
+ * o da yoksa eldeki rakamlar. "Kayıtlı olmayan kişi ·" öneki artık kullanılmaz.
+ */
+function resolvePersonLabel(cache, jid, current) {
+  const key = String(jid || '');
+  const record = cache?.contactBook?.get?.(key) || null;
+  const saved = String(record?.name || '').trim();
+  if (saved) return saved;
+  const realNumber = digits(record?.jid || record?.number || '');
+  if (realNumber && key.endsWith('@lid')) return realNumber;
+  const resolved = resolveDisplayName(cache, key, current);
+  return /^\d+$/.test(String(resolved)) ? digits(resolved) : String(resolved);
+}
+
 /** Mesajı gönderen kişinin görünen adı: grup içinde participant, özel sohbette kişi. */
 function resolveSenderName(cache, senderJid, pushname, selfJid, selfName) {
   const jid = String(senderJid || '');
   if (jid && String(selfJid || '') === jid) return String(selfName || 'Sen');
-  const name = cache && cache.contactBook
-    ? cache.contactBook.resolveDisplay(jid, pushname || digits(jid))
-    : digits(jid) || jid;
-  return readableChatLabel(jid, name);
+  return readableChatLabel(jid, resolvePersonLabel(cache, jid, pushname || digits(jid)));
 }
 
 function isPlaceholder(value, jid) {
@@ -300,17 +312,17 @@ function readableChatLabel(jid, value) {
   const name = String(value || '').trim();
   if (!/^\d+$/.test(name)) return name;
   const key = String(jid || '');
-  if (key.endsWith('@lid')) return `Kayıtlı olmayan kişi · ${name}`;
-  if (key.endsWith('@g.us')) return 'Grup';
-  if (key.endsWith('@newsletter')) return 'Kanal';
-  return `Kişi · ${name}`;
+  if (isSubjectJid(key)) return digits(key) || name;
+  return digits(name);
 }
 
 /** Chat display name helper that also honours learned group/channel subjects. */
 function resolveChatDisplay(cache, jid, current) {
-  const known = cache && cache.contactBook && cache.contactBook.getChatName(jid);
-  if (isUsableSubject(known, jid)) return known;
-  return readableChatLabel(jid, resolveDisplayName(cache, jid, current));
+  const key = String(jid || '');
+  const known = cache && cache.contactBook && cache.contactBook.getChatName(key);
+  if (isUsableSubject(known, key)) return known;
+  if (isSubjectJid(key)) return readableChatLabel(key, current);
+  return resolvePersonLabel(cache, key, current);
 }
 
 /** Contact list used by GET /api/contacts. */
@@ -357,6 +369,7 @@ module.exports = {
   attachContactSync,
   isUsableSubject,
   readableChatLabel,
+  resolvePersonLabel,
   resolveSenderName,
   resolveDisplayName,
   resolveChatDisplay,

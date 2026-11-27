@@ -218,15 +218,32 @@ test('numeric-only chat names get a readable label', () => {
   const cache = makeCache();
   assert.equal(
     resolveChatDisplay(cache, '109307035156543@lid', '109307035156543'),
-    'Kayıtlı olmayan kişi · 109307035156543',
+    '109307035156543',
   );
-  assert.equal(resolveChatDisplay(cache, '999@g.us', '999'), 'Grup');
-  assert.equal(resolveChatDisplay(cache, '888@newsletter', '888'), 'Kanal');
+  assert.equal(resolveChatDisplay(cache, '999@g.us', '999'), '999');
+  assert.equal(resolveChatDisplay(cache, '888@newsletter', '888'), '888');
   assert.equal(
     resolveSenderName(cache, '232422272700658@lid', '', 'self@s.whatsapp.net', 'Sefa'),
-    'Kayıtlı olmayan kişi · 232422272700658',
+    '232422272700658',
   );
   assert.equal(readableChatLabel('x@y.com', 'Ahmet'), 'Ahmet');
+});
+
+test('LID chats show the real phone number when the contact book has one', () => {
+  const cache = makeCache();
+  cache.contactBook.upsertAll([{
+    id: '93815155236982@lid',
+    jid: '905462020302@s.whatsapp.net',
+    number: '905462020302',
+  }]);
+  assert.equal(
+    resolveChatDisplay(cache, '93815155236982@lid', '93815155236982'),
+    '905462020302',
+  );
+  assert.equal(
+    resolveChatDisplay(cache, '777000@lid', '777000'),
+    '777000',
+  );
 });
 
 test('resolveDisplay treats broken cached values as placeholders', () => {
