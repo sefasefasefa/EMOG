@@ -23,9 +23,9 @@ const {
 const {
   createContactBook,
   attachContactSync,
-  resolveChatDisplay,
+  displayChat,
   ensureChatSubject,
-  missingSubjectChats,
+  fillMissingChatSubjects,
   resetChatSubjectFailures,
   isSubjectJid,
   readableChatLabel,
@@ -174,6 +174,7 @@ const HISTORY_PUSH_DELAY_MS = 2000;
 const BACKFILL_START_DELAY_MS = 12000;
 const BACKFILL_EVIDENCE_RETRY_MS = 5000;
 const BACKFILL_EVIDENCE_MAX_RETRIES = 12;
+const SUBJECT_FILL_BUDGET_MS = 4000;
 const logger = P({ level: process.env.WHATSAPP_LOG_LEVEL || 'warn' });
 
 fs.ensureDirSync(SESSION_DIR);
@@ -1155,25 +1156,11 @@ function syncChatList(userId, cache, chats) {
   return added;
 }
 
-async function fillMissingChatNames(userId, sock) {
+async function fillMissingChatNames(userId, sock, deadlineMs = Infinity) {
   const cache = userCache(userId);
-  const missing = missingSubjectChats(cache);
-  for (let i = 0; i < missing.length; i += 5) {
-    await Promise.all(missing.slice(i, i + 5).map((jid) => ensureChatSubject(cache, sock, jid)));
-    if (i + 5 < missing.length) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-  }
-  let changed = false;
-  for (const jid of missing) {
-    const chat = cache.chats.get(jid);
-    const name = cache.contactBook.getChatName(jid);
-    if (chat && name && chat.name !== name) {
-      chat.name = name;
-      changed = true;
-    }
-  }
-  if (changed) scheduleCacheSave(userId);
+  const result = await fillMissingChatSubjects({ cache, sock, deadlineMs });
+  if (result.processed) scheduleCacheSave(userId);
+  return result;
 }
 
 async function resetClient(userId) {
@@ -1665,15 +1652,17 @@ app.get('/api/chats/:userId', async (req, res) => {
   }
   const { userId } = req.params;
   const cache = userCache(userId);
-  // History sync kapalıyken grup/kanal konuları olaylarla gelmeyebilir.
-  await fillMissingChatNames(userId, data.sock);
+  // Django 10 sn zaman aşımına takılmamak için sınırlı süre doldur; kalanlar
+  // bağlantı anındaki arka plan işine kalsın.
+  const fill = await fillMissingChatNames(userId, data.sock, Date.now() + SUBJECT_FILL_BUDGET_MS);
+  if (fill.remaining > 0) {
+    fillMissingChatNames(userId, data.sock).catch((error) => {
+      diag(userId, 'chat_subject_fill_failed', 'warn', { error: error.message });
+    });
+  }
   if (syncChatsFromMessages(cache.chats, cache.messages.values())) scheduleCacheSave(userId);
   const chats = Array.from(cache.chats.values())
-    .map((chat) => ({
-      ...chat,
-      name: (cache.customNames && cache.customNames.get(chat.id))
-        || resolveChatDisplay(cache, chat.id, chat.name),
-    }))
+    .map((chat) => ({ ...chat, name: displayChat(cache, chat) }))
     .sort((a, b) => {
       return Number(b.lastMessage?.timestamp || 0) - Number(a.lastMessage?.timestamp || 0);
     });
@@ -1690,12 +1679,13 @@ app.get('/api/search/:userId', (req, res) => {
   const cache = userCache(userId);
 
   const chats = Array.from(cache.chats.values())
-    .filter((chat) => fold(chat.name).includes(needle))
-    .sort((a, b) => Number(b.lastMessage?.timestamp || 0) - Number(a.lastMessage?.timestamp || 0))
+    .map((chat) => ({ chat, label: displayChat(cache, chat) }))
+    .filter(({ label }) => fold(label).includes(needle))
+    .sort((a, b) => Number(b.chat.lastMessage?.timestamp || 0) - Number(a.chat.lastMessage?.timestamp || 0))
     .slice(0, 20)
-    .map((chat) => ({
+    .map(({ chat, label }) => ({
       id: chat.id,
-      name: chat.name,
+      name: label,
       isGroup: Boolean(chat.isGroup),
       unreadCount: chat.unreadCount || 0,
       lastMessage: chat.lastMessage || null,
@@ -1708,7 +1698,9 @@ app.get('/api/search/:userId', (req, res) => {
     .map((msg) => ({
       id: msg.id,
       chatId: msg.chat?.id || '',
-      chatName: msg.chat?.name || '',
+      chatName: msg.chat?.id
+        ? displayChat(cache, { id: msg.chat.id, name: msg.chat.name })
+        : (msg.chat?.name || ''),
       isGroup: Boolean(msg.chat?.isGroup),
       fromName: msg.fromName || msg.contact?.name || '',
       body: msg.body || '',

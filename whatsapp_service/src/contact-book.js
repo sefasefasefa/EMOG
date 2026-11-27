@@ -21,6 +21,7 @@ function isRawJid(value) {
 // cekilip chatNames'a yazilmasi gerekir.
 const SUBJECT_ERROR_TTL_MS = 10 * 60 * 1000;
 const SUBJECT_REQUEST_TIMEOUT_MS = 5000;
+const SUBJECT_FILL_DELAY_MS = 100;
 
 function isSubjectJid(jid) {
   return /@(?:g\.us|newsletter)$/.test(String(jid || ''));
@@ -85,13 +86,26 @@ function resolvePersonLabel(cache, jid, current) {
 function resolveSenderName(cache, senderJid, pushname, selfJid, selfName) {
   const jid = String(senderJid || '');
   if (jid && String(selfJid || '') === jid) return String(selfName || 'Sen');
-  return readableChatLabel(jid, resolvePersonLabel(cache, jid, pushname || digits(jid)));
+  const saved = String(cache?.contactBook?.get?.(jid)?.name || '').trim();
+  if (saved) return saved;
+  const liveName = String(pushname || '').trim();
+  // Sohbet etiketinde kayıtlı olmayan kişinin numarası gösterilir; mesaj
+  // gönderen adı ise telefonun anlık pushname'i varsa korunur.
+  if (liveName && !isPlaceholder(liveName, jid) && !/^\d+$/.test(liveName)) return liveName;
+  return readableChatLabel(jid, resolvePersonLabel(cache, jid, ''));
+}
+
+function isLegacyPlaceholderLabel(value) {
+  const raw = String(value || '').trim();
+  return raw === 'Grup' || raw === 'Kanal'
+    || /^(?:Kayıtlı olmayan kişi|Kişi)\s*·/.test(raw);
 }
 
 function isPlaceholder(value, jid) {
   const raw = String(value || '').trim();
   if (!raw) return true;
   if (raw === '[object Object]' || raw === 'undefined' || raw === 'null') return true;
+  if (isLegacyPlaceholderLabel(raw)) return true;
   if (raw === jid) return true;
   if (digits(raw) && digits(raw) === digits(jid)) return true;
   if (/^\d+$/.test(raw)) return true;
@@ -290,6 +304,38 @@ function missingSubjectChats(cache) {
   return result;
 }
 
+/**
+ * Eksik konuları partiler halinde doldurur. `deadlineMs` verilirse o noktada
+ * durur ve kalan sohbetleri arka plan çalıştırmasına bırakır.
+ */
+async function fillMissingChatSubjects({
+  cache,
+  sock,
+  batchSize = 5,
+  deadlineMs = Infinity,
+  delay = async () => {},
+  now = Date.now,
+}) {
+  const missing = missingSubjectChats(cache);
+  const size = Math.max(1, Number(batchSize) || 5);
+  let processed = 0;
+
+  for (let i = 0; i < missing.length; i += size) {
+    if (now() >= deadlineMs) break;
+    const batch = missing.slice(i, i + size);
+    await Promise.all(batch.map((jid) => ensureChatSubject(cache, sock, jid)));
+    processed += batch.length;
+    if (i + size < missing.length) await delay(SUBJECT_FILL_DELAY_MS);
+  }
+
+  for (const jid of missing.slice(0, processed)) {
+    const chat = cache?.chats?.get?.(jid);
+    const name = cache?.contactBook?.getChatName?.(jid);
+    if (chat && name && chat.name !== name) chat.name = name;
+  }
+  return { processed, remaining: missingSubjectChats(cache).length };
+}
+
 /** Yeniden baglaninca basarisiz metadata denemelerini tekrar etmeye izin ver. */
 function resetChatSubjectFailures(cache) {
   if (cache && cache.chatSubjectState) cache.chatSubjectState.failed.clear();
@@ -321,9 +367,11 @@ function resolveDisplayName(cache, jid, current) {
 }
 
 function readableChatLabel(jid, value) {
-  const name = String(value || '').trim();
-  if (!/^\d+$/.test(name)) return name;
   const key = String(jid || '');
+  const raw = String(value || '').trim();
+  const name = isLegacyPlaceholderLabel(raw) ? '' : raw;
+  if (!name) return digits(key);
+  if (!/^\d+$/.test(name)) return name;
   if (isSubjectJid(key)) return digits(key) || name;
   return digits(name);
 }
@@ -335,6 +383,13 @@ function resolveChatDisplay(cache, jid, current) {
   if (isUsableSubject(known, key)) return known;
   if (isSubjectJid(key)) return readableChatLabel(key, current);
   return resolvePersonLabel(cache, key, current);
+}
+
+/** /api/chats ve /api/search için tek etiket kaynağı. */
+function displayChat(cache, chat) {
+  const jid = String(chat?.id || '');
+  return (cache?.customNames && cache.customNames.get(jid))
+    || resolveChatDisplay(cache, jid, chat?.name);
 }
 
 /** Contact list used by GET /api/contacts. */
@@ -385,8 +440,10 @@ module.exports = {
   resolveSenderName,
   resolveDisplayName,
   resolveChatDisplay,
+  displayChat,
   ensureChatSubject,
   missingSubjectChats,
+  fillMissingChatSubjects,
   resetChatSubjectFailures,
   isSubjectJid,
   collectContacts,

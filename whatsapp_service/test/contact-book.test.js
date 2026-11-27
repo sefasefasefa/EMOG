@@ -16,6 +16,8 @@ const {
   isSubjectJid,
   resetChatSubjectFailures,
   missingSubjectChats,
+  fillMissingChatSubjects,
+  displayChat,
 } = require('../src/contact-book');
 
 function makeCache() {
@@ -278,4 +280,70 @@ test('resolveChatDisplay prefers learned subject over raw JID digits', () => {
   assert.equal(isSubjectJid('333@g.us'), true);
   assert.equal(isSubjectJid('120363431605328449@newsletter'), true);
   assert.equal(isSubjectJid('905551234567@s.whatsapp.net'), false);
+});
+
+test('displayChat applies the same custom name and label rules to every endpoint', () => {
+  const cache = makeCache();
+  cache.contactBook.upsertChats([{ id: 'grp@g.us', subject: 'Tam Grup Adı' }]);
+  cache.contactBook.upsertAll([{ id: '93815155236982@lid', jid: '905462020302@s.whatsapp.net' }]);
+
+  assert.equal(displayChat(cache, { id: 'grp@g.us', name: 'Grup' }), 'Tam Grup Adı');
+  assert.equal(
+    displayChat(cache, { id: '93815155236982@lid', name: 'Kayıtlı olmayan kişi · 93815155236982' }),
+    '905462020302',
+  );
+
+  cache.customNames = new Map([['grp@g.us', 'Özel Ad']]);
+  assert.equal(displayChat(cache, { id: 'grp@g.us', name: 'Tam Grup Adı' }), 'Özel Ad');
+});
+
+test('resolveSenderName keeps a pushname when a LID has no saved name', () => {
+  const cache = makeCache();
+  cache.contactBook.upsertAll([{ id: '93815155236982@lid', jid: '905462020302@s.whatsapp.net' }]);
+
+  assert.equal(
+    resolveSenderName(cache, '93815155236982@lid', 'Ahmet', 'self@s.whatsapp.net', 'Sefa'),
+    'Ahmet',
+  );
+  assert.equal(
+    resolveChatDisplay(cache, '93815155236982@lid', '93815155236982'),
+    '905462020302',
+  );
+});
+
+test('literal legacy placeholders are not reused as chat labels', () => {
+  const cache = makeCache();
+  assert.equal(resolveChatDisplay(cache, '120363@g.us', 'Grup'), '120363');
+  assert.equal(
+    resolveChatDisplay(cache, '109307@lid', 'Kayıtlı olmayan kişi · 555'),
+    '109307',
+  );
+});
+
+test('fillMissingChatSubjects stops at the deadline and leaves the rest for later', async () => {
+  const cache = makeCache();
+  const jids = ['a@g.us', 'b@g.us', 'c@g.us', 'd@g.us', 'e@g.us'];
+  cache.chats = new Map(jids.map((id) => [id, { id, name: id }]));
+  const subjects = ['Birinci', 'Ikinci', 'Ucuncu', 'Dorduncu', 'Besinci'];
+  const sock = {
+    groupMetadata: async (jid) => ({
+      id: jid,
+      subject: subjects[jids.indexOf(jid)],
+    }),
+  };
+  let clock = 0;
+
+  const result = await fillMissingChatSubjects({
+    cache,
+    sock,
+    batchSize: 2,
+    deadlineMs: 10,
+    delay: async () => { clock = 20; },
+    now: () => clock,
+  });
+
+  assert.equal(result.processed, 2);
+  assert.equal(result.remaining, 3);
+  assert.equal(cache.chats.get('a@g.us').name, 'Birinci');
+  assert.equal(cache.chats.get('c@g.us').name, 'c@g.us');
 });
