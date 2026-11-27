@@ -38,6 +38,23 @@ test('legacy exhaustion without a confirmed reason is retried', () => {
   assert.deepEqual(pendingChats(cache, confirmed), []);
 });
 
+test('legacy completion lock is cleared when reason-less exhaustion is migrated', () => {
+  const now = 1_700_000_000_000;
+  const legacy = createBackfillState({
+    completedAt: now,
+    chats: { a: { exhausted: true, attempts: 1 } },
+  });
+  assert.equal(legacy.completedAt, null);
+  assert.equal(legacy.chats.a.exhausted, false);
+
+  const confirmed = createBackfillState({
+    completedAt: now,
+    chats: { a: { exhausted: true, reason: 'empty', attempts: 1 } },
+  });
+  assert.equal(confirmed.completedAt, now);
+  assert.equal(confirmed.chats.a.exhausted, true);
+});
+
 test('pendingChats only returns chats with messages that are not exhausted', () => {
   const cache = {
     messages: new Map([
@@ -128,6 +145,7 @@ test('runHistoryBackfill walks rounds and exhausts only confirmed empty replies'
   assert.equal(result.messages, 300);
   assert.equal(result.completed, true);
   assert.equal(state.completedAt !== null, true);
+  assert.equal(state.rounds, 3);
 });
 
 test('runHistoryBackfill keeps timed-out chats pending for a later retry', async () => {

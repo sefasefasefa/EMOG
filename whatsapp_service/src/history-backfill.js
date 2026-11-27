@@ -24,6 +24,7 @@ function emptyChatState() {
 
 function createBackfillState(saved = null) {
   const chats = {};
+  let migratedLegacy = false;
   for (const [jid, record] of Object.entries(saved?.chats || {})) {
     if (!jid || !record || typeof record !== 'object') continue;
     const reason = typeof record.reason === 'string' && record.reason
@@ -31,6 +32,8 @@ function createBackfillState(saved = null) {
       : null;
     // Eski sürüm timeout/hatayı "yok" sayıp exhausted yazıyordu. Sebep
     // kaydı olmayan bu işaretlemeleri yeniden deneyecek şekilde göç et.
+    const legacyExhausted = Boolean(record.exhausted) && reason !== 'empty';
+    if (legacyExhausted) migratedLegacy = true;
     const exhausted = Boolean(record.exhausted) && reason === 'empty';
     chats[String(jid)] = {
       attempts: Number(record.attempts) || 0,
@@ -41,10 +44,13 @@ function createBackfillState(saved = null) {
       reason,
     };
   }
+  // Eski kaydın 24 saatlik kilidi korunursa göç edilen sohbetler hiç
+  // taranamaz; migrated pending chats must be able to run again.
+  const completedAt = migratedLegacy ? null : (Number(saved?.completedAt) || null);
   return {
     chats,
     rounds: Number(saved?.rounds) || 0,
-    completedAt: Number(saved?.completedAt) || null,
+    completedAt,
     updatedAt: Number(saved?.updatedAt) || null,
   };
 }
@@ -202,6 +208,7 @@ async function runHistoryBackfill({
     }
 
     stats.rounds = round + 1;
+    state.rounds = stats.rounds;
     onStateChange();
     if (stats.aborted || !active) break;
   }

@@ -88,7 +88,7 @@ const {
 } = require('./history-backfill');
 const {
   createHistoryWaiterRegistry,
-  resolveWaitersFromPayload,
+  resolveWaitersFromHistoryPayload,
 } = require('./history-waiters');
 const {
   applyWhatsAppPlatformPatch,
@@ -768,10 +768,10 @@ async function createClient(userId, opts = {}) {
     }
 
     // On-demand isteğin yanıtı geldi; bekleyen runner'ı sohbet bazlı çöz.
+    // Yeni mesajlar sayılır; yalnızca aynı sohbetin boş/tekrar yanıtı
+    // "tükendi" olarak kabul edilir, ilgisiz JID'ler bekleyiciyi kapatmaz.
     const registry = historyWaiterRegistry(userId);
-    // Yalnızca bu pakette yeni mesajı gelen sohbetler yanıt sayılır. İlgisiz
-    // bir payload JID'siyle boş yanıt üretmek sohbeti kalıcı bitirirdi.
-    const resolved = resolveWaitersFromPayload(registry, newMessages);
+    const resolved = resolveWaitersFromHistoryPayload(registry, payload, newMessages);
     if (Object.keys(resolved).length) {
       diag(userId, 'history_waiters_resolved', 'info', { resolved });
     }

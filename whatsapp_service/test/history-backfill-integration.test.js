@@ -5,6 +5,7 @@ const {
   createHistoryWaiterRegistry,
   resolveHistoryWaiters,
   resolveWaitersFromPayload,
+  resolveWaitersFromHistoryPayload,
 } = require('../src/history-waiters.js');
 const { createBackfillState, pendingChats } = require('../src/history-backfill.js');
 
@@ -35,6 +36,52 @@ test('resolveWaitersFromPayload only resolves chats with newly added messages', 
   assert.equal(registry.waiters.get('b@g.us')?.timer !== undefined, true);
   registry.cancelAll();
   assert.deepEqual(await b, { answered: false, added: 0 });
+});
+
+test('empty on-demand history payload confirms the pending chat is exhausted', async () => {
+  const registry = createHistoryWaiterRegistry();
+  const pending = registry.wait('a@g.us', 1000);
+
+  const resolved = resolveWaitersFromHistoryPayload(
+    registry,
+    { syncType: 3, messages: [] },
+    [],
+  );
+
+  assert.deepEqual(resolved, { 'a@g.us': 0 });
+  assert.deepEqual(await pending, { answered: true, added: 0 });
+});
+
+test('history payload from another chat does not answer the pending waiter', async () => {
+  const registry = createHistoryWaiterRegistry();
+  const pending = registry.wait('a@g.us', 1000);
+  const unrelated = { id: 'x', key: { remoteJid: 'other@g.us' } };
+
+  const resolved = resolveWaitersFromHistoryPayload(
+    registry,
+    { syncType: 3, messages: [unrelated] },
+    [{ id: 'x', chat: { id: 'other@g.us' } }],
+  );
+
+  assert.deepEqual(resolved, {});
+  assert.equal(registry.waiters.has('a@g.us'), true);
+  registry.cancelAll();
+  assert.deepEqual(await pending, { answered: false, added: 0 });
+});
+
+test('duplicate on-demand messages for the requested chat confirm exhaustion', async () => {
+  const registry = createHistoryWaiterRegistry();
+  const pending = registry.wait('a@g.us', 1000);
+  const duplicate = { id: 'known', key: { remoteJid: 'a@g.us' } };
+
+  const resolved = resolveWaitersFromHistoryPayload(
+    registry,
+    { syncType: 3, messages: [duplicate] },
+    [],
+  );
+
+  assert.deepEqual(resolved, { 'a@g.us': 0 });
+  assert.deepEqual(await pending, { answered: true, added: 0 });
 });
 
 test('backfill integration skips chats restored as exhausted', () => {

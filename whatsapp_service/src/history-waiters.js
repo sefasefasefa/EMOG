@@ -70,8 +70,41 @@ function resolveWaitersFromPayload(registry, messages) {
   return resolved;
 }
 
+/** Ham history paketindeki sohbet JID'leri; yeni eklenenlerden bağımsız. */
+function payloadChatJids(payload) {
+  const jids = new Set();
+  for (const msg of payload?.messages || []) {
+    const jid = String(msg?.key?.remoteJid || msg?.chat?.id || msg?.from || '');
+    if (jid) jids.add(jid);
+  }
+  return jids;
+}
+
+/**
+ * Bir history yanıtını bekleyiciye eşleştirir.
+ *
+ * Yeni mesajlar sohbet bazında sayılır. On-demand yanıtında mesaj yoksa veya
+ * yalnızca zaten bilinen mesajlar geldiyse, istenen sohbet için "boş" yanıt
+ * onaylanır. Başka bir sohbetin mesajı bekleyiciyi asla boş yanıtla kapatmaz.
+ */
+function resolveWaitersFromHistoryPayload(registry, payload, newMessages = []) {
+  const resolved = resolveWaitersFromPayload(registry, newMessages);
+  const onDemand = Number(payload?.syncType) === 3 || Boolean(payload?.peerDataRequestSessionId);
+  if (!onDemand) return resolved;
+
+  const payloadJids = payloadChatJids(payload);
+  for (const jid of Array.from(registry.waiters.keys())) {
+    if (Object.prototype.hasOwnProperty.call(resolved, jid)) continue;
+    if (payloadJids.size === 0 || payloadJids.has(jid)) {
+      if (registry.resolve(jid, 0)) resolved[jid] = 0;
+    }
+  }
+  return resolved;
+}
+
 module.exports = {
   createHistoryWaiterRegistry,
   resolveHistoryWaiters,
   resolveWaitersFromPayload,
+  resolveWaitersFromHistoryPayload,
 };
