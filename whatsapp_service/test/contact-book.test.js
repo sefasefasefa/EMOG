@@ -15,6 +15,7 @@ const {
   resolveChatDisplay,
   isSubjectJid,
   resetChatSubjectFailures,
+  missingSubjectChats,
 } = require('../src/contact-book');
 
 function makeCache() {
@@ -250,6 +251,23 @@ test('resolveDisplay treats broken cached values as placeholders', () => {
   const cache = makeCache();
   assert.equal(cache.contactBook.resolveDisplay('888@newsletter', '[object Object]'), '888');
   assert.equal(cache.contactBook.resolveDisplay('888@newsletter', 'undefined'), '888');
+});
+
+test('missingSubjectChats lists every group without a usable subject', () => {
+  const cache = makeCache();
+  cache.contactBook.upsertChats([{ id: 'known@g.us', name: 'Bilinen Grup' }]);
+  assert.deepEqual(
+    missingSubjectChats({
+      chats: new Map([
+        ['known@g.us', { id: 'known@g.us' }],
+        ['unknown@g.us', { id: 'unknown@g.us' }],
+        ['channel@newsletter', { id: 'channel@newsletter' }],
+        ['person@s.whatsapp.net', { id: 'person@s.whatsapp.net' }],
+      ]),
+      contactBook: cache.contactBook,
+    }),
+    ['unknown@g.us', 'channel@newsletter'],
+  );
 });
 
 test('resolveChatDisplay prefers learned subject over raw JID digits', () => {

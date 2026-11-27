@@ -278,6 +278,18 @@ async function ensureChatSubject(cache, sock, jid) {
   }
 }
 
+/** Konusu cache'de olmayan tüm grup/kanal sohbetlerini döndürür (limit yok). */
+function missingSubjectChats(cache) {
+  const result = [];
+  for (const chat of cache?.chats?.values() || []) {
+    const jid = String(chat?.id || '');
+    if (!isSubjectJid(jid)) continue;
+    if (isUsableSubject(cache?.contactBook?.getChatName?.(jid), jid)) continue;
+    result.push(jid);
+  }
+  return result;
+}
+
 /** Yeniden baglaninca basarisiz metadata denemelerini tekrar etmeye izin ver. */
 function resetChatSubjectFailures(cache) {
   if (cache && cache.chatSubjectState) cache.chatSubjectState.failed.clear();
@@ -374,6 +386,7 @@ module.exports = {
   resolveDisplayName,
   resolveChatDisplay,
   ensureChatSubject,
+  missingSubjectChats,
   resetChatSubjectFailures,
   isSubjectJid,
   collectContacts,

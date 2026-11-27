@@ -25,9 +25,9 @@ const {
   attachContactSync,
   resolveChatDisplay,
   ensureChatSubject,
+  missingSubjectChats,
   resetChatSubjectFailures,
   isSubjectJid,
-  isUsableSubject,
   readableChatLabel,
   resolveSenderName,
   collectContacts,
@@ -894,6 +894,18 @@ async function createClient(userId, opts = {}) {
         startHistoryBackfill(userId, sock, generation);
       }, BACKFILL_START_DELAY_MS);
 
+      // Grup/kanal konuları history sync'te gelmezse metadata'dan tamamla.
+      setTimeout(() => {
+        const current = clients.get(userId);
+        if (current?.generation !== generation || current?.status !== 'connected') return;
+        fillMissingChatNames(userId, sock).catch((error) => {
+          diag(userId, 'chat_subject_fill_failed', 'warn', {
+            error: error.message,
+            generation,
+          });
+        });
+      }, BACKFILL_START_DELAY_MS);
+
     }
 
     if (connection === 'close') {
@@ -1145,17 +1157,18 @@ function syncChatList(userId, cache, chats) {
 
 async function fillMissingChatNames(userId, sock) {
   const cache = userCache(userId);
-  const missing = Array.from(cache.chats.values())
-    .filter((chat) => isSubjectJid(chat.id)
-      && !isUsableSubject(cache.contactBook.getChatName(chat.id), chat.id))
-    .slice(0, 25);
+  const missing = missingSubjectChats(cache);
   for (let i = 0; i < missing.length; i += 5) {
-    await Promise.all(missing.slice(i, i + 5).map((chat) => ensureChatSubject(cache, sock, chat.id)));
+    await Promise.all(missing.slice(i, i + 5).map((jid) => ensureChatSubject(cache, sock, jid)));
+    if (i + 5 < missing.length) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
   let changed = false;
-  for (const chat of missing) {
-    const name = cache.contactBook.getChatName(chat.id);
-    if (name && chat.name !== name) {
+  for (const jid of missing) {
+    const chat = cache.chats.get(jid);
+    const name = cache.contactBook.getChatName(jid);
+    if (chat && name && chat.name !== name) {
       chat.name = name;
       changed = true;
     }
