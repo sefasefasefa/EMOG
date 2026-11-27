@@ -85,6 +85,86 @@ function isExpired(state, now = Date.now()) {
   return Number(now) - Number(state.completedAt) >= BACKFILL_TTL_MS;
 }
 
+/**
+ * Tur bazlı on-demand geçmiş taraması. Her turda o anda aktif olan tüm
+ * sohbetler için bir 100'lük chunk istenir; yeni mesaj gelmeyen sohbet
+ * exhausted işaretlenir ve sonraki turlarda atlanır.
+ */
+async function runHistoryBackfill({
+  sock,
+  cache,
+  state,
+  buildRequest,
+  waitForHistory,
+  delay = async () => {},
+  isActive = () => true,
+  onStateChange = () => {},
+  diag = () => {},
+  options = {},
+}) {
+  const stats = { rounds: 0, chunks: 0, messages: 0, aborted: false };
+  if (!sock || typeof sock.fetchMessageHistory !== 'function') return stats;
+
+  const maxRounds = Number(options.maxRounds) || MAX_ROUNDS;
+  const chunkDelay = Number.isFinite(options.chunkDelay)
+    ? options.chunkDelay
+    : CHUNK_DELAY_MS;
+
+  for (let round = 0; round < maxRounds; round += 1) {
+    if (!isActive()) {
+      stats.aborted = true;
+      break;
+    }
+    const chats = pendingChats(cache, state);
+    if (!chats.length) break;
+    let active = false;
+
+    for (const jid of chats) {
+      if (!isActive()) {
+        stats.aborted = true;
+        break;
+      }
+      try {
+        const request = buildRequest(jid);
+        // Waiter istekle aynı anda kurulur; messaging-history.set yanıtı
+        // bu waiter'ı çözer, gelmezse timeout 0 döndürür.
+        const waiter = waitForHistory(jid, HISTORY_WAIT_MS);
+        await sock.fetchMessageHistory(
+          request.count,
+          request.key,
+          request.timestamp,
+        );
+        const added = Number(await waiter) || 0;
+        stats.chunks += 1;
+        if (added > 0) {
+          stats.messages += added;
+          markChunk(state, jid, added);
+          active = true;
+        } else {
+          markExhausted(state, jid);
+        }
+        diag('history_backfill_chunk', 'info', { chatJid: jid, added, round: round + 1 });
+        onStateChange();
+      } catch (error) {
+        markExhausted(state, jid);
+        diag('history_backfill_error', 'warn', { chatJid: jid, error: error.message });
+        onStateChange();
+      }
+      await delay(chunkDelay);
+    }
+
+    state.rounds = round + 1;
+    onStateChange();
+    if (stats.aborted || !active) break;
+  }
+
+  if (!stats.aborted && !pendingChats(cache, state).length) {
+    markCompleted(state);
+    onStateChange();
+  }
+  return stats;
+}
+
 module.exports = {
   CHUNK_SIZE,
   CHUNK_DELAY_MS,
@@ -97,4 +177,5 @@ module.exports = {
   markExhausted,
   markCompleted,
   isExpired,
+  runHistoryBackfill,
 };
