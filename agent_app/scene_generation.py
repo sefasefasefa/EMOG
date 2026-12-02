@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import base64
 import copy
+import ipaddress
 import json
 import logging
 import os
+import socket
 import threading
 import time
 import uuid
 from typing import Any, Dict, Optional, Tuple
 from urllib import request as urlrequest
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 
 from django.conf import settings
 from django.utils import timezone
@@ -38,6 +41,50 @@ def _cfg() -> dict:
 
 def _env(name: str, default: str = "") -> str:
     return str(os.environ.get(name, default) or "").strip()
+
+
+def is_safe_external_http_url(url: str, *, allow_http: bool = True) -> bool:
+    """SSRF guard: only public http(s) URLs with globally routable IPs."""
+    try:
+        raw = str(url or "").strip()
+        p = urlparse(raw)
+        if p.scheme not in (("http", "https") if allow_http else ("https",)):
+            return False
+        host = (p.hostname or "").strip().lower().rstrip(".")
+        if not host or host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+            return False
+        if p.username or p.password:
+            return False
+        try:
+            ips = [ipaddress.ip_address(host)]
+        except Exception:
+            try:
+                infos = socket.getaddrinfo(host, p.port or (443 if p.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+            except Exception:
+                return False
+            ips = []
+            for info in infos:
+                sockaddr = info[4]
+                if not sockaddr:
+                    continue
+                try:
+                    ips.append(ipaddress.ip_address(sockaddr[0]))
+                except Exception:
+                    return False
+        if not ips:
+            return False
+        return all(
+            ip.is_global
+            and not ip.is_private
+            and not ip.is_loopback
+            and not ip.is_link_local
+            and not ip.is_multicast
+            and not ip.is_reserved
+            and not ip.is_unspecified
+            for ip in ips
+        )
+    except Exception:
+        return False
 
 
 def _provider_config():
@@ -112,13 +159,23 @@ def _download_to_media(url: str, user, scene, base_name="external_model") -> Opt
     """Download remote model/image to SceneAsset and return asset id string."""
     if not url:
         return None
+    if not is_safe_external_http_url(url):
+        logger.warning("Blocked unsafe 3D download URL: %s", url)
+        return None
     try:
-        req = urlrequest.Request(url, headers={"User-Agent": "EMOG-SceneGeneration/1.0"})
+        req = urlrequest.Request(str(url).strip(), headers={"User-Agent": "EMOG-SceneGeneration/1.0"})
         with urlrequest.urlopen(req, timeout=120) as resp:
-            content = resp.read() or b""
+            final_url = resp.geturl()
+            if not is_safe_external_http_url(final_url):
+                logger.warning("Blocked unsafe 3D download redirect: %s -> %s", url, final_url)
+                return None
+            content = resp.read(60 * 1024 * 1024 + 1) or b""
             ctype = (resp.headers.get("Content-Type") or "").lower()
     except Exception as exc:
         logger.warning("External 3D download failed: %s", exc)
+        return None
+    if len(content) > 60 * 1024 * 1024:
+        logger.warning("Blocked oversized 3D download: %s", url)
         return None
     if not content:
         return None

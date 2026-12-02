@@ -1,0 +1,57 @@
+﻿from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, override_settings, Client
+from pathlib import Path
+import json, tempfile, shutil
+from agent_app.models import User, Scene
+from agent_app import tokens
+
+class StudioSecurityTests(TestCase):
+    def setUp(self):
+        self.mr = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.mr, ignore_errors=True))
+        self.override = override_settings(MEDIA_ROOT=self.mr, VIDEO_GENERATION={'offline':True,'media_root':str(self.mr),'output_dir':'videos','upload_dir':'uploads','max_upload': 100*1024*1024})
+        self.override.enable(); self.addCleanup(self.override.disable)
+        self.user = User.objects.create(email='sec@example.com', username='sec')
+        self.client = Client(HTTP_HOST='testserver')
+        self.client.cookies['emog_at'] = tokens.create_access_token(self.user)
+
+    def test_video_upload_rejects_fake_mp4(self):
+        r = self.client.post('/api/video/upload/', data={'file': SimpleUploadedFile('bad.mp4', b'not a real mp4', content_type='video/mp4')})
+        self.assertEqual(r.status_code, 400, r.content)
+
+    def test_video_generate_rejects_fake_mp4(self):
+        r = self.client.post('/api/video/generate/', data={'prompt':'x','file': SimpleUploadedFile('bad.mp4', b'not a real mp4', content_type='video/mp4')})
+        self.assertEqual(r.status_code, 400, r.content)
+
+    def test_scene_asset_rejects_fake_glb(self):
+        scene = Scene.objects.create(user=self.user, name='S')
+        r = self.client.post(f'/api/scenes/{scene.id}/assets/', data={'file': SimpleUploadedFile('bad.glb', b'not glb', content_type='model/gltf-binary')})
+        self.assertEqual(r.status_code, 400, r.content)
+
+    def test_scene_asset_rejects_fake_png(self):
+        scene = Scene.objects.create(user=self.user, name='S')
+        r = self.client.post(f'/api/scenes/{scene.id}/assets/', data={'file': SimpleUploadedFile('bad.png', b'not png', content_type='image/png')})
+        self.assertEqual(r.status_code, 400, r.content)
+
+    def test_image_generate_rejects_private_input_path(self):
+        from unittest import mock
+        from types import SimpleNamespace
+        with mock.patch('agent_app.image_views._call_generate') as gen:
+            gen.return_value = SimpleNamespace(id='x', status='completed')
+            r = self.client.post('/api/image/generate/', data=json.dumps({
+                'prompt': 'x', 'input_path': 'http://127.0.0.1/secret.png', 'sync': True
+            }), content_type='application/json')
+        self.assertEqual(r.status_code, 400, r.content)
+
+    def test_image_generate_rejects_non_http_input_path(self):
+        r = self.client.post('/api/image/generate/', data=json.dumps({
+            'prompt': 'x', 'input_path': '/etc/passwd', 'sync': True
+        }), content_type='application/json')
+        self.assertEqual(r.status_code, 400, r.content)
+
+    def test_scene_asset_rejects_fake_bin(self):
+        scene = Scene.objects.create(user=self.user, name='S')
+        r = self.client.post(f'/api/scenes/{scene.id}/assets/', data={
+            'file': SimpleUploadedFile('bad.bin', b'<script>alert(1)</script>', content_type='application/octet-stream')
+        })
+        self.assertEqual(r.status_code, 400, r.content)

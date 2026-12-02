@@ -1,0 +1,358 @@
+﻿import tempfile
+from pathlib import Path
+
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, override_settings
+
+from agent_app import tokens
+from agent_app.models import (
+    EntityClass,
+    LearnedEntityKnowledge,
+    LearnedVideoKnowledge,
+    Scene,
+    SceneNode,
+    SceneGenerationJob,
+    User,
+)
+
+
+class StudioSceneApiTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create(email="scene1@example.com", username="scene1")
+        self.other = User.objects.create(email="scene2@example.com", username="scene2")
+        self.client.defaults["HTTP_HOST"] = "testserver"
+        self.media_root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.media_root, ignore_errors=True))
+
+    def _auth(self, user=None):
+        u = user or self.user
+        self.client.cookies["emog_at"] = tokens.create_access_token(u)
+
+    def test_studio_page_renders(self):
+        self._auth(self.user)
+        resp = self.client.get("/studio/")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.content.decode("utf-8")
+        self.assertIn("job-provider", body)
+        self.assertIn("jobs-list", body)
+
+    def test_scenes_requires_auth(self):
+        resp = self.client.get("/api/scenes/")
+        self.assertEqual(resp.status_code, 401)
+
+    def test_scene_create_list_and_detail(self):
+        self._auth()
+        resp = self.client.post("/api/scenes/", data={"name": "Sahne A"}, content_type="application/json")
+        self.assertIn(resp.status_code, (200, 201), resp.content)
+        scene_id = resp.json().get("scene", {}).get("id")
+        self.assertTrue(scene_id)
+
+        lst = self.client.get("/api/scenes/")
+        self.assertEqual(lst.status_code, 200)
+        self.assertTrue(any(s.get("id") == scene_id for s in lst.json().get("scenes", [])))
+
+        detail = self.client.get(f"/api/scenes/{scene_id}/")
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json().get("scene", {}).get("name"), "Sahne A")
+
+    def test_scene_detail_other_user_404(self):
+        scene = Scene.objects.create(user=self.other, name="Gizli")
+        self._auth(self.user)
+        resp = self.client.get(f"/api/scenes/{scene.id}/")
+        self.assertEqual(resp.status_code, 404)
+
+    def test_scene_assets_upload_and_scope(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        other_scene = Scene.objects.create(user=self.other, name="B")
+        with override_settings(MEDIA_ROOT=self.media_root):
+            self._auth(self.user)
+            f = SimpleUploadedFile("model.glb", b"glTFstub", content_type="model/gltf-binary")
+            resp = self.client.post(f"/api/scenes/{scene.id}/assets/", data={"file": f, "name": "m.glb"})
+            self.assertEqual(resp.status_code, 201, resp.content)
+            data = resp.json()
+            self.assertTrue(data.get("asset", {}).get("id"))
+
+            lst = self.client.get(f"/api/scenes/{scene.id}/assets/")
+            self.assertEqual(lst.status_code, 200)
+            self.assertGreaterEqual(len(lst.json().get("assets", [])), 1)
+
+            denied = self.client.get(f"/api/scenes/{other_scene.id}/assets/")
+            self.assertEqual(denied.status_code, 404)
+
+    def test_scene_asset_rejects_bad_extension(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        with override_settings(MEDIA_ROOT=self.media_root):
+            self._auth(self.user)
+            f = SimpleUploadedFile("evil.py", b"print(1)", content_type="text/x-python")
+            resp = self.client.post(f"/api/scenes/{scene.id}/assets/", data={"file": f})
+            self.assertEqual(resp.status_code, 400)
+
+    def test_scene_nodes_crud_and_scope(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        other_scene = Scene.objects.create(user=self.other, name="B")
+        self._auth(self.user)
+
+        create = self.client.post(f"/api/scenes/{scene.id}/nodes/", data={"name": "N1", "node_type": "mesh"}, content_type="application/json")
+        self.assertEqual(create.status_code, 201, create.content)
+        node_id = create.json().get("node", {}).get("id")
+        self.assertTrue(node_id)
+
+        lst = self.client.get(f"/api/scenes/{scene.id}/nodes/")
+        self.assertEqual(lst.status_code, 200)
+        self.assertTrue(any(n.get("id") == node_id for n in lst.json().get("nodes", [])))
+
+        upd = self.client.put(f"/api/scenes/{scene.id}/nodes/{node_id}/", data={"name": "N2"}, content_type="application/json")
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json().get("node", {}).get("name"), "N2")
+
+        detail = self.client.get(f"/api/scenes/{scene.id}/nodes/{node_id}/")
+        self.assertEqual(detail.status_code, 200, detail.content)
+        delete = self.client.delete(f"/api/scenes/{scene.id}/nodes/{node_id}/")
+        self.assertIn(delete.status_code, (200, 204), delete.content)
+        self.assertFalse(SceneNode.objects.filter(id=node_id).exists())
+
+        other = self.client.get(f"/api/scenes/{other_scene.id}/nodes/")
+        self.assertEqual(other.status_code, 404)
+
+    def test_timeline_get_put(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        post = self.client.put(f"/api/scenes/{scene.id}/timeline/", data={"timeline": {"fps": 24, "duration": 2, "tracks": [], "keyframes": []}}, content_type="application/json")
+        self.assertEqual(post.status_code, 200, post.content)
+        get = self.client.get(f"/api/scenes/{scene.id}/timeline/")
+        self.assertEqual(get.status_code, 200)
+        self.assertEqual(get.json().get("timeline", {}).get("fps"), 24)
+
+    def test_3d_jobs_require_auth_and_scope(self):
+        resp = self.client.get("/api/3d-jobs/")
+        self.assertEqual(resp.status_code, 401)
+
+        self._auth(self.user)
+        SceneGenerationJob.objects.create(user=self.other, prompt="x", provider="procedural", mode="procedural")
+        own = SceneGenerationJob.objects.create(user=self.user, prompt="own", provider="procedural", mode="procedural")
+        lst = self.client.get("/api/3d-jobs/")
+        self.assertEqual(lst.status_code, 200)
+        ids = {j.get("id") for j in lst.json().get("jobs", [])}
+        self.assertIn(str(own.id), ids)
+        self.assertEqual(len(ids), 1)
+
+    def test_entity_classes_require_auth(self):
+        resp = self.client.get("/api/entity-classes/")
+        self.assertEqual(resp.status_code, 401)
+
+    def test_timeline_rejects_non_object_body(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        resp = self.client.put(f"/api/scenes/{scene.id}/timeline/", data=[], content_type="application/json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_timeline_rejects_invalid_timeline_value(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        resp = self.client.put(
+            f"/api/scenes/{scene.id}/timeline/",
+            data={"timeline": "not-an-object"},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_timeline_state_clamps_time_to_duration(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        saved = self.client.put(
+            f"/api/scenes/{scene.id}/timeline/",
+            data={"timeline": {"fps": 24, "duration": 2, "tracks": [], "keyframes": []}},
+            content_type="application/json",
+        )
+        self.assertEqual(saved.status_code, 200, saved.content)
+        state = self.client.get(f"/api/scenes/{scene.id}/timeline/state/?t=999")
+        self.assertEqual(state.status_code, 200, state.content)
+        self.assertEqual(state.json().get("time"), 2.0)
+
+    def test_node_action_requires_action(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        node = SceneNode.objects.create(scene=scene, name="N")
+        self._auth(self.user)
+        resp = self.client.post(
+            f"/api/scenes/{scene.id}/nodes/{node.id}/action/",
+            data={},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_node_action_rejects_non_object_body(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        node = SceneNode.objects.create(scene=scene, name="N")
+        self._auth(self.user)
+        resp = self.client.post(
+            f"/api/scenes/{scene.id}/nodes/{node.id}/action/",
+            data=[],
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_3d_job_rejects_invalid_mode(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        resp = self.client.post(
+            "/api/3d-jobs/",
+            data={"scene_id": str(scene.id), "provider": "procedural", "mode": "bogus", "prompt": "küp", "run": False},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_3d_job_rejects_invalid_provider(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        resp = self.client.post(
+            "/api/3d-jobs/",
+            data={"scene_id": str(scene.id), "provider": "bogus", "mode": "procedural", "prompt": "küp", "run": False},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_generation_providers_shape(self):
+        self._auth(self.user)
+        resp = self.client.get("/api/generation-providers/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        providers = resp.json().get("providers") or []
+        self.assertTrue(any(p.get("id") == "procedural" and p.get("available") for p in providers))
+        for provider in providers:
+            self.assertIn("id", provider)
+            self.assertIn("modes", provider)
+            self.assertIsInstance(provider.get("available"), bool)
+
+    def test_learned_entity_knowledge_scope(self):
+        mine = LearnedEntityKnowledge.objects.create(user=self.user, concept="mine")
+        glob = LearnedEntityKnowledge.objects.create(user=None, concept="global")
+        theirs = LearnedEntityKnowledge.objects.create(user=self.other, concept="theirs")
+        self._auth(self.user)
+
+        lst = self.client.get("/api/learned-knowledge/entities/")
+        self.assertEqual(lst.status_code, 200, lst.content)
+        ids = {item.get("id") for item in lst.json().get("items", [])}
+        self.assertIn(str(mine.id), ids)
+        self.assertIn(str(glob.id), ids)
+        self.assertNotIn(str(theirs.id), ids)
+
+        denied = self.client.get(f"/api/learned-knowledge/entities/{theirs.id}/")
+        self.assertEqual(denied.status_code, 404, denied.content)
+
+    def test_learned_video_knowledge_scope(self):
+        mine = LearnedVideoKnowledge.objects.create(user=self.user, key="mine")
+        glob = LearnedVideoKnowledge.objects.create(user=None, key="global")
+        theirs = LearnedVideoKnowledge.objects.create(user=self.other, key="theirs")
+        self._auth(self.user)
+
+        lst = self.client.get("/api/learned-knowledge/video/")
+        self.assertEqual(lst.status_code, 200, lst.content)
+        keys = {item.get("key") for item in lst.json().get("items", [])}
+        self.assertIn(mine.key, keys)
+        self.assertIn(glob.key, keys)
+        self.assertNotIn(theirs.key, keys)
+
+    def test_instantiate_other_user_class_404(self):
+        ec = EntityClass.objects.create(user=self.other, name="OtherRobot")
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        resp = self.client.post(
+            f"/api/entity-classes/{ec.id}/instantiate/",
+            data={"scene_id": str(scene.id)},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 404, resp.content)
+
+    def test_3d_job_rejects_private_input_path_url(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        for bad in [
+            "http://127.0.0.1/secret.png",
+            "http://localhost/x.glb",
+            "http://10.0.0.1/x.glb",
+            "http://192.168.1.2/x.glb",
+            "http://169.254.169.254/meta",
+            "file:///etc/passwd",
+        ]:
+            resp = self.client.post(
+                "/api/3d-jobs/",
+                data={
+                    "scene_id": str(scene.id),
+                    "provider": "procedural",
+                    "mode": "text_to_3d",
+                    "prompt": "x",
+                    "run": False,
+                    "input_path": bad,
+                },
+                content_type="application/json",
+            )
+            self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_3d_job_rejects_non_http_input_path(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        resp = self.client.post(
+            "/api/3d-jobs/",
+            data={
+                "scene_id": str(scene.id),
+                "provider": "procedural",
+                "mode": "text_to_3d",
+                "prompt": "x",
+                "run": False,
+                "input_path": "/etc/passwd",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_node_components_schema_validation(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        # invalid transform type
+        resp = self.client.post(
+            f"/api/scenes/{scene.id}/nodes/",
+            data={"name": "N", "node_type": "object", "components": {"transform": "bad"}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        # invalid position length
+        resp = self.client.post(
+            f"/api/scenes/{scene.id}/nodes/",
+            data={"name": "N2", "node_type": "object", "components": {"transform": {"position": [1, 2]}}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_node_patch_components_schema_validation(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        node = SceneNode.objects.create(scene=scene, name="N")
+        self._auth(self.user)
+        resp = self.client.patch(
+            f"/api/scenes/{scene.id}/nodes/{node.id}/",
+            data={"components": {"physics": {"mass": "heavy"}}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_timeline_keyframe_schema_validation(self):
+        scene = Scene.objects.create(user=self.user, name="A")
+        self._auth(self.user)
+        # keyframe time must be number, transform must be object
+        resp = self.client.put(
+            f"/api/scenes/{scene.id}/timeline/",
+            data={"timeline": {"fps": 30, "duration": 5, "tracks": [], "keyframes": [{"time": "nope"}]}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        resp = self.client.put(
+            f"/api/scenes/{scene.id}/timeline/",
+            data={"timeline": {"fps": 30, "duration": 5, "tracks": [], "keyframes": [{"time": 1, "transform": [1,2,3]}]}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        # valid timeline still accepted
+        resp = self.client.put(
+            f"/api/scenes/{scene.id}/timeline/",
+            data={"timeline": {"fps": 24, "duration": 4, "tracks": [], "keyframes": [{"time": 1.5, "transform": {"position": [0,1,0]}}]}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)

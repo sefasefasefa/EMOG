@@ -26,7 +26,8 @@ def _parse_json_body(request):
     try:
         if not request.body:
             return {}
-        return json.loads(request.body.decode("utf-8") or "{}")
+        data = json.loads(request.body.decode("utf-8") or "{}")
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -112,6 +113,117 @@ def _default_components(node_type="object"):
         "physics": phys,
     }
     return base
+
+
+def _is_num(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _validate_vec3(value, name):
+    if not isinstance(value, (list, tuple)) or len(value) != 3 or not all(_is_num(v) for v in value):
+        return f"{name} 3 sayısal değer içermelidir"
+    return None
+
+
+def _validate_components_payload(components, *, partial=False):
+    """Minimal schema validation for node components. Returns error string or None."""
+    if not isinstance(components, dict):
+        return "components objesi gerekli"
+    allowed = {"identity", "transform", "mesh", "skeleton", "animation", "physics", "render", "parameters", "extra"}
+    for k, v in components.items():
+        if not isinstance(k, str):
+            return "components anahtarları string olmalıdır"
+        # allow unknown component keys for forward-compat, but validate known ones strictly
+        if k == "transform":
+            if not isinstance(v, dict):
+                return "transform objesi olmalıdır"
+            for vk in ("position", "rotation", "scale"):
+                if vk in v:
+                    err = _validate_vec3(v.get(vk), f"transform.{vk}")
+                    if err:
+                        return err
+        elif k == "identity":
+            if not isinstance(v, dict):
+                return "identity objesi olmalıdır"
+            if "locked_fields" in v and not isinstance(v.get("locked_fields"), list):
+                return "identity.locked_fields liste olmalıdır"
+            if "stable_id" in v and v.get("stable_id") is not None and not isinstance(v.get("stable_id"), str):
+                return "identity.stable_id string olmalıdır"
+        elif k == "physics":
+            if not isinstance(v, dict):
+                return "physics objesi olmalıdır"
+            for vk in ("velocity", "angular_velocity", "gravity"):
+                if vk in v:
+                    err = _validate_vec3(v.get(vk), f"physics.{vk}")
+                    if err:
+                        return err
+            if "mass" in v and v.get("mass") is not None and not _is_num(v.get("mass")):
+                return "physics.mass sayısal olmalıdır"
+            if "enabled" in v and not isinstance(v.get("enabled"), bool):
+                return "physics.enabled boolean olmalıdır"
+        elif k == "animation":
+            if not isinstance(v, dict):
+                return "animation objesi olmalıdır"
+            if "keyframes" in v and not isinstance(v.get("keyframes"), list):
+                return "animation.keyframes liste olmalıdır"
+            if "pose" in v and not isinstance(v.get("pose"), dict):
+                return "animation.pose objesi olmalıdır"
+        elif k == "mesh":
+            if not isinstance(v, dict):
+                return "mesh objesi olmalıdır"
+        elif k == "skeleton":
+            if not isinstance(v, dict):
+                return "skeleton objesi olmalıdır"
+            if "bones" in v and not isinstance(v.get("bones"), list):
+                return "skeleton.bones liste olmalıdır"
+        elif k == "render":
+            if not isinstance(v, dict):
+                return "render objesi olmalıdır"
+        elif k == "parameters":
+            if not isinstance(v, dict):
+                return "parameters objesi olmalıdır"
+    return None
+
+
+def _validate_timeline_payload(timeline):
+    """Minimal schema validation for timeline payload."""
+    if not isinstance(timeline, dict):
+        return "timeline objesi gerekli"
+    if "fps" in timeline and not _is_num(timeline.get("fps")):
+        return "timeline.fps sayısal olmalıdır"
+    if "duration" in timeline and not _is_num(timeline.get("duration")):
+        return "timeline.duration sayısal olmalıdır"
+    tracks = timeline.get("tracks")
+    if tracks is not None:
+        if not isinstance(tracks, list):
+            return "timeline.tracks liste olmalıdır"
+        for i, t in enumerate(tracks):
+            if not isinstance(t, dict):
+                return f"timeline.tracks[{i}] obje olmalıdır"
+    kfs = timeline.get("keyframes", timeline.get("frames"))
+    if kfs is not None:
+        if not isinstance(kfs, list):
+            return "timeline.keyframes liste olmalıdır"
+        for i, k in enumerate(kfs):
+            if not isinstance(k, dict):
+                return f"timeline.keyframes[{i}] obje olmalıdır"
+            if "time" in k and not _is_num(k.get("time")):
+                return f"timeline.keyframes[{i}].time sayısal olmalıdır"
+            if "t" in k and "time" not in k and not _is_num(k.get("t")):
+                return f"timeline.keyframes[{i}].t sayısal olmalıdır"
+            for vk in ("transform", "pose", "physics"):
+                if vk in k and not isinstance(k.get(vk), dict):
+                    return f"timeline.keyframes[{i}].{vk} obje olmalıdır"
+            if "transform" in k and isinstance(k.get("transform"), dict):
+                tr = k["transform"]
+                for vk in ("position", "rotation", "scale"):
+                    if vk in tr:
+                        err = _validate_vec3(tr.get(vk), f"timeline.keyframes[{i}].transform.{vk}")
+                        if err:
+                            return err
+            if "node_id" in k and k.get("node_id") is not None and not isinstance(k.get("node_id"), str):
+                return f"timeline.keyframes[{i}].node_id string olmalıdır"
+    return None
 
 
 def _serialize_node(node, request=None):
@@ -226,6 +338,12 @@ def scene_assets_api(request, scene_id):
     max_bytes = int(getattr(settings, "SCENE_ASSET_MAX_BYTES", 50 * 1024 * 1024))
     if upload.size and upload.size > max_bytes:
         return _json_error(f"Dosya çok büyük (max {max_bytes} bayt)", status=413)
+    if ext in {".glb", ".gltf", ".png", ".jpg", ".jpeg", ".webp", ".bin"}:
+        try:
+            from .media_validation import validate_uploaded_media, InvalidMediaError
+            validate_uploaded_media(upload, allowed_exts=allowed, kind="scene")
+        except InvalidMediaError as exc:
+            return _json_error(str(exc), status=400, code="invalid_file_content")
     file_type = "gltf" if ext in (".glb", ".gltf") else ("image" if ext in (".png", ".jpg", ".jpeg", ".webp") else "other")
     asset = SceneAsset.objects.create(
         user=user,
@@ -291,6 +409,9 @@ def scene_nodes_api(request, scene_id):
         except Http404:
             asset = None
     components = data.get("components") if isinstance(data.get("components"), dict) else _default_components(node_type)
+    cerr = _validate_components_payload(components, partial=False)
+    if cerr:
+        return _json_error(cerr, status=400, code="invalid_components")
     node = SceneNode.objects.create(
         scene=scene,
         parent=parent,
@@ -328,6 +449,9 @@ def scene_node_detail_api(request, scene_id, node_id):
             node.node_type = nt
     if "components" in data and isinstance(data.get("components"), dict):
         incoming = data["components"]
+        cerr = _validate_components_payload(incoming, partial=True)
+        if cerr:
+            return _json_error(cerr, status=400, code="invalid_components")
         merged = {**(node.components or {})}
         # deep-ish merge for known component maps, but preserve identity consistency
         existing_identity = (node.components or {}).get("identity") or {}
@@ -426,9 +550,16 @@ def scene_timeline_api(request, scene_id):
         timeline = entity_system.normalize_timeline((scene.settings or {}).get("timeline") or {})
         return JsonResponse({"ok": True, "timeline": timeline})
     data = _parse_json_body(request)
+    if not data:
+        return _json_error("timeline objesi gerekli")
+    if "timeline" in data and not isinstance(data.get("timeline"), dict):
+        return _json_error("timeline objesi gerekli")
     timeline = data.get("timeline") if isinstance(data.get("timeline"), dict) else data
     if not isinstance(timeline, dict):
         return _json_error("timeline objesi gerekli")
+    terr = _validate_timeline_payload(timeline)
+    if terr:
+        return _json_error(terr, status=400, code="invalid_timeline")
     timeline = entity_system.normalize_timeline(timeline)
     settings_data = dict(scene.settings or {})
     settings_data["timeline"] = timeline
@@ -484,7 +615,7 @@ def scene_timeline_state_api(request, scene_id):
         except Exception:
             pass
         node_states[str(nid)] = {"state": nstate, "components": preview}
-    return JsonResponse({"ok": True, "time": t, "timeline": timeline, "state": state, "node_previews": node_states})
+    return JsonResponse({"ok": True, "time": state.get("time", t), "timeline": timeline, "state": state, "node_previews": node_states})
 
 
 @require_http_methods(["GET"])
@@ -546,8 +677,22 @@ def scene_generation_jobs_api(request):
             return _json_error("Sınıf bulunamadı", status=404)
     provider = str(data.get("provider") or "procedural").strip().lower() or "procedural"
     mode = str(data.get("mode") or "procedural").strip().lower() or "procedural"
+    known_providers = {"procedural", "meshy", "tripo", "external_text_to_3d", "external_image_to_3d", "generic"}
+    if provider not in known_providers:
+        return _json_error(f"Geçersiz provider: {provider}", status=400, code="invalid_provider")
+    valid_modes = {choice[0] for choice in SceneGenerationJob.MODE_CHOICES}
+    if mode not in valid_modes:
+        return _json_error(f"Geçersiz mode: {mode}", status=400, code="invalid_mode")
     prompt = str(data.get("prompt") or "")
-    input_path = str(data.get("input_path") or "")
+    input_path = str(data.get("input_path") or "").strip()
+    if input_path:
+        from . import scene_generation
+        if not scene_generation.is_safe_external_http_url(input_path):
+            return _json_error(
+                "input_path yalnızca herkese açık http(s) URL olmalıdır",
+                status=400,
+                code="invalid_input_path",
+            )
     parameters = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
     consistency = data.get("consistency") if isinstance(data.get("consistency"), dict) else {}
     name = str(data.get("name") or prompt or (entity_class.name if entity_class else "3D Job"))
