@@ -125,95 +125,191 @@ def _validate_vec3(value, name):
     return None
 
 
+_COMPONENT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": True,
+    "properties": {
+        "identity": {
+            "type": "object",
+            "additionalProperties": True,
+            "properties": {
+                "stable_id": {"type": ["string", "null"]},
+                "label": {"type": ["string", "null"]},
+                "class_id": {"type": ["string", "null"]},
+                "class_name": {"type": ["string", "null"]},
+                "locked_fields": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+        "transform": {
+            "type": "object",
+            "additionalProperties": True,
+            "properties": {
+                "position": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                "rotation": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                "scale": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+            },
+        },
+        "mesh": {"type": "object", "additionalProperties": True},
+        "skeleton": {
+            "type": "object",
+            "additionalProperties": True,
+            "properties": {
+                "root": {"type": ["string", "null"]},
+                "bones": {"type": "array"},
+            },
+        },
+        "animation": {
+            "type": "object",
+            "additionalProperties": True,
+            "properties": {
+                "clips": {"type": "array"},
+                "active": {"type": ["string", "null"]},
+                "active_action": {"type": ["string", "null"]},
+                "pose": {"type": "object", "additionalProperties": True},
+                "keyframes": {"type": "array"},
+            },
+        },
+        "physics": {
+            "type": "object",
+            "additionalProperties": True,
+            "properties": {
+                "enabled": {"type": "boolean"},
+                "body": {"type": ["string", "null"]},
+                "mass": {"type": ["number", "null"]},
+                "collider": {"type": ["string", "null"]},
+                "constraints": {"type": "array"},
+                "velocity": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                "angular_velocity": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                "gravity": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                "damping": {"type": ["number", "null"]},
+            },
+        },
+        "render": {"type": "object", "additionalProperties": True},
+        "parameters": {"type": "object", "additionalProperties": True},
+    },
+}
+
+
+def _jsonschema_error(err, prefix="components"):
+    path = ".".join(str(p) for p in list(err.path))
+    loc = f"{prefix}.{path}" if path else prefix
+    return f"{loc}: {err.message}"
+
+
 def _validate_components_payload(components, *, partial=False):
-    """Minimal schema validation for node components. Returns error string or None."""
+    """Deep schema validation for node components. Returns error string or None."""
     if not isinstance(components, dict):
         return "components objesi gerekli"
-    allowed = {"identity", "transform", "mesh", "skeleton", "animation", "physics", "render", "parameters", "extra"}
-    for k, v in components.items():
+    for k in components.keys():
         if not isinstance(k, str):
             return "components anahtarları string olmalıdır"
-        # allow unknown component keys for forward-compat, but validate known ones strictly
-        if k == "transform":
-            if not isinstance(v, dict):
-                return "transform objesi olmalıdır"
+    try:
+        import jsonschema  # type: ignore
+
+        schema = dict(_COMPONENT_SCHEMA)
+        jsonschema.validate(instance=components, schema=schema)
+    except ImportError:
+        pass
+    except Exception as e:
+        try:
+            return _jsonschema_error(e, "components")
+        except Exception:
+            return f"components şeması geçersiz: {e}"
+    # Extra semantic checks not easily expressed in draft schemas
+    for k, v in components.items():
+        if k == "transform" and isinstance(v, dict):
             for vk in ("position", "rotation", "scale"):
                 if vk in v:
                     err = _validate_vec3(v.get(vk), f"transform.{vk}")
                     if err:
                         return err
-        elif k == "identity":
-            if not isinstance(v, dict):
-                return "identity objesi olmalıdır"
-            if "locked_fields" in v and not isinstance(v.get("locked_fields"), list):
-                return "identity.locked_fields liste olmalıdır"
-            if "stable_id" in v and v.get("stable_id") is not None and not isinstance(v.get("stable_id"), str):
-                return "identity.stable_id string olmalıdır"
-        elif k == "physics":
-            if not isinstance(v, dict):
-                return "physics objesi olmalıdır"
+        if k == "physics" and isinstance(v, dict):
             for vk in ("velocity", "angular_velocity", "gravity"):
                 if vk in v:
                     err = _validate_vec3(v.get(vk), f"physics.{vk}")
                     if err:
                         return err
-            if "mass" in v and v.get("mass") is not None and not _is_num(v.get("mass")):
-                return "physics.mass sayısal olmalıdır"
-            if "enabled" in v and not isinstance(v.get("enabled"), bool):
-                return "physics.enabled boolean olmalıdır"
-        elif k == "animation":
-            if not isinstance(v, dict):
-                return "animation objesi olmalıdır"
-            if "keyframes" in v and not isinstance(v.get("keyframes"), list):
-                return "animation.keyframes liste olmalıdır"
-            if "pose" in v and not isinstance(v.get("pose"), dict):
-                return "animation.pose objesi olmalıdır"
-        elif k == "mesh":
-            if not isinstance(v, dict):
-                return "mesh objesi olmalıdır"
-        elif k == "skeleton":
-            if not isinstance(v, dict):
-                return "skeleton objesi olmalıdır"
-            if "bones" in v and not isinstance(v.get("bones"), list):
-                return "skeleton.bones liste olmalıdır"
-        elif k == "render":
-            if not isinstance(v, dict):
-                return "render objesi olmalıdır"
-        elif k == "parameters":
-            if not isinstance(v, dict):
-                return "parameters objesi olmalıdır"
+            if "mass" in v and v.get("mass") is not None and (not _is_num(v.get("mass")) or float(v.get("mass")) < 0):
+                return "physics.mass 0 veya pozitif sayı olmalıdır"
     return None
 
 
+_TIMELINE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": True,
+    "properties": {
+        "fps": {"type": "number", "minimum": 1, "maximum": 240},
+        "duration": {"type": "number", "minimum": 0.1, "maximum": 36000},
+        "tracks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": True,
+                "properties": {
+                    "id": {"type": ["string", "number"]},
+                    "name": {"type": ["string", "null"]},
+                    "type": {"type": ["string", "null"]},
+                    "target": {},
+                },
+            },
+        },
+        "keyframes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": True,
+                "properties": {
+                    "time": {"type": "number", "minimum": 0, "maximum": 36000},
+                    "t": {"type": "number", "minimum": 0, "maximum": 36000},
+                    "node_id": {"type": ["string", "number", "null"]},
+                    "target_node_id": {"type": ["string", "number", "null"]},
+                    "action": {"type": ["string", "null"]},
+                    "transform": {"type": "object", "additionalProperties": True},
+                    "pose": {"type": "object", "additionalProperties": True},
+                    "physics": {"type": "object", "additionalProperties": True},
+                },
+            },
+        },
+        "frames": {"type": "array"},
+    },
+}
+
+
 def _validate_timeline_payload(timeline):
-    """Minimal schema validation for timeline payload."""
+    """Deep schema validation for timeline payload."""
     if not isinstance(timeline, dict):
         return "timeline objesi gerekli"
-    if "fps" in timeline and not _is_num(timeline.get("fps")):
-        return "timeline.fps sayısal olmalıdır"
-    if "duration" in timeline and not _is_num(timeline.get("duration")):
-        return "timeline.duration sayısal olmalıdır"
-    tracks = timeline.get("tracks")
-    if tracks is not None:
-        if not isinstance(tracks, list):
-            return "timeline.tracks liste olmalıdır"
-        for i, t in enumerate(tracks):
-            if not isinstance(t, dict):
-                return f"timeline.tracks[{i}] obje olmalıdır"
+    try:
+        import jsonschema  # type: ignore
+
+        jsonschema.validate(instance=timeline, schema=_TIMELINE_SCHEMA)
+    except ImportError:
+        pass
+    except Exception as e:
+        try:
+            return _jsonschema_error(e, "timeline")
+        except Exception:
+            return f"timeline şeması geçersiz: {e}"
+
     kfs = timeline.get("keyframes", timeline.get("frames"))
     if kfs is not None:
         if not isinstance(kfs, list):
             return "timeline.keyframes liste olmalıdır"
+        dur = timeline.get("duration")
+        try:
+            dur_f = float(dur) if dur is not None else None
+        except Exception:
+            dur_f = None
         for i, k in enumerate(kfs):
             if not isinstance(k, dict):
                 return f"timeline.keyframes[{i}] obje olmalıdır"
-            if "time" in k and not _is_num(k.get("time")):
+            tval = k.get("time", k.get("t", 0.0))
+            if not _is_num(tval):
                 return f"timeline.keyframes[{i}].time sayısal olmalıdır"
-            if "t" in k and "time" not in k and not _is_num(k.get("t")):
-                return f"timeline.keyframes[{i}].t sayısal olmalıdır"
-            for vk in ("transform", "pose", "physics"):
-                if vk in k and not isinstance(k.get(vk), dict):
-                    return f"timeline.keyframes[{i}].{vk} obje olmalıdır"
+            if float(tval) < 0:
+                return f"timeline.keyframes[{i}].time negatif olamaz"
+            if dur_f is not None and float(tval) > dur_f + 1e-6:
+                return f"timeline.keyframes[{i}].time duration'ı aşamaz"
             if "transform" in k and isinstance(k.get("transform"), dict):
                 tr = k["transform"]
                 for vk in ("position", "rotation", "scale"):
@@ -221,8 +317,9 @@ def _validate_timeline_payload(timeline):
                         err = _validate_vec3(tr.get(vk), f"timeline.keyframes[{i}].transform.{vk}")
                         if err:
                             return err
-            if "node_id" in k and k.get("node_id") is not None and not isinstance(k.get("node_id"), str):
-                return f"timeline.keyframes[{i}].node_id string olmalıdır"
+            for vk in ("transform", "pose", "physics"):
+                if vk in k and not isinstance(k.get(vk), dict):
+                    return f"timeline.keyframes[{i}].{vk} obje olmalıdır"
     return None
 
 

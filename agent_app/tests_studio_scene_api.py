@@ -61,12 +61,29 @@ class StudioSceneApiTests(TestCase):
         resp = self.client.get(f"/api/scenes/{scene.id}/")
         self.assertEqual(resp.status_code, 404)
 
+    @staticmethod
+    def _valid_glb_bytes():
+        import json, struct
+        json_chunk = json.dumps({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 8}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 8}],
+        }).encode("utf-8")
+        while len(json_chunk) % 4:
+            json_chunk += b" "
+        bin_chunk = b"\x00" * 8
+        total = 12 + 8 + len(json_chunk) + 8 + len(bin_chunk)
+        buf = b"glTF" + struct.pack("<II", 2, total)
+        buf += struct.pack("<II", len(json_chunk), 0x4E4F534A) + json_chunk
+        buf += struct.pack("<II", len(bin_chunk), 0x004E4942) + bin_chunk
+        return buf
+
     def test_scene_assets_upload_and_scope(self):
         scene = Scene.objects.create(user=self.user, name="A")
         other_scene = Scene.objects.create(user=self.other, name="B")
         with override_settings(MEDIA_ROOT=self.media_root):
             self._auth(self.user)
-            f = SimpleUploadedFile("model.glb", b"glTFstub", content_type="model/gltf-binary")
+            f = SimpleUploadedFile("model.glb", self._valid_glb_bytes(), content_type="model/gltf-binary")
             resp = self.client.post(f"/api/scenes/{scene.id}/assets/", data={"file": f, "name": "m.glb"})
             self.assertEqual(resp.status_code, 201, resp.content)
             data = resp.json()
@@ -332,6 +349,20 @@ class StudioSceneApiTests(TestCase):
             content_type="application/json",
         )
         self.assertEqual(resp.status_code, 400, resp.content)
+        # deep: negative mass rejected
+        resp = self.client.patch(
+            f"/api/scenes/{scene.id}/nodes/{node.id}/",
+            data={"components": {"physics": {"mass": -1}}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        # valid patch accepted
+        resp = self.client.patch(
+            f"/api/scenes/{scene.id}/nodes/{node.id}/",
+            data={"components": {"physics": {"mass": 2.5, "enabled": True}}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
 
     def test_timeline_keyframe_schema_validation(self):
         scene = Scene.objects.create(user=self.user, name="A")
@@ -349,10 +380,30 @@ class StudioSceneApiTests(TestCase):
             content_type="application/json",
         )
         self.assertEqual(resp.status_code, 400, resp.content)
+        # deep schema: bad track, bad nested keyframe shape, bad fps/duration types
+        resp = self.client.put(
+            f"/api/scenes/{scene.id}/timeline/",
+            data={"timeline": {"fps": -1, "duration": 5, "tracks": [], "keyframes": []}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        resp = self.client.put(
+            f"/api/scenes/{scene.id}/timeline/",
+            data={"timeline": {"fps": 30, "duration": 5, "tracks": ["bad"], "keyframes": []}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        resp = self.client.put(
+            f"/api/scenes/{scene.id}/timeline/",
+            data={"timeline": {"fps": 30, "duration": 5, "tracks": [], "keyframes": [{"time": 1, "pose": "bad"}]}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
         # valid timeline still accepted
         resp = self.client.put(
             f"/api/scenes/{scene.id}/timeline/",
-            data={"timeline": {"fps": 24, "duration": 4, "tracks": [], "keyframes": [{"time": 1.5, "transform": {"position": [0,1,0]}}]}},
+            data={"timeline": {"fps": 24, "duration": 4, "tracks": [{"id":"t1","name":"T","type":"transform"}], "keyframes": [{"time": 1.5, "transform": {"position": [0,1,0]}}]}},
             content_type="application/json",
         )
         self.assertEqual(resp.status_code, 200, resp.content)
+

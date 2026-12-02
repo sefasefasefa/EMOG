@@ -55,3 +55,40 @@ class StudioSecurityTests(TestCase):
             'file': SimpleUploadedFile('bad.bin', b'<script>alert(1)</script>', content_type='application/octet-stream')
         })
         self.assertEqual(r.status_code, 400, r.content)
+
+    def test_scene_asset_rejects_invalid_glb_structure(self):
+        scene = Scene.objects.create(user=self.user, name='S')
+        # GLB header but invalid/truncated structure
+        bad_glb = b'glTF' + b'\x00' * 40
+        r = self.client.post(f'/api/scenes/{scene.id}/assets/', data={
+            'file': SimpleUploadedFile('bad.glb', bad_glb, content_type='model/gltf-binary')
+        })
+        self.assertEqual(r.status_code, 400, r.content)
+
+    def test_scene_asset_accepts_valid_glb(self):
+        import json, struct
+        scene = Scene.objects.create(user=self.user, name='S')
+        json_chunk = json.dumps({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 8}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 8}],
+        }).encode('utf-8')
+        while len(json_chunk) % 4:
+            json_chunk += b' '
+        bin_chunk = b'\x00' * 8
+        total = 12 + 8 + len(json_chunk) + 8 + len(bin_chunk)
+        buf = b'glTF' + struct.pack('<II', 2, total)
+        buf += struct.pack('<II', len(json_chunk), 0x4E4F534A) + json_chunk
+        buf += struct.pack('<II', len(bin_chunk), 0x004E4942) + bin_chunk
+        r = self.client.post(f'/api/scenes/{scene.id}/assets/', data={
+            'file': SimpleUploadedFile('ok.glb', buf, content_type='model/gltf-binary')
+        })
+        self.assertEqual(r.status_code, 201, r.content)
+
+    def test_video_upload_rejects_corrupt_mp4(self):
+        # has ftyp but corrupt/undecodable container
+        bad_mp4 = b'\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom' + b'\x00' * 200
+        r = self.client.post('/api/video/upload/', data={
+            'file': SimpleUploadedFile('bad.mp4', bad_mp4, content_type='video/mp4')
+        })
+        self.assertEqual(r.status_code, 400, r.content)
