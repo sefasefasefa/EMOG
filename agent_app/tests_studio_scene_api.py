@@ -356,6 +356,13 @@ class StudioSceneApiTests(TestCase):
             content_type="application/json",
         )
         self.assertEqual(resp.status_code, 400, resp.content)
+        # unknown component key rejected (strict mode)
+        resp = self.client.patch(
+            f"/api/scenes/{scene.id}/nodes/{node.id}/",
+            data={"components": {"phisics": {"mass": 1}}},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
         # valid patch accepted
         resp = self.client.patch(
             f"/api/scenes/{scene.id}/nodes/{node.id}/",

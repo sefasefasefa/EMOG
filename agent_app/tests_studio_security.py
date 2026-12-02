@@ -49,12 +49,13 @@ class StudioSecurityTests(TestCase):
         }), content_type='application/json')
         self.assertEqual(r.status_code, 400, r.content)
 
-    def test_scene_asset_rejects_fake_bin(self):
+    def test_scene_asset_rejects_standalone_bin(self):
         scene = Scene.objects.create(user=self.user, name='S')
         r = self.client.post(f'/api/scenes/{scene.id}/assets/', data={
-            'file': SimpleUploadedFile('bad.bin', b'<script>alert(1)</script>', content_type='application/octet-stream')
+            'file': SimpleUploadedFile('buffer.bin', b'\x00' * 32, content_type='application/octet-stream')
         })
         self.assertEqual(r.status_code, 400, r.content)
+        self.assertIn('.bin', r.json().get('error', '').lower())
 
     def test_scene_asset_rejects_invalid_glb_structure(self):
         scene = Scene.objects.create(user=self.user, name='S')
@@ -72,6 +73,7 @@ class StudioSecurityTests(TestCase):
             "asset": {"version": "2.0"},
             "buffers": [{"byteLength": 8}],
             "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 8}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR"}],
         }).encode('utf-8')
         while len(json_chunk) % 4:
             json_chunk += b' '
@@ -85,6 +87,39 @@ class StudioSecurityTests(TestCase):
         })
         self.assertEqual(r.status_code, 201, r.content)
 
+    def test_scene_asset_rejects_glb_accessor_out_of_bounds(self):
+        import json, struct
+        scene = Scene.objects.create(user=self.user, name='S')
+        json_obj = {
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 8}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 8}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 10, "type": "VEC3"}],
+        }
+        jc = json.dumps(json_obj, separators=(',', ':')).encode()
+        while len(jc) % 4:
+            jc += b' '
+        bc = b'\x00' * 8
+        total = 12 + 8 + len(jc) + 8 + len(bc)
+        buf = b'glTF' + struct.pack('<II', 2, total)
+        buf += struct.pack('<II', len(jc), 0x4E4F534A) + jc
+        buf += struct.pack('<II', len(bc), 0x004E4942) + bc
+        r = self.client.post(f'/api/scenes/{scene.id}/assets/', data={
+            'file': SimpleUploadedFile('bad.glb', buf, content_type='model/gltf-binary')
+        })
+        self.assertEqual(r.status_code, 400, r.content)
+
+    def test_scene_asset_rejects_gltf_external_buffer_uri(self):
+        scene = Scene.objects.create(user=self.user, name='S')
+        gltf = json.dumps({
+            "asset": {"version": "2.0"},
+            "buffers": [{"uri": "buffer.bin", "byteLength": 8}],
+        }).encode('utf-8')
+        r = self.client.post(f'/api/scenes/{scene.id}/assets/', data={
+            'file': SimpleUploadedFile('scene.gltf', gltf, content_type='model/gltf+json')
+        })
+        self.assertEqual(r.status_code, 400, r.content)
+
     def test_video_upload_rejects_corrupt_mp4(self):
         # has ftyp but corrupt/undecodable container
         bad_mp4 = b'\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom' + b'\x00' * 200
@@ -92,3 +127,14 @@ class StudioSecurityTests(TestCase):
             'file': SimpleUploadedFile('bad.mp4', bad_mp4, content_type='video/mp4')
         })
         self.assertEqual(r.status_code, 400, r.content)
+
+    def test_video_upload_rejected_when_ffmpeg_probe_unavailable(self):
+        from unittest import mock
+        # Magic bytes look like mp4; fail-closed when no ffmpeg probe is available.
+        mp4_like = b'\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom' + b'\x00' * 200
+        with mock.patch('agent_app.media_validation._ffmpeg_exe', return_value=None):
+            r = self.client.post('/api/video/upload/', data={
+                'file': SimpleUploadedFile('maybe.mp4', mp4_like, content_type='video/mp4')
+            })
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertIn('probe', r.json().get('error', '').lower())

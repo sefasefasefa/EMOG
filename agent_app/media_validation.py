@@ -176,10 +176,10 @@ def _ffmpeg_exe() -> Optional[str]:
 
 
 def probe_video_with_ffmpeg(upload: UploadedFile) -> bool:
-    """Deep container probe using ffmpeg. Returns True if decodable enough."""
+    """Deep container probe using ffmpeg. Fail-closed when probe unavailable/fails."""
     exe = _ffmpeg_exe()
     if not exe:
-        return True  # best-effort fallback: magic sniff already passed
+        raise InvalidMediaError("Video probe unavailable: ffmpeg binary not found")
     suffix = Path(getattr(upload, "name", "") or ".bin").suffix.lower() or ".bin"
     path = None
     try:
@@ -193,7 +193,6 @@ def probe_video_with_ffmpeg(upload: UploadedFile) -> bool:
         )
         err = (proc.stderr or "") + "\n" + (proc.stdout or "")
         low = err.lower()
-        # ffmpeg may exit 0 with warnings; reject clear structural failures
         bad_markers = (
             "invalid data found",
             "moov atom not found",
@@ -208,8 +207,10 @@ def probe_video_with_ffmpeg(upload: UploadedFile) -> bool:
         if any(m in low for m in bad_markers):
             return False
         return True
-    except Exception:
-        return False
+    except InvalidMediaError:
+        raise
+    except Exception as exc:
+        raise InvalidMediaError(f"Video probe failed: {exc}") from exc
     finally:
         if path:
             try:
@@ -218,7 +219,15 @@ def probe_video_with_ffmpeg(upload: UploadedFile) -> bool:
                 pass
 
 
-def _validate_gltf_json_obj(obj: dict) -> bool:
+_GLTF_COMPONENT_SIZES = {
+    5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4,
+}
+_GLTF_TYPE_COUNTS = {
+    "SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16,
+}
+
+
+def _validate_gltf_json_obj(obj: dict, *, buffer_lengths: list[int] | None = None, allow_external_uris: bool = True) -> bool:
     if not isinstance(obj, dict):
         return False
     asset = obj.get("asset")
@@ -227,19 +236,101 @@ def _validate_gltf_json_obj(obj: dict) -> bool:
     ver = str(asset.get("version") or "")
     if ver not in ("2.0", "2"):
         return False
-    # structural sanity for common arrays
-    for k in ("buffers", "bufferViews", "accessors", "meshes", "nodes", "scenes", "images", "materials"):
+
+    for k in ("buffers", "bufferViews", "accessors", "meshes", "nodes", "scenes", "images", "materials", "skins", "animations", "textures", "samplers"):
         if k in obj and not isinstance(obj.get(k), list):
             return False
-    # bufferView references
-    if isinstance(obj.get("bufferViews"), list):
-        buffers = obj.get("buffers") if isinstance(obj.get("buffers"), list) else []
-        for bv in obj["bufferViews"]:
-            if not isinstance(bv, dict):
+
+    buffers = obj.get("buffers") if isinstance(obj.get("buffers"), list) else []
+    buffer_views = obj.get("bufferViews") if isinstance(obj.get("bufferViews"), list) else []
+    accessors = obj.get("accessors") if isinstance(obj.get("accessors"), list) else []
+
+    calc_buffer_lengths: list[int | None] = []
+    for i, buf in enumerate(buffers):
+        if not isinstance(buf, dict):
+            return False
+        bl = buf.get("byteLength")
+        if not isinstance(bl, int) or bl < 0:
+            return False
+        uri = buf.get("uri")
+        if uri is not None:
+            if not isinstance(uri, str):
                 return False
-            bi = bv.get("buffer")
-            if bi is not None and (not isinstance(bi, int) or bi < 0 or bi >= len(buffers)):
+            if uri.startswith("data:"):
+                # data URI: allow, but if we have actual lengths prefer them
+                pass
+            elif not allow_external_uris:
                 return False
+        # if no uri and no actual length provided in GLB context, still accept declared byteLength
+        actual = buffer_lengths[i] if buffer_lengths and i < len(buffer_lengths) else None
+        if actual is not None and bl > actual:
+            return False
+        calc_buffer_lengths.append(actual if actual is not None else bl)
+
+    for bv in buffer_views:
+        if not isinstance(bv, dict):
+            return False
+        bi = bv.get("buffer")
+        if not isinstance(bi, int) or bi < 0 or bi >= len(calc_buffer_lengths):
+            return False
+        b_off = bv.get("byteOffset", 0)
+        b_len = bv.get("byteLength")
+        if not isinstance(b_off, int) or b_off < 0:
+            return False
+        if not isinstance(b_len, int) or b_len < 0:
+            return False
+        stride = bv.get("byteStride")
+        if stride is not None and (not isinstance(stride, int) or stride < 4 or stride > 252 or stride % 4 != 0):
+            return False
+        buf_len = calc_buffer_lengths[bi]
+        if buf_len is not None and b_off + b_len > buf_len:
+            return False
+
+    for acc in accessors:
+        if not isinstance(acc, dict):
+            return False
+        comp = acc.get("componentType")
+        typ = acc.get("type")
+        count = acc.get("count")
+        if comp not in _GLTF_COMPONENT_SIZES:
+            return False
+        if typ not in _GLTF_TYPE_COUNTS:
+            return False
+        if not isinstance(count, int) or count < 0:
+            return False
+        bvi = acc.get("bufferView")
+        if bvi is None:
+            # zero-filled accessor; sparse not fully validated here
+            continue
+        if not isinstance(bvi, int) or bvi < 0 or bvi >= len(buffer_views):
+            return False
+        bv = buffer_views[bvi]
+        bv_off = int(bv.get("byteOffset", 0) or 0)
+        bv_len = int(bv.get("byteLength", 0) or 0)
+        stride = bv.get("byteStride")
+        elem_size = _GLTF_COMPONENT_SIZES[comp] * _GLTF_TYPE_COUNTS[typ]
+        acc_off = int(acc.get("byteOffset", 0) or 0)
+        if acc_off < 0:
+            return False
+        if isinstance(stride, int) and stride > 0:
+            needed = acc_off + (count - 1) * stride + elem_size if count > 0 else acc_off
+        else:
+            needed = acc_off + count * elem_size
+        if needed > bv_len:
+            return False
+        bi = bv.get("buffer")
+        buf_len = calc_buffer_lengths[bi] if isinstance(bi, int) and 0 <= bi < len(calc_buffer_lengths) else None
+        if buf_len is not None and bv_off + needed > buf_len:
+            return False
+
+    # Reject external image URIs in strict scene validation
+    if not allow_external_uris:
+        for img in obj.get("images") or []:
+            if isinstance(img, dict):
+                uri = img.get("uri")
+                if isinstance(uri, str) and not uri.startswith("data:"):
+                    return False
+
     return True
 
 
@@ -257,7 +348,7 @@ def sniff_gltf_format(upload: UploadedFile) -> Optional[str]:
     try:
         full = _read_all(upload, limit=2 * 1024 * 1024)
         obj = json.loads(full.decode("utf-8-sig"))
-        return "GLTF" if _validate_gltf_json_obj(obj) else None
+        return "GLTF" if _validate_gltf_json_obj(obj, allow_external_uris=False) else None
     except Exception:
         return None
 
@@ -270,10 +361,11 @@ def _validate_glb_bytes(data: bytes) -> bool:
     except Exception:
         return False
     if version != 2 or length < 20 or length > len(data):
-        # allow file larger than declared? no
         return False
     off = 12
     saw_json = False
+    json_obj = None
+    bin_chunks: list[bytes] = []
     while off + 8 <= length:
         try:
             chunk_len, chunk_type = struct.unpack_from("<II", data, off)
@@ -286,22 +378,26 @@ def _validate_glb_bytes(data: bytes) -> bool:
         if chunk_type == GLB_JSON_CHUNK:
             saw_json = True
             try:
-                obj = json.loads(chunk.decode("utf-8-sig"))
+                json_obj = json.loads(chunk.decode("utf-8-sig"))
             except Exception:
                 return False
-            if not _validate_gltf_json_obj(obj):
-                return False
         elif chunk_type == GLB_BIN_CHUNK:
-            # binary chunk is opaque but must be present as bytes
-            if not isinstance(chunk, (bytes, bytearray)):
-                return False
+            bin_chunks.append(chunk)
         else:
-            # unknown chunk type is not expected in GLB 2.0 strict validation
             return False
         off += chunk_len
-    if off != length:
+    if off != length or not saw_json or not isinstance(json_obj, dict):
         return False
-    return saw_json
+    buffer_lengths = [len(c) for c in bin_chunks]
+    # GLB buffer 0 is typically the BIN chunk; if buffers declared, ensure lengths align.
+    buffers = json_obj.get("buffers") if isinstance(json_obj.get("buffers"), list) else []
+    if buffers and bin_chunks:
+        # Most GLB files have one BIN chunk for buffer 0 with no uri.
+        b0 = buffers[0] if isinstance(buffers[0], dict) else {}
+        if b0.get("uri") is None and isinstance(b0.get("byteLength"), int):
+            if b0["byteLength"] > len(bin_chunks[0]):
+                return False
+    return _validate_gltf_json_obj(json_obj, buffer_lengths=buffer_lengths or None, allow_external_uris=False)
 
 
 def sniff_bin_safe(upload: UploadedFile) -> bool:
@@ -374,9 +470,14 @@ def validate_uploaded_media(upload: UploadedFile, *, allowed_exts: set[str], kin
                 raise InvalidMediaError("File content is not a valid glTF asset")
             return fmt
         if ext in BIN_EXTS:
-            if not sniff_bin_safe(upload):
-                raise InvalidMediaError("File content is not a valid binary asset")
-            return "BIN"
+            raise InvalidMediaError("Standalone .bin upload requires a glTF asset context")
         raise InvalidMediaError(f"Unsupported file type: {ext}")
+
+    if kind == "scene_bin":
+        if ext not in BIN_EXTS:
+            raise InvalidMediaError(f"Unsupported file type: {ext}")
+        if not sniff_bin_safe(upload):
+            raise InvalidMediaError("File content is not a valid binary asset")
+        return "BIN"
 
     raise InvalidMediaError("Unsupported media kind")

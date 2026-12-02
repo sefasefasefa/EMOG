@@ -127,11 +127,11 @@ def _validate_vec3(value, name):
 
 _COMPONENT_SCHEMA = {
     "type": "object",
-    "additionalProperties": True,
+    "additionalProperties": False,
     "properties": {
         "identity": {
             "type": "object",
-            "additionalProperties": True,
+            "additionalProperties": False,
             "properties": {
                 "stable_id": {"type": ["string", "null"]},
                 "label": {"type": ["string", "null"]},
@@ -142,7 +142,7 @@ _COMPONENT_SCHEMA = {
         },
         "transform": {
             "type": "object",
-            "additionalProperties": True,
+            "additionalProperties": False,
             "properties": {
                 "position": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
                 "rotation": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
@@ -152,7 +152,7 @@ _COMPONENT_SCHEMA = {
         "mesh": {"type": "object", "additionalProperties": True},
         "skeleton": {
             "type": "object",
-            "additionalProperties": True,
+            "additionalProperties": False,
             "properties": {
                 "root": {"type": ["string", "null"]},
                 "bones": {"type": "array"},
@@ -160,7 +160,7 @@ _COMPONENT_SCHEMA = {
         },
         "animation": {
             "type": "object",
-            "additionalProperties": True,
+            "additionalProperties": False,
             "properties": {
                 "clips": {"type": "array"},
                 "active": {"type": ["string", "null"]},
@@ -171,7 +171,7 @@ _COMPONENT_SCHEMA = {
         },
         "physics": {
             "type": "object",
-            "additionalProperties": True,
+            "additionalProperties": False,
             "properties": {
                 "enabled": {"type": "boolean"},
                 "body": {"type": ["string", "null"]},
@@ -182,10 +182,12 @@ _COMPONENT_SCHEMA = {
                 "angular_velocity": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
                 "gravity": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
                 "damping": {"type": ["number", "null"]},
+                "last_impulse": {},
             },
         },
         "render": {"type": "object", "additionalProperties": True},
         "parameters": {"type": "object", "additionalProperties": True},
+        "extra": {"type": "object", "additionalProperties": True},
     },
 }
 
@@ -429,13 +431,15 @@ def scene_assets_api(request, scene_id):
         return _json_error("Dosya gerekli (file)")
     name = (request.POST.get("name") or os.path.basename(upload.name) or "asset").strip()[:255]
     ext = os.path.splitext(upload.name or "")[1].lower()
-    allowed = {".glb", ".gltf", ".png", ".jpg", ".jpeg", ".webp", ".bin"}
+    allowed = {".glb", ".gltf", ".png", ".jpg", ".jpeg", ".webp"}
+    if ext == ".bin":
+        return _json_error("Ayrı .bin buffer yükleme desteklenmiyor; GLB veya gömülü buffer içeren glTF kullanın.", status=400, code="invalid_file_content")
     if ext and ext not in allowed:
         return _json_error(f"Desteklenmeyen dosya türü: {ext}")
     max_bytes = int(getattr(settings, "SCENE_ASSET_MAX_BYTES", 50 * 1024 * 1024))
     if upload.size and upload.size > max_bytes:
         return _json_error(f"Dosya çok büyük (max {max_bytes} bayt)", status=413)
-    if ext in {".glb", ".gltf", ".png", ".jpg", ".jpeg", ".webp", ".bin"}:
+    if ext in allowed:
         try:
             from .media_validation import validate_uploaded_media, InvalidMediaError
             validate_uploaded_media(upload, allowed_exts=allowed, kind="scene")
