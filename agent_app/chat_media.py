@@ -736,7 +736,15 @@ def _extract_video_generation_intent(text: str):
     norm = _norm_text(text)
     if not norm:
         return None
-    if "video" in norm and any(k in norm for k in ("uret", "olustur", "create", "generate", "yap")):
+    # Song/music intent -> video job with mode=song
+    if any(k in norm for k in ("sarki", "şarkı", "muzik", "müzik", "song", "music", "beat")) and any(k in norm for k in ("uret", "olustur", "oluştur", "create", "generate", "yap", "beste", "compose")):
+        prompt = _strip_generation_command(text, kind="song")
+        return {"kind": "video", "prompt": prompt, "mode": "song"}
+    # Movie intent -> video job with mode=movie
+    if any(k in norm for k in ("film", "movie", "kisa film", "kısa film", "sinema")) and any(k in norm for k in ("uret", "olustur", "oluştur", "create", "generate", "yap", "cek", "çek")):
+        prompt = _strip_generation_command(text, kind="movie")
+        return {"kind": "video", "prompt": prompt, "mode": "movie"}
+    if "video" in norm and any(k in norm for k in ("uret", "olustur", "oluştur", "create", "generate", "yap")):
         prompt = _strip_generation_command(text, kind="video")
         return {"kind": "video", "prompt": prompt}
     return None
@@ -861,10 +869,13 @@ def _run_image_job_sync(prompt, user):
     return job
 
 
-def _run_video_job(prompt, user):
+def _run_video_job(prompt, user, mode="generate"):
     from agent_app import video_generation as vg
-    job = vg._generate_video_impl(prompt=prompt, user=user)
-    # short sync run attempt like API; if long/duration large, may still be quick in impl but be safe
+    kwargs = {}
+    if str(mode).lower() in ("song", "movie"):
+        kwargs["duration"] = 20 if str(mode).lower() == "song" else 30
+    job = vg._generate_video_impl(prompt=prompt, user=user, mode=mode, **kwargs)
+    # short sync run attempt like API; if long/duration large, run in background
     try:
         dur = int(getattr(job, "duration", 10) or 10)
     except Exception:
@@ -962,16 +973,18 @@ def maybe_handle_chat_generation(conversation, user, message: str):
 
     # Video generation
     if itype == "generate_video":
-        job = _run_video_job(prompt, user)
+        mode = str(intent.get("mode") or "generate").lower()
+        job = _run_video_job(prompt, user, mode=mode)
         poll_url = f"/api/video/{job.id}/" if job and getattr(job, "id", None) else ""
         att = _job_attachment("video", job, poll_url=poll_url)
         status = getattr(job, "status", "pending")
+        label = "Müzik" if mode == "song" else ("Film" if mode == "movie" else "Video")
         if status == "completed":
-            reply = f"Video üretimi tamamlandı: {prompt[:120]}"
+            reply = f"{label} üretimi tamamlandı: {prompt[:120]}"
         elif status == "failed":
-            reply = f"Video üretimi başarısız oldu: {getattr(job, 'error', '') or 'bilinmeyen hata'}"
+            reply = f"{label} üretimi başarısız oldu: {getattr(job, 'error', '') or 'bilinmeyen hata'}"
         else:
-            reply = f"Video üretimi başlatıldı (durum: {status}). İş tamamlandığında sonuç burada görünecek."
+            reply = f"{label} üretimi başlatıldı (durum: {status}). İş tamamlandığında sonuç burada görünecek."
         return {
             "ok": status != "failed",
             "intent": "chat",
@@ -979,8 +992,8 @@ def maybe_handle_chat_generation(conversation, user, message: str):
             "conversation_id": str(conversation.id),
             "attachments": [att],
             "media": [att],
-            "job": {"id": str(job.id), "kind": "video", "status": status, "poll_url": poll_url},
-            "pending_jobs": [{"id": str(job.id), "kind": "video", "poll_url": poll_url, "status": status}],
+            "job": {"id": str(job.id), "kind": "video", "status": status, "poll_url": poll_url, "mode": mode},
+            "pending_jobs": [{"id": str(job.id), "kind": "video", "poll_url": poll_url, "status": status, "mode": mode}],
         }
 
     return None

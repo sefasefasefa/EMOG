@@ -130,6 +130,7 @@ def _serialize_job(job):
         "updated_at": _iso(job.updated_at),
         "is_finished": job.is_finished,
         "download_url": download_url,
+        "studio_url": "/studio/?tab=media",
     }
 
 
@@ -279,10 +280,17 @@ def image_generate(request):
 
     kwargs = {}
     if input_path:
-        safe = _safe_relative_path(input_path)
-        if safe is None:
-            return _json({"ok": False, "error": "Invalid input path", "code": "invalid_path"}, status=400)
-        kwargs["input_path"] = safe
+        raw_ip = str(input_path).strip()
+        if raw_ip.startswith("http://") or raw_ip.startswith("https://"):
+            from . import scene_generation
+            if not scene_generation.is_safe_external_http_url(raw_ip):
+                return _json({"ok": False, "error": "Invalid input path", "code": "invalid_input_path"}, status=400)
+            kwargs["input_path"] = raw_ip
+        else:
+            safe = _safe_relative_path(raw_ip)
+            if safe is None:
+                return _json({"ok": False, "error": "Invalid input path", "code": "invalid_path"}, status=400)
+            kwargs["input_path"] = safe
 
     try:
         job = _call_generate(

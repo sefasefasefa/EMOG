@@ -82,9 +82,10 @@ class VideoGenerationServiceTests(TestCase):
             except (ValueError, TypeError):
                 edited = edited  # type: ignore
         edited.refresh_from_db()
-        self.assertIn(edited.status, ("completed", "failed"))
-        # at least output remains
+        self.assertEqual(edited.status, "completed", getattr(edited, "error", ""))
         self.assertTrue(edited.output_path)
+        out_path = self.media_root / str(edited.output_path)
+        self.assertTrue(out_path.exists())
 
     def test_provider_registry(self):
         self.assertIn("local", vg.PROVIDER_CLASSES)
@@ -100,3 +101,27 @@ class VideoGenerationServiceTests(TestCase):
         self.assertEqual(vg._norm_resolution("640x480"), (640, 480))
         self.assertEqual(vg._norm_resolution({"width": 10, "height": 20}), (10, 20))
         self.assertEqual(vg._norm_resolution((1, 2)), (1, 2))
+
+    def test_song_mode_generates_local_video(self):
+        job = vg._generate_video_impl(prompt="lofi beat", user=self.user, duration=5, resolution=(160, 120), fmt="mp4", mode="song")
+        vg._run_generation_impl(str(job.id))
+        job.refresh_from_db()
+        self.assertEqual(job.status, "completed", job.error)
+        self.assertEqual(job.mode, "song")
+        self.assertTrue((Path(self.media_root) / job.output_path).is_file())
+
+    def test_movie_mode_generates_local_video(self):
+        job = vg._generate_video_impl(
+            prompt="kisa film",
+            user=self.user,
+            duration=5,
+            resolution=(160, 120),
+            fmt="mp4",
+            mode="movie",
+            scenes=[{"text": "sahne 1"}, {"text": "sahne 2"}],
+        )
+        vg._run_generation_impl(str(job.id))
+        job.refresh_from_db()
+        self.assertEqual(job.status, "completed", job.error)
+        self.assertEqual(job.mode, "movie")
+        self.assertTrue((Path(self.media_root) / job.output_path).is_file())

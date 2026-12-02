@@ -24,6 +24,29 @@ class ImageGenerationServiceTests(TestCase):
         self.assertTrue(finished.output_path)
         self.assertTrue((self.media_root / finished.output_path).is_file())
 
+    def test_external_provider_fallback_marks_meta(self):
+        from unittest.mock import patch
+
+        job = ig._generate_image_impl(prompt="fallback", user=self.user, provider="openai", width=64, height=64, fmt="png")
+
+        class FailingProvider(ig.LocalProvider):
+            name = "openai"
+
+            def available(self):
+                return True
+
+            def generate(self, job):
+                raise RuntimeError("not configured")
+
+        with patch("agent_app.image_generation.get_provider") as gp:
+            gp.side_effect = lambda name, cfg=None: FailingProvider(cfg) if name == "openai" else ig.LocalProvider(cfg)
+            finished = ig._run_generation_impl(str(job.id))
+        finished.refresh_from_db()
+        self.assertEqual(finished.status, "completed")
+        self.assertEqual(finished.provider, "local")
+        self.assertEqual((finished.meta or {}).get("fallback_from"), "openai")
+        self.assertTrue((finished.meta or {}).get("fallback_reason"))
+
     def test_provider_registry_has_local(self):
         self.assertIn("local", ig.available_providers({"offline": True}))
 

@@ -741,6 +741,8 @@ class VideoJob(models.Model):
         ("text_to_video", "Metinden video"),
         ("image_to_video", "Gorselden video"),
         ("slideshow", "Slayt"),
+        ("song", "Müzik/Ses"),
+        ("movie", "Film"),
     ]
     STATUS_CHOICES = [
         ("pending", "Bekliyor"),

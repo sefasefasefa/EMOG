@@ -605,19 +605,30 @@ def _make_frame(prompt: str, w: int, h: int, idx: int, total: int,
 
 def _local_generate(job) -> dict:
     cfg = _cfg()
+    mode = str(getattr(job, "mode", "generate") or "generate").lower()
     w, h = int(job.width), int(job.height)
     duration = max(1, int(job.duration or cfg.get("default_duration", 10)))
     max_dur = int(cfg.get("max_duration", 300) or 300)
     if duration > max_dur:
         duration = max_dur
+    # Song/movie defaults (kept local/offline-safe)
+    if mode == "song":
+        duration = min(max(duration, 20), 120)
+        if (w, h) == (1920, 1080):
+            w, h = 1280, 720
+    elif mode == "movie":
+        duration = min(max(duration, 30), max_dur)
     fps = int(cfg.get("fps") or job.fps or 24)
     if fps <= 0:
         fps = 24
     fmt = (job.format or "mp4").lower()
+    # GIF for song/movie is awkward; force mp4
+    if mode in ("song", "movie") and fmt != "mp4":
+        fmt = "mp4"
+        job.format = "mp4"
     n_frames = max(2, duration * fps)
     # Performans: çok uzun videoları kare sayısını sınırla (testlerde duration küçük)
     if n_frames > 300:
-        # fps'i düşür
         fps = max(1, 300 // duration)
         n_frames = duration * fps
     if n_frames < 2:
@@ -631,14 +642,27 @@ def _local_generate(job) -> dict:
     # Alt yazı metni
     subtitles_enabled = bool(cfg.get("subtitles_enabled", True))
     subtitle_text = job.prompt if subtitles_enabled else None
+    scene_lines = []
+    if isinstance(job.scenes, list) and job.scenes:
+        for s in job.scenes:
+            if isinstance(s, dict):
+                scene_lines.append(str(s.get("text") or s.get("prompt") or s.get("name") or "").strip())
+            else:
+                scene_lines.append(str(s).strip())
+        scene_lines = [s for s in scene_lines if s]
 
     # Kare üretimi
     import imageio
     frames = []
     for i in range(n_frames):
-        sub = subtitle_text if (i % max(1, fps) == 0) else None
-        # Alt yazıyı tüm karelerde hafif göstermek için prompt'u kullan
-        frame = _make_frame(job.prompt, w, h, i, n_frames, subtitle=job.prompt if subtitles_enabled else None)
+        frame_text = job.prompt
+        if mode == "movie" and scene_lines:
+            seg = max(1, n_frames // max(1, len(scene_lines)))
+            idx = min(len(scene_lines) - 1, i // seg)
+            frame_text = f"{job.prompt}\n\nSahne {idx+1}/{len(scene_lines)}: {scene_lines[idx]}"
+        elif mode == "song":
+            frame_text = f"🎵 {job.prompt}\n\n{('♪ ' * ((i // max(1,fps//2)) % 8)).strip()}"
+        frame = _make_frame(frame_text, w, h, i, n_frames, subtitle=(subtitle_text if subtitles_enabled else None))
         frames.append(frame)
 
     # Yaz
@@ -671,17 +695,23 @@ def _local_generate(job) -> dict:
         finally:
             writer.close()
 
-    # TTS (opsiyonel)
+    # TTS / audio (opsiyonel)
     audio_path = None
-    if cfg.get("tts_enabled", True):
-        text_for_tts = job.prompt or ""
-        # scenes varsa birleştir
+    meta = job.meta if isinstance(job.meta, dict) else {}
+    tts_text = str(meta.get("tts_text") or "").strip()
+    want_audio = bool(cfg.get("tts_enabled", True)) or mode in ("song", "movie") or bool(tts_text)
+    if want_audio:
+        text_for_tts = tts_text or job.prompt or ""
         if isinstance(job.scenes, list) and job.scenes:
             try:
                 text_for_tts = " ".join(str(s.get("text", s) if isinstance(s, dict) else s) for s in job.scenes)
             except Exception:
                 pass
-        audio_path = _tts_generate(text_for_tts, job.id) if text_for_tts.strip() else None
+        if mode == "song" and not tts_text:
+            # Song mode: generate a simple local audio bed if no explicit TTS text
+            audio_path = _generate_song_audio(text_for_tts or job.prompt or "song", job.id, duration=duration)
+        if not audio_path and text_for_tts.strip():
+            audio_path = _tts_generate(text_for_tts, job.id)
 
     # Mux audio if available
     if audio_path and out_path.exists():
@@ -718,8 +748,55 @@ def _local_generate(job) -> dict:
         "frames": n_frames,
         "resolution": [w, h],
         "format": fmt,
+        "mode": mode,
+        "has_audio": bool(audio_path),
     }
     return result
+
+
+def _generate_song_audio(text: str, job_id, duration: int = 30) -> Optional[str]:
+    """Create a simple local audio bed for song mode (offline-safe)."""
+    out_dir = _output_dir()
+    wav_path = out_dir / f"{job_id}_song.wav"
+    try:
+        import math, wave, struct, hashlib
+        sr = 22050
+        dur = max(5, min(int(duration or 30), 180))
+        n = sr * dur
+        seed = int(hashlib.sha256((text or "song").encode("utf-8")).hexdigest()[:8], 16)
+        # Simple pleasant chord progression in C major-ish
+        chords = [
+            [261.63, 329.63, 392.00],  # C
+            [220.00, 261.63, 329.63],  # Am
+            [174.61, 220.00, 261.63],  # F
+            [196.00, 246.94, 293.66],  # G
+        ]
+        with wave.open(str(wav_path), "w") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            for i in range(n):
+                t = i / sr
+                chord = chords[(i // (sr * 2)) % len(chords)]
+                val = 0.0
+                for j, f in enumerate(chord):
+                    det = 1.0 + (((seed >> (j * 3)) & 7) - 3) * 0.001
+                    val += math.sin(2 * math.pi * f * det * t) / (j + 1.2)
+                # gentle envelope
+                env = min(1.0, i / (sr * 0.2), (n - i) / (sr * 0.4))
+                # soft beat
+                beat = 0.25 * math.sin(2 * math.pi * 2.0 * t) * (0.5 + 0.5 * math.sin(2 * math.pi * 0.5 * t))
+                sample = int(max(-1.0, min(1.0, (val * 0.18 + beat * 0.05) * env)) * 32767)
+                wf.writeframes(struct.pack("<h", sample))
+        if wav_path.exists() and wav_path.stat().st_size > 1000:
+            return str(wav_path)
+    except Exception as exc:
+        logger.debug("song audio generation failed: %s", exc)
+        try:
+            wav_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return None
 
 
 def _tts_generate(text: str, job_id) -> Optional[str]:
@@ -818,6 +895,15 @@ def _ai_edit_with_llm(job, instruction: str) -> dict:
     if not commands:
         commands = _default_edit_commands(instruction, job)
     return _apply_ffmpeg_commands(job, commands, instruction)
+
+
+def _local_edit(job, instruction: str) -> dict:
+    """Yerel düzenleme: ffmpeg varsa komut uygula, yoksa kaynağı kopyala."""
+    commands = _default_edit_commands(instruction, job)
+    result = _apply_ffmpeg_commands(job, commands, instruction)
+    if isinstance(result, dict):
+        result.setdefault("provider", "local")
+    return result
 
 
 def _parse_ffmpeg_commands(text: str) -> List[List[str]]:

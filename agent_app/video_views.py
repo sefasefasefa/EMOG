@@ -236,7 +236,7 @@ def video_generate(request):
     prompt = "" if prompt is None else str(prompt)
 
     mode = str(body.get("mode") or request.POST.get("mode") or "generate").strip().lower()
-    if mode not in ("generate", "edit", "text_to_video", "image_to_video", "slideshow"):
+    if mode not in ("generate", "edit", "text_to_video", "image_to_video", "slideshow", "song", "movie"):
         mode = "generate"
 
     duration = body.get("duration", body.get("duration_seconds", body.get("duration_sec")))
@@ -281,6 +281,16 @@ def video_generate(request):
             max_upload = 100 * 1024 * 1024
         if max_upload and uploaded.size > max_upload:
             return _json({"ok": False, "error": "File too large", "code": "file_too_large"}, status=413)
+        allowed_exts = {".mp4", ".webm", ".gif", ".mov", ".avi", ".mkv", ".m4v", ".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        suffix = Path(getattr(uploaded, "name", "") or "").suffix.lower()
+        if suffix not in allowed_exts:
+            return _json({"ok": False, "error": "Unsupported file type", "code": "invalid_file_type"}, status=400)
+        try:
+            from .media_validation import validate_uploaded_media, InvalidMediaError
+            kind = "image" if suffix in {".png", ".jpg", ".jpeg", ".webp", ".bmp"} else "video"
+            validate_uploaded_media(uploaded, allowed_exts=allowed_exts, kind=kind)
+        except InvalidMediaError as exc:
+            return _json({"ok": False, "error": str(exc), "code": "invalid_file_content"}, status=400)
 
         upload_dir = _media_root() / str(vg._cfg().get("upload_dir", "uploads"))
         user_segment = str(getattr(user, "id", "anonymous"))
@@ -507,6 +517,16 @@ def video_upload(request):
         pass
     if uploaded.size > max_upload:
         return _json({"ok": False, "error": "File too large", "code": "file_too_large"}, status=413)
+    allowed_exts = {".mp4", ".webm", ".gif", ".mov", ".avi", ".mkv", ".m4v", ".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+    suffix = Path(getattr(uploaded, "name", "") or "").suffix.lower()
+    if suffix not in allowed_exts:
+        return _json({"ok": False, "error": "Unsupported file type", "code": "invalid_file_type"}, status=400)
+    try:
+        from .media_validation import validate_uploaded_media, InvalidMediaError
+        kind = "image" if suffix in {".png", ".jpg", ".jpeg", ".webp", ".bmp"} else "video"
+        validate_uploaded_media(uploaded, allowed_exts=allowed_exts, kind=kind)
+    except InvalidMediaError as exc:
+        return _json({"ok": False, "error": str(exc), "code": "invalid_file_content"}, status=400)
 
     upload_dir = _media_root() / str(vg._cfg().get("upload_dir", "uploads"))
     user_segment = str(getattr(user, "id", "anonymous"))

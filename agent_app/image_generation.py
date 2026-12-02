@@ -620,9 +620,12 @@ def _run_generation_impl(job_id, background: bool = False, **kwargs):
     job.started_at = timezone.now()
     job.save(update_fields=["status", "progress", "started_at", "updated_at"])
     try:
-        prov_name = (job.provider or _select_provider_name(_cfg())).lower()
+        requested_provider = (job.provider or _select_provider_name(_cfg())).lower()
+        prov_name = requested_provider
         provider = get_provider(prov_name)
+        fallback_reason = None
         if not provider.available():
+            fallback_reason = "provider_unavailable"
             provider = get_provider("local")
             prov_name = "local"
         job.provider = prov_name
@@ -631,11 +634,21 @@ def _run_generation_impl(job_id, background: bool = False, **kwargs):
             result = provider.generate(job)
         except Exception as _exc:
             logger.warning("Görsel sağlayıcı başarısız, yerel fallback: %s", _exc)
+            fallback_reason = f"{type(_exc).__name__}: {_exc}"
             provider = get_provider("local")
             prov_name = "local"
             job.provider = prov_name
             job.save(update_fields=["provider", "updated_at"])
             result = provider.generate(job)
+
+        if prov_name == "local" and requested_provider != "local":
+            meta = dict(getattr(job, "meta", None) or {})
+            meta["fallback_from"] = requested_provider
+            meta["fallback_reason"] = fallback_reason or "provider_fallback"
+            meta["provider_requested"] = requested_provider
+            job.meta = meta
+            if isinstance(result, dict):
+                result = {**result, "fallback_from": requested_provider, "fallback_reason": meta["fallback_reason"]}
 
         if isinstance(result, dict):
             job.result = result
