@@ -226,25 +226,29 @@
       <div class="media-section-head"><span class="studio-eyebrow">Pipeline 01 / Video</span></div>
       <div class="media-grid">
         <section class="media-card" aria-label="Video üretimi">
-          <h2>Video Üretimi</h2>
-          <p class="media-muted">Prompt (ve opsiyonel dosya) ile video üretin. Durumu izleyin, önizleyin ve indirin.</p>
+          <h2>Video / Müzik / Film Üretimi</h2>
+          <p class="media-muted">Prompt ile video, müzik (song) veya kısa film üretin. Yerel/offline güvenli modlar dahildir.</p>
           <form id="media-video-form" class="media-form" enctype="multipart/form-data">
             {% csrf_token %}
             <textarea id="media-video-prompt" name="prompt" placeholder="Örnek: Gün batımında deniz kenarında koşan bir at, sinematik..."></textarea>
             <div class="media-row">
+              <div><label for="media-video-mode">Mod</label><select id="media-video-mode" name="mode"><option value="generate">Video</option><option value="song">Song (Müzik)</option><option value="movie">Movie (Film)</option><option value="slideshow">Slideshow</option></select></div>
               <div><label for="media-video-duration">Süre (sn)</label><input id="media-video-duration" name="duration" type="number" min="1" max="300" value="10"></div>
-              <div><label for="media-video-format">Format</label><select id="media-video-format" name="format"><option value="mp4">MP4</option><option value="gif">GIF</option><option value="webm">WebM</option></select></div>
             </div>
             <div class="media-row">
+              <div><label for="media-video-format">Format</label><select id="media-video-format" name="format"><option value="mp4">MP4</option><option value="gif">GIF</option><option value="webm">WebM</option></select></div>
               <div><label for="media-video-resolution">Çözünürlük</label><input id="media-video-resolution" name="resolution" type="text" value="1920x1080" placeholder="1920x1080"></div>
+            </div>
+            <div class="media-row">
               <div><label for="media-video-provider">Provider (opsiyonel)</label><input id="media-video-provider" name="provider" type="text" placeholder="varsayılan"></div>
+              <div></div>
             </div>
             <div>
               <label for="media-video-file">Dosya (opsiyonel, görsel/video girdi)</label>
               <input id="media-video-file" name="file" type="file" accept="video/*,image/*">
             </div>
             <div class="media-row">
-              <button type="submit" class="media-btn" id="media-video-submit">Video Üret</button>
+              <button type="submit" class="media-btn" id="media-video-submit">Üret</button>
               <button type="button" class="media-btn secondary" id="media-video-reset">Temizle</button>
             </div>
           </form>
@@ -471,6 +475,9 @@ const state = {
   tlPreviewActive: false,
   assetObjectMap: {}, // assetId -> THREE.Object3D
   jobs: [],
+  jobPollTimer: null,
+  _jobsLoading: false,
+  _jobPrevStatus: {},
 };
 
 const el = (id) => document.getElementById(id);
@@ -947,36 +954,131 @@ async function stepTimeline() {
   await previewTimelineAt(Number(state.tlTime||0) + dt, false);
 }
 
+let _providerInfo = {};
+
+function syncJobModeOptions() {
+  const provSel = el('job-provider');
+  const modeSel = el('job-mode');
+  if (!provSel || !modeSel) return;
+  const info = _providerInfo[provSel.value] || null;
+  const modes = (info && Array.isArray(info.modes) && info.modes.length) ? info.modes : ['procedural'];
+  const cur = modeSel.value;
+  modeSel.innerHTML = modes.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
+  if ([...modeSel.options].some(o => o.value === cur)) modeSel.value = cur;
+  else modeSel.value = modes[0];
+}
+
 async function loadProviders() {
   try {
     const data = await api('/api/generation-providers/');
     const ps = data.providers || [];
+    _providerInfo = {};
+    ps.forEach(p => { _providerInfo[p.id] = p; });
     const sel = el('job-provider');
     if (sel) {
       const cur = sel.value;
-      sel.innerHTML = ps.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.id)} ${p.available ? '' : '(hook)'}</option>`).join('') || '<option value="procedural">procedural</option>';
-      if ([...sel.options].some(o=>o.value===cur)) sel.value = cur;
+      sel.innerHTML = ps.map(p => {
+        const dis = p.available ? '' : ' disabled';
+        const tag = p.available ? '' : ' (yapılandırılmadı)';
+        return `<option value="${escapeHtml(p.id)}"${dis}>${escapeHtml(p.id)}${tag}</option>`;
+      }).join('') || '<option value="procedural">procedural</option>';
+      if ([...sel.options].some(o => o.value === cur && !o.disabled)) sel.value = cur;
+      else {
+        const firstReady = [...sel.options].find(o => !o.disabled);
+        if (firstReady) sel.value = firstReady.value;
+      }
     }
-    el('providers-list').innerHTML = ps.map(p => `<div>• <strong>${escapeHtml(p.name)}</strong> ${p.available ? '(hazır)' : '(hook)'} <span class="muted">${escapeHtml(p.note||'')}</span></div>`).join('') +
+    syncJobModeOptions();
+    el('providers-list').innerHTML = ps.map(p => {
+      const modes = Array.isArray(p.modes) ? p.modes.join(', ') : '';
+      return `<div>• <strong>${escapeHtml(p.name)}</strong> ${p.available ? '(hazır)' : '(yapılandırılmadı)'} <span class="muted">${escapeHtml(p.note||'')}</span> <span class="muted">[${escapeHtml(modes)}]</span></div>`;
+    }).join('') +
       `<div class="muted" style="margin-top:4px;">Tutarlılık: locked_fields korunur, stable_id korunur. Async job akışı desteklenir.</div>`;
   } catch(e) {
     el('providers-list').textContent = 'Sağlayıcı bilgisi alınamadı.';
   }
 }
 
+function is3DJobActive(j) {
+  const s = String((j && j.status) || '').toLowerCase();
+  return s === 'pending' || s === 'queued' || s === 'running';
+}
+
+function stop3DJobPolling() {
+  if (state.jobPollTimer) { clearTimeout(state.jobPollTimer); state.jobPollTimer = null; }
+}
+
+function start3DJobPolling() {
+  if (state.jobPollTimer) return;
+  const tick = async () => {
+    state.jobPollTimer = null;
+    try { await load3DJobs(); } catch (_) {}
+    if ((state.jobs || []).some(is3DJobActive)) {
+      state.jobPollTimer = setTimeout(tick, 2500);
+    }
+  };
+  state.jobPollTimer = setTimeout(tick, 2500);
+}
+
 async function load3DJobs() {
   const box = el('jobs-list'); if (!box) return;
+  if (state._jobsLoading) return;
+  state._jobsLoading = true;
   try {
     const data = await api('/api/3d-jobs/');
     state.jobs = data.jobs || [];
-    if (!state.jobs.length) { box.innerHTML = '<div class="muted">Job yok.</div>'; return; }
+    // Auto-refresh active scene when a job for it completes.
+    try {
+      const prev = state._jobPrevStatus || {};
+      const next = {};
+      const seen = new Set();
+      for (const j of (state.jobs || [])) {
+        const id = String(j.id || '');
+        if (!id) continue;
+        seen.add(id);
+        const st = String(j.status || '').toLowerCase();
+        const was = prev[id];
+        next[id] = st;
+        if (was && was !== st && st === 'completed' && j.scene_id && String(j.scene_id) === String(state.selectedId || '')) {
+          selectScene(String(j.scene_id), true).catch(() => {});
+        }
+      }
+      for (const k of Object.keys(prev)) { if (!seen.has(k)) delete prev[k]; }
+      state._jobPrevStatus = next;
+    } catch (_) {}
+    if (!state.jobs.length) { box.innerHTML = '<div class="muted">Job yok.</div>'; stop3DJobPolling(); return; }
     box.innerHTML = state.jobs.slice(0,20).map(j => {
-      const outUrl = sanitizeMediaUrl(j.output_asset_url || '');
+      const outUrl = sanitizeMediaUrl(j.output_asset_url || j.download_url || '');
       const out = outUrl ? `<a href="${escapeHtml(outUrl)}" target="_blank" rel="noopener">çıktı</a>` : '';
-      return `<div style="margin-bottom:4px;">• <strong>${escapeHtml((j.provider||'')+'/'+(j.mode||''))}</strong> <span class="muted">${escapeHtml(j.status||'')} %${j.progress||0} ${j.error?('• '+escapeHtml(j.error).slice(0,80)):''}</span> ${out}</div>`;
+      const sceneId = j.scene_id ? String(j.scene_id) : '';
+      const openScene = sceneId ? `<a href="#" data-open-scene="${escapeHtml(sceneId)}">sahne</a>` : '';
+      const canRun = ['pending', 'failed'].includes(String(j.status || '').toLowerCase());
+      const runLink = canRun ? `<a href="#" data-run-job="${escapeHtml(String(j.id || ''))}">çalıştır</a>` : '';
+      const status = escapeHtml(j.status || '');
+      const err = j.error ? `<div class="muted" style="color:#f87171;">${escapeHtml(String(j.error)).slice(0,120)}</div>` : '';
+      return `<div style="margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--border);">`
+        + `<div>• <strong>${escapeHtml((j.provider||'')+'/'+(j.mode||''))}</strong> <span class="muted">${status} %${j.progress||0}</span> ${out} ${openScene} ${runLink}</div>`
+        + `${err}</div>`;
     }).join('');
+    box.querySelectorAll('[data-open-scene]').forEach(a => {
+      a.addEventListener('click', async (ev) => {
+        ev.preventDefault();
+        const sid = a.getAttribute('data-open-scene');
+        if (sid) await selectScene(sid);
+      });
+    });
+    box.querySelectorAll('[data-run-job]').forEach(a => {
+      a.addEventListener('click', async (ev) => {
+        ev.preventDefault();
+        const jid = a.getAttribute('data-run-job');
+        if (jid) await run3DJob(jid);
+      });
+    });
+    if (state.jobs.some(is3DJobActive)) start3DJobPolling(); else stop3DJobPolling();
   } catch(e) {
     box.textContent = 'Job listesi alınamadı: ' + e.message;
+  } finally {
+    state._jobsLoading = false;
   }
 }
 
@@ -987,9 +1089,16 @@ async function create3DJob() {
   const prompt = (el('job-prompt')?.value || '').trim();
   const clsInput = (el('job-class-id')?.value || '').trim();
   const classId = clsInput || state.selectedClassId || null;
-  setStatus('3D job oluşturuluyor/çalıştırılıyor...');
+  const provInfo = _providerInfo[provider];
+  if (provInfo && !provInfo.available) {
+    alert('Seçili provider yapılandırılmadı: ' + (provInfo.note || provider));
+    return;
+  }
+  const btn = el('btn-create-3d-job');
+  if (btn) btn.disabled = true;
+  setStatus('3D job oluşturuluyor...');
   try {
-    const body = { scene_id: state.selectedId, provider, mode, prompt, run: true, background: false };
+    const body = { scene_id: state.selectedId, provider, mode, prompt, run: true, background: true };
     if (classId) body.entity_class_id = classId;
     if (state.selectedClassId && classId === state.selectedClassId) {
       try { body.parameters = parseJsonField(el('ce-params')?.value || '{}', {}); } catch(e) { body.parameters = {}; }
@@ -1000,12 +1109,32 @@ async function create3DJob() {
       body: JSON.stringify(body)
     });
     await load3DJobs();
-    await selectScene(state.selectedId, true);
-    setStatus('3D job tamamlandı/güncellendi: ' + (data.job?.status || ''));
+    start3DJobPolling();
+    setStatus('3D job kuyruğa alındı: ' + (data.job?.status || 'pending'));
   } catch(e) {
     alert('3D job hatası: ' + e.message);
     setStatus('3D job hatası: ' + e.message);
     await load3DJobs();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function run3DJob(jobId) {
+  if (!jobId) return;
+  setStatus('3D job çalıştırılıyor...');
+  try {
+    await api('/api/3d-jobs/' + encodeURIComponent(jobId) + '/run/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') || '' },
+      body: JSON.stringify({ background: true })
+    });
+    await load3DJobs();
+    start3DJobPolling();
+    setStatus('3D job yeniden çalıştırıldı.');
+  } catch(e) {
+    alert('3D job çalıştırma hatası: ' + e.message);
+    setStatus('3D job çalıştırma hatası: ' + e.message);
   }
 }
 
@@ -1318,6 +1447,7 @@ if (scrubEl) {
 }
 el('btn-create-3d-job').addEventListener('click', () => create3DJob());
 el('btn-refresh-3d-jobs').addEventListener('click', () => load3DJobs());
+el('job-provider')?.addEventListener('change', () => syncJobModeOptions());
 
 initViewer();
 refreshScenes().catch(e => { console.error(e); setStatus('Başlatma hatası: ' + e.message); });
@@ -1510,6 +1640,10 @@ function showImageResult(job) {
     const dl = mediaEl('media-image-download'); const wrap = mediaEl('media-image-download-wrap');
     if (dl) dl.href = url; if (wrap) wrap.style.display = 'block';
   }
+  const fb = (job.meta && job.meta.fallback_from) || (job.result && job.result.fallback_from);
+  if (fb) {
+    setText('media-image-status', 'Tamamlandı (yerel fallback: ' + fb + '). Harici provider yapılandırılmadı/başarısız oldu.');
+  }
 }
 
 async function pollVideoJob() {
@@ -1676,6 +1810,23 @@ function initMediaSection() {
 
 initStudioTabs();
 initMediaSection();
+const _initParams = new URLSearchParams(window.location.search || '');
+if ((_initParams.get('tab') || '').toLowerCase() === 'media') {
+  const mode = (_initParams.get('mode') || '').toLowerCase();
+  if (mode === 'image') {
+    mediaEl('media-image-prompt')?.focus();
+    mediaEl('media-image-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } else if (mode === 'edit') {
+    mediaEl('media-video-edit-wrap') && (mediaEl('media-video-edit-wrap').style.display = 'block');
+    mediaEl('media-video-edit-instruction')?.focus();
+    mediaEl('media-video-edit-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } else if (mode === 'video' || mode === 'song' || mode === 'movie') {
+    const msel = mediaEl('media-video-mode');
+    if (msel) msel.value = mode === 'video' ? 'generate' : mode;
+    mediaEl('media-video-prompt')?.focus();
+    mediaEl('media-video-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
 
 </script>
 {% endblock %}

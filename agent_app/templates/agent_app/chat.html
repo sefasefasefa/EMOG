@@ -4017,17 +4017,18 @@
   // Studio mode buttons
   document.querySelectorAll('.studio-mode-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      const mode = btn.dataset.mode || 'video';
       document.querySelectorAll('.studio-mode-btn').forEach((b) => {
         b.classList.remove('active');
         b.style.border = '1px solid var(--border)';
         b.style.background = 'var(--card)';
-        b.style.color = 'var(--fg-muted)';
+        b.style.color = b.disabled ? 'var(--fg-subtle)' : 'var(--fg-muted)';
       });
       btn.classList.add('active');
       btn.style.border = '1px solid var(--accent)';
       btn.style.background = 'var(--accent-bg)';
       btn.style.color = 'var(--accent)';
-      const mode = btn.dataset.mode || 'video';
       const iframe = $('studio-iframe');
       if (iframe) iframe.src = '/studio/?tab=media&mode=' + encodeURIComponent(mode);
     });
