@@ -717,6 +717,63 @@ class FilmWorldApiTests(TransactionTestCase):
         self.assertEqual(shot_resp.json()["shot"]["order"], 1)
         self.assertIsNone(shot_resp.json()["shot"]["scene_id"])
 
+    def test_entity_create_rejects_malformed_fields_without_creation(self):
+        self._auth(self.user)
+        project_id = self._create_project()["id"]
+        cases = (
+            ("kind-false", {"kind": False}),
+            ("kind-zero", {"kind": 0}),
+            ("kind-list", {"kind": []}),
+            ("source-false", {"source": False}),
+            ("source-zero", {"source": 0}),
+            ("source-list", {"source": []}),
+            ("state-identity", {"state": {"identity": "not-an-object"}}),
+            (
+                "components-identity",
+                {"components": {"identity": "not-an-object"}},
+            ),
+        )
+
+        for name, invalid_fields in cases:
+            with self.subTest(fields=invalid_fields):
+                resp = self._post(
+                    f"/api/film/projects/{project_id}/entities/",
+                    {"canonical_name": name, **invalid_fields},
+                )
+
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertFalse(resp.json()["ok"])
+                self.assertEqual(WorldEntity.objects.count(), 0)
+                self.assertEqual(WorldEntityStateRevision.objects.count(), 0)
+
+    def test_entity_create_preserves_defaults_for_missing_and_null_fields(self):
+        self._auth(self.user)
+        project_id = self._create_project()["id"]
+        payloads = (
+            {"canonical_name": "Defaulted"},
+            {
+                "canonical_name": "Null defaulted",
+                "kind": None,
+                "source": None,
+                "state": None,
+                "components": None,
+            },
+        )
+
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                resp = self._post(
+                    f"/api/film/projects/{project_id}/entities/", payload
+                )
+
+                self.assertEqual(resp.status_code, 201, resp.content)
+                entity = resp.json()["entity"]
+                self.assertEqual(entity["kind"], "other")
+                self.assertEqual(entity["state"], {})
+                self.assertEqual(entity["components"], {})
+                self.assertEqual(entity["created_from"]["source"], "manual")
+        self.assertEqual(WorldEntityStateRevision.objects.count(), 0)
+
     def test_entity_patch_rejects_non_string_source_without_mutation(self):
         self._auth(self.user)
         pid = self._create_project()["id"]

@@ -215,6 +215,13 @@ def _as_dict(value, *, field):
     return value
 
 
+def _as_entity_object(value, *, field):
+    parsed = _as_dict(value, field=field)
+    if "identity" in parsed and not isinstance(parsed["identity"], dict):
+        raise ValueError(f"{field}.identity must be a JSON object")
+    return parsed
+
+
 def _as_int(value, *, field, required=False):
     if value is None or value == "":
         if required:
@@ -394,8 +401,11 @@ def film_entities_api(request, project_id):
             max_length=200,
             required=True,
         )
+        kind_value = data.get("kind", "other")
+        if kind_value is None or kind_value == "":
+            kind_value = "other"
         kind = _clean_text(
-            data.get("kind") or "other", field="kind", max_length=24
+            kind_value, field="kind", max_length=24
         ).lower()
         validated_kind = _valid_status(
             kind,
@@ -405,9 +415,11 @@ def film_entities_api(request, project_id):
         )
         defaults = {}
         if "state" in data:
-            defaults["state"] = _as_dict(data.get("state"), field="state")
+            defaults["state"] = _as_entity_object(
+                data.get("state"), field="state"
+            )
         if "components" in data:
-            defaults["components"] = _as_dict(
+            defaults["components"] = _as_entity_object(
                 data.get("components"), field="components"
             )
         if "identity_lock" in data:
@@ -415,8 +427,11 @@ def film_entities_api(request, project_id):
             if not isinstance(identity_lock, (list, tuple, str)):
                 raise ValueError("identity_lock must be a string or list")
             defaults["identity_lock"] = identity_lock
+        source_value = data.get("source", "manual")
+        if source_value is None or source_value == "":
+            source_value = "manual"
         source = _clean_text(
-            data.get("source") or "manual",
+            source_value,
             field="source",
             max_length=24,
         )
