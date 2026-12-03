@@ -47,11 +47,21 @@ def _lock_values(value):
 
 
 def _identity_lock_keys(entity, state=None):
-    """Return the union of DB-level and state-level identity locks."""
+    """Return the union of all canonical identity-lock representations.
+
+    Locks are stored in ``WorldEntity.identity_lock``, in state identity, and
+    in canonical ``entity.components['identity']['locked_fields']`` (populated
+    by ``entity_system.default_components_for_class``).  All three sources are
+    authoritative and must be preserved.
+    """
     state = _as_dict(state if state is not None else entity.state)
     identity = _as_dict(state.get("identity"))
-    return _lock_values(getattr(entity, "identity_lock", None)) | _lock_values(
-        identity.get("locked_fields")
+    components = _as_dict(getattr(entity, "components", None))
+    component_identity = _as_dict(components.get("identity"))
+    return (
+        _lock_values(getattr(entity, "identity_lock", None))
+        | _lock_values(identity.get("locked_fields"))
+        | _lock_values(component_identity.get("locked_fields"))
     )
 
 
@@ -177,13 +187,19 @@ def ensure_world_entity(project, *, name, kind, defaults=None, source=None):
 
     state = copy.deepcopy(_as_dict(defaults.get("state")))
     identity = copy.deepcopy(_as_dict(state.get("identity")))
+    components = copy.deepcopy(_as_dict(defaults.get("components")))
+    component_identity = copy.deepcopy(_as_dict(components.get("identity")))
 
     explicit_locks = _lock_values(defaults.get("identity_lock"))
     state_locks = _lock_values(identity.get("locked_fields"))
-    locks = explicit_locks | state_locks
+    component_locks = _lock_values(component_identity.get("locked_fields"))
+    locks = explicit_locks | state_locks | component_locks
     if locks:
         identity["locked_fields"] = sorted(locks)
         state["identity"] = identity
+        if "identity" in components:
+            component_identity["locked_fields"] = sorted(locks)
+            components["identity"] = component_identity
 
     created_from = {
         "name": canonical_name,
@@ -197,7 +213,7 @@ def ensure_world_entity(project, *, name, kind, defaults=None, source=None):
         canonical_name=canonical_name,
         slug=slug,
         kind=entity_kind,
-        components=copy.deepcopy(_as_dict(defaults.get("components"))),
+        components=components,
         state=state,
         identity_lock=sorted(locks),
         created_from=created_from,
@@ -209,10 +225,11 @@ def ensure_world_entity(project, *, name, kind, defaults=None, source=None):
 def apply_world_entity_patch(entity, patch, *, source, shot=None, actor_user=None):
     """Apply a structured state patch and record an immutable revision.
 
-    Locked identity keys from ``WorldEntity.identity_lock`` and
-    ``state['identity']['locked_fields']`` are ignored, as are the built-in
-    canonical identity keys.  The revision stores the sanitized patch and a
-    full post-patch snapshot.
+    Locked identity keys from ``WorldEntity.identity_lock``,
+    ``state['identity']['locked_fields']``, and canonical
+    ``components['identity']['locked_fields']`` are ignored, as are the
+    built-in canonical identity keys.  The revision stores the sanitized patch
+    and a full post-patch snapshot.
     """
     if shot is not None and shot.project_id != entity.project_id:
         raise ValueError("shot belongs to a different film project")
@@ -353,7 +370,7 @@ def project_entity_to_node_components(entity):
     )
 
     mesh = copy.deepcopy(_as_dict(base.get("mesh")))
-    model = _as_dict(state.get("model"))
+    model = _merge_section(base.get("model"), state.get("model"))
     if model.get("primary_asset_id") is not None:
         mesh["asset_id"] = _json_scalar(model.get("primary_asset_id"))
     if model.get("representation") is not None:
@@ -366,7 +383,7 @@ def project_entity_to_node_components(entity):
 
     for key in ("appearance", "model", "props", "audio", "continuity", "skeleton"):
         if key in state:
-            base[key] = copy.deepcopy(state[key])
+            base[key] = _merge_section(base.get(key), state[key])
 
     base["world_entity_id"] = str(entity.id)
     return base

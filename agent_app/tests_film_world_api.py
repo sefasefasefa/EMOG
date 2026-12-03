@@ -156,6 +156,47 @@ class FilmWorldHelperTests(TestCase):
         entity.refresh_from_db()
         self.assertEqual(entity.state["identity"]["voice_id"], "voice-1")
 
+    def test_patch_preserves_state_and_component_identity_locks(self):
+        from agent_app.film_world import apply_world_entity_patch
+
+        u = User.objects.create(email="fw1c@example.com", username="fw1c")
+        p = FilmProject.objects.create(user=u, title="Film")
+        entity = WorldEntity.objects.create(
+            project=p,
+            canonical_name="Sword",
+            kind="prop",
+            components={
+                "identity": {
+                    "stable_id": "sword-1",
+                    "locked_fields": ["blade_shape"],
+                }
+            },
+            state={
+                "identity": {
+                    "blade_shape": "curved",
+                    "gem": "ruby",
+                    "locked_fields": ["gem"],
+                }
+            },
+        )
+        rev = apply_world_entity_patch(
+            entity,
+            {
+                "identity": {
+                    "blade_shape": "straight",
+                    "gem": "sapphire",
+                    "locked_fields": [],
+                    "name": "Sword",
+                }
+            },
+            source="prompt",
+        )
+        entity.refresh_from_db()
+        self.assertEqual(entity.state["identity"]["blade_shape"], "curved")
+        self.assertEqual(entity.state["identity"]["gem"], "ruby")
+        self.assertEqual(entity.state["identity"]["name"], "Sword")
+        self.assertEqual(rev.patch["identity"], {"name": "Sword"})
+
     def test_continuity_snapshot_is_bounded(self):
         from agent_app.film_world import build_continuity_snapshot
 
@@ -212,6 +253,35 @@ class FilmWorldHelperTests(TestCase):
         self.assertNotEqual(first.id, second.id)
         self.assertFalse(created)
         self.assertEqual(again.id, first.id)
+
+    def test_ensure_world_entity_derives_component_identity_locks(self):
+        from agent_app.film_world import ensure_world_entity
+
+        u = User.objects.create(email="fw3c@example.com", username="fw3c")
+        p = FilmProject.objects.create(user=u, title="Film")
+        entity, created = ensure_world_entity(
+            p,
+            name="Sword",
+            kind="prop",
+            defaults={
+                "components": {
+                    "identity": {
+                        "stable_id": "sword-1",
+                        "locked_fields": ["blade_shape"],
+                    }
+                }
+            },
+            source="asset",
+        )
+
+        self.assertTrue(created)
+        self.assertEqual(entity.identity_lock, ["blade_shape"])
+        self.assertEqual(
+            entity.state["identity"]["locked_fields"], ["blade_shape"]
+        )
+        self.assertEqual(
+            entity.components["identity"]["locked_fields"], ["blade_shape"]
+        )
 
     def test_patch_rejects_free_form_text_without_mutation(self):
         from agent_app.film_world import apply_world_entity_patch
@@ -316,3 +386,59 @@ class FilmWorldHelperTests(TestCase):
         self.assertEqual(components["appearance"]["outfit"]["tshirt"], "blue")
         self.assertEqual(entity.state, original_state)
         self.assertEqual(entity.components, original_components)
+
+    def test_projection_merges_state_sections_and_component_locks(self):
+        from agent_app.film_world import project_entity_to_node_components
+
+        u = User.objects.create(email="fw8@example.com", username="fw8")
+        p = FilmProject.objects.create(user=u, title="Film")
+        entity = WorldEntity.objects.create(
+            project=p,
+            canonical_name="Sword",
+            kind="prop",
+            components={
+                "identity": {
+                    "stable_id": "sword-1",
+                    "locked_fields": ["blade_shape"],
+                },
+                "skeleton": {"root": "root", "bones": [{"name": "blade"}]},
+                "appearance": {"material": {"color": "silver"}},
+                "props": {"scabbard": {"state": "on", "color": "brown"}},
+                "model": {"representation": "3d"},
+                "audio": {"voice_id": "v-base"},
+                "continuity": {"facts": ["forged"]},
+            },
+            state={
+                "identity": {
+                    "blade_shape": "curved",
+                    "face": "round",
+                    "locked_fields": ["face"],
+                },
+                "skeleton": {"pose": {"arm_angle": 10}},
+                "appearance": {"outfit": {"wrap": "red"}},
+                "props": {"scabbard": {"state": "off"}},
+                "model": {"primary_asset_id": "asset-1"},
+                "audio": {"active_cues": ["hum"]},
+                "continuity": {"last_seen_shot": "shot-1"},
+            },
+        )
+
+        components = project_entity_to_node_components(entity)
+
+        self.assertEqual(components["identity"]["stable_id"], "sword-1")
+        self.assertIn("blade_shape", components["identity"]["locked_fields"])
+        self.assertIn("face", components["identity"]["locked_fields"])
+        self.assertEqual(components["skeleton"]["root"], "root")
+        self.assertEqual(components["skeleton"]["bones"], [{"name": "blade"}])
+        self.assertEqual(components["skeleton"]["pose"], {"arm_angle": 10})
+        self.assertEqual(components["appearance"]["material"]["color"], "silver")
+        self.assertEqual(components["appearance"]["outfit"]["wrap"], "red")
+        self.assertEqual(components["props"]["scabbard"]["color"], "brown")
+        self.assertEqual(components["props"]["scabbard"]["state"], "off")
+        self.assertEqual(components["model"]["representation"], "3d")
+        self.assertEqual(components["model"]["primary_asset_id"], "asset-1")
+        self.assertEqual(components["audio"]["voice_id"], "v-base")
+        self.assertEqual(components["audio"]["active_cues"], ["hum"])
+        self.assertEqual(components["continuity"]["facts"], ["forged"])
+        self.assertEqual(components["continuity"]["last_seen_shot"], "shot-1")
+        self.assertEqual(components["mesh"]["asset_id"], "asset-1")
