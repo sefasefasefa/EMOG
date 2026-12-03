@@ -1842,14 +1842,22 @@ class FilmAssetApiTests(TransactionTestCase):
 
         # Force both syncs to reach the derived-asset creation at the same
         # time, so the race is deterministic instead of timing dependent.
+        # Only the first round waits: a retry (after a transient database
+        # lock) must not block on the already released barrier again.
         create_barrier = threading.Barrier(2)
         original_create = WorldAsset.objects.create
+        create_state = {"calls": 0}
+        create_state_lock = threading.Lock()
 
         def _blocking_create(*args, **kwargs):
-            try:
-                create_barrier.wait(timeout=10)
-            except Exception:
-                pass
+            with create_state_lock:
+                create_state["calls"] += 1
+                first_round = create_state["calls"] <= 2
+            if first_round:
+                try:
+                    create_barrier.wait(timeout=5)
+                except Exception:
+                    pass
             return original_create(*args, **kwargs)
 
         with mock.patch.object(
@@ -1952,7 +1960,7 @@ class FilmAssetApiTests(TransactionTestCase):
         with mock.patch(
             "agent_app.scene_generation._run_meshy",
             side_effect=self._fake_meshy,
-        ):
+        ) as provider:
             with mock.patch(
                 "agent_app.film_world.apply_world_entity_patch",
                 side_effect=RuntimeError("entity patch exploded"),
@@ -1984,14 +1992,77 @@ class FilmAssetApiTests(TransactionTestCase):
         self.assertEqual(source.status, "failed")
         self.assertTrue(source.analysis["conversion"]["error"])
 
-        # The failed sync stays retryable: the provider is not called again.
+        # The provider output exists, so a retry can reuse it.
+        output_asset_id = job["output_asset_id"]
+        self.assertTrue(output_asset_id)
+        self.assertEqual(provider.call_count, 1)
+
+        # -- retry through the real Studio run endpoint -------------------
         with mock.patch(
             "agent_app.scene_generation._run_meshy",
             side_effect=self._fake_meshy,
         ) as provider:
             retry = self._post(f"/api/3d-jobs/{job['id']}/run/", {})
+
         self.assertEqual(retry.status_code, 200, retry.content)
+        # The provider is not called again ...
         self.assertEqual(provider.call_count, 0)
+        retried = retry.json()["job"]
+        # ... the existing provider output is reused ...
+        self.assertEqual(retried["output_asset_id"], output_asset_id)
+        self.assertEqual(
+            SceneAsset.objects.filter(file_type="gltf").count(), 1
+        )
+        # ... and the world state is applied successfully.
+        self.assertEqual(retried["status"], "completed")
+        self.assertEqual(retried["result"]["world_sync"]["status"], "applied")
+        self.assertFalse(retried["error"])
+
+        derived = WorldAsset.objects.exclude(id=asset["id"]).get()
+        self.assertEqual(derived.kind, "3d_model")
+        self.assertEqual(derived.source, "generated")
+        self.assertEqual(derived.status, "ready")
+        self.assertEqual(str(derived.scene_asset_id), output_asset_id)
+        self.assertEqual(len(derived.derived_from), 1)
+        self.assertEqual(derived.derived_from[0]["asset_id"], asset["id"])
+        self.assertEqual(derived.derived_from[0]["job_id"], job["id"])
+
+        entity.refresh_from_db()
+        self.assertEqual(
+            entity.state["model"]["primary_asset_id"], str(derived.id)
+        )
+        revisions = list(entity.revisions.all())
+        self.assertEqual(len(revisions), 1)
+        self.assertEqual(revisions[0].source, "asset_convert")
+
+        source.refresh_from_db()
+        self.assertEqual(source.status, "ready")
+        self.assertEqual(
+            source.analysis["conversion"]["derived_asset_id"], str(derived.id)
+        )
+
+        # -- a further idempotent retry/sync creates no duplicates ---------
+        with mock.patch(
+            "agent_app.scene_generation._run_meshy",
+            side_effect=self._fake_meshy,
+        ) as provider:
+            again = self._post(f"/api/3d-jobs/{job['id']}/run/", {})
+        self.assertEqual(again.status_code, 200, again.content)
+        self.assertEqual(provider.call_count, 0)
+        self.assertEqual(again.json()["job"]["status"], "completed")
+        self.assertEqual(
+            again.json()["job"]["result"]["world_sync"]["status"], "applied"
+        )
+        self.assertEqual(WorldAsset.objects.count(), 2)
+        self.assertEqual(SceneAsset.objects.filter(file_type="gltf").count(), 1)
+        entity.refresh_from_db()
+        self.assertEqual(entity.revisions.count(), 1)
+
+        # A direct sync of the same job is idempotent as well.
+        scene_generation.sync_asset_conversion_state(job["id"])
+        self.assertEqual(WorldAsset.objects.count(), 2)
+        entity.refresh_from_db()
+        self.assertEqual(entity.revisions.count(), 1)
 
     # -- upload atomicity ------------------------------------------------
     def test_upload_is_atomic_when_database_write_fails(self):

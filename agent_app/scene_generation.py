@@ -13,6 +13,7 @@ import ipaddress
 import json
 import logging
 import os
+import random
 import socket
 import threading
 import time
@@ -701,6 +702,26 @@ def _bind_primary_asset_to_entity(derived):
     )
 
 
+def _restore_provider_completed_state(job) -> None:
+    """Restore the completed status of a job whose provider stage succeeded.
+
+    A failed world-side sync marks the job as failed even though the
+    provider output exists.  Retrying the sync has to restore the provider
+    success first, otherwise the sync would keep taking the failure branch
+    and the world state could never be applied.
+    """
+    if (
+        job.status == "completed"
+        and not job.error
+        and int(job.progress or 0) >= 100
+    ):
+        return
+    job.status = "completed"
+    job.progress = 100
+    job.error = ""
+    job.save(update_fields=["status", "progress", "error", "updated_at"])
+
+
 def _set_job_sync_state(job, state, *, error="", derived_asset_id=None) -> None:
     """Record the world-side sync state on the job row.
 
@@ -725,6 +746,9 @@ def _set_job_sync_state(job, state, *, error="", derived_asset_id=None) -> None:
         if job.status == "failed" and job.output_asset_id:
             job.status = "completed"
             job.progress = 100
+        # The world state is applied again, so a previous sync error is
+        # stale and must not keep the job looking broken.
+        job.error = ""
     else:
         job.status = "failed"
         job.progress = 100
@@ -830,7 +854,10 @@ def _sync_asset_conversion_state_once(job_id):
         source = WorldAsset.objects.select_for_update().get(id=source.id)
         analysis = dict(source.analysis or {})
 
-        if job.status != "completed" or not job.output_asset_id:
+        if not job.output_asset_id:
+            # The provider stage produced no output: the conversion itself
+            # failed (not configured, provider error, ...).  There is
+            # nothing to apply to the world state.
             record = _conversion_record(job)
             record["error"] = job.error or "Asset conversion failed."
             record["not_configured"] = bool(
@@ -852,6 +879,12 @@ def _sync_asset_conversion_state_once(job_id):
                 job, "failed", error=record["error"]
             )
             return None
+
+        # The provider stage succeeded (it produced the output asset).  A
+        # previous world-side sync may have marked the job as failed; the
+        # provider success is restored so that a retry applies the world
+        # state again instead of taking the failure branch forever.
+        _restore_provider_completed_state(job)
 
         # Idempotency is scoped to *this* job: a previous conversion of the
         # same source must never be mistaken for this job's result.
@@ -962,13 +995,18 @@ def sync_asset_conversion_state(job_id):
     swallowed.
     """
     last_error = None
-    for attempt in range(5):
+    for attempt in range(8):
         try:
             return _sync_asset_conversion_state_once(job_id)
         except OperationalError as exc:
-            # Transient lock contention (concurrent syncs): retry.
+            # Transient lock contention (concurrent syncs): retry with a
+            # jittered backoff.  An identical backoff would keep competing
+            # syncs in lock-step, so they would keep colliding (for example
+            # on SQLite's shared-cache table locks) instead of letting one
+            # of them win and finish the work.
             last_error = exc
-            time.sleep(0.05 * (attempt + 1))
+            delay = min(0.5, 0.05 * (2 ** attempt))
+            time.sleep(random.uniform(0, delay))
         except Exception as exc:
             logger.exception("Asset conversion sync failed (%s)", job_id)
             _mark_asset_conversion_sync_failure(job_id, exc)
