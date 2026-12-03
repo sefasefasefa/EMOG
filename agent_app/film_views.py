@@ -13,6 +13,7 @@ import os
 from uuid import UUID
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Max
 from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404
@@ -130,6 +131,31 @@ def _world_asset_for_user(asset_id, user):
         id=_uuid_or_404(asset_id, "Invalid asset id"),
         project__user=user,
     )
+
+
+def _remove_stored_upload(scene_asset):
+    """Delete a file that was written to storage before a failed upload.
+
+    The database rows are rolled back by the surrounding transaction, but a
+    storage write is not transactional.  Only a file that was actually
+    written (``_committed``) is removed, so an unrelated file with the same
+    name can never be deleted.
+    """
+    if scene_asset is None:
+        return
+    field_file = getattr(scene_asset, "file", None)
+    if field_file is None:
+        return
+    try:
+        if not getattr(field_file, "_committed", False):
+            return
+        name = getattr(field_file, "name", "") or ""
+        if not name:
+            return
+        field_file.storage.delete(name)
+        field_file.name = None
+    except Exception:
+        logger.warning("Could not remove stored upload file", exc_info=True)
 
 
 def _film_library_scene(user):
@@ -767,21 +793,26 @@ def film_shots_api(request, sequence_id):
     )
 
 
-def _as_bool(value, default=True):
-    """Parse a permissive boolean flag from a JSON/multipart payload."""
+def _parse_bool_flag(value, field, default=True):
+    """Strictly parse a boolean execution flag.
+
+    Returns ``(value, error)``.  An unrecognised value is an error instead
+    of silently falling back to the default, so a malformed request can
+    never start a job with an unexpected execution mode.
+    """
     if value is None:
-        return default
+        return default, None
     if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return bool(value)
+        return value, None
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value), None
     if isinstance(value, str):
         lowered = value.strip().lower()
         if lowered in ("1", "true", "yes", "on"):
-            return True
+            return True, None
         if lowered in ("0", "false", "no", "off"):
-            return False
-    return default
+            return False, None
+    return None, f"{field} must be a boolean"
 
 
 def _validate_analysis_payload(payload):
@@ -818,9 +849,18 @@ def _validate_analysis_payload(payload):
     if confidence is not None:
         if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
             raise ValueError("analysis.confidence must be a number between 0 and 1")
-        if not (0.0 <= float(confidence) <= 1.0):
+        try:
+            confidence_value = float(confidence)
+        except (OverflowError, ValueError, TypeError):
+            # A huge JSON integer cannot be represented as a float.
+            raise ValueError(
+                "analysis.confidence must be a number between 0 and 1"
+            ) from None
+        if not math.isfinite(confidence_value) or not (
+            0.0 <= confidence_value <= 1.0
+        ):
             raise ValueError("analysis.confidence must be between 0 and 1")
-        clean["confidence"] = float(confidence)
+        clean["confidence"] = confidence_value
 
     detected_kind = clean.get("detected_kind")
     if detected_kind is not None:
@@ -927,31 +967,44 @@ def film_project_assets_api(request, project_id):
             project=project,
         )
 
-    library = _film_library_scene(user)
-    scene_asset = SceneAsset.objects.create(
-        user=user,
-        scene=library,
-        name=name,
-        file=upload,
-        file_type=scene_asset_file_type_for_extension(ext),
-        metadata={
-            "original_name": upload.name or "",
-            "size": int(upload.size or 0),
-            "content_type": getattr(upload, "content_type", "") or "",
-            "source": "film_upload",
-        },
-    )
-    world_asset = WorldAsset.objects.create(
-        project=project,
-        world_entity=entity,
-        scene_asset=scene_asset,
-        name=name,
-        kind=detected_kind,
-        source="upload",
-        status="pending",
-        analysis={},
-        derived_from=[],
-    )
+    scene_asset = None
+    try:
+        # The database rows are written atomically; the stored file is
+        # compensated separately because a storage write is not part of the
+        # database transaction.
+        with transaction.atomic():
+            library = _film_library_scene(user)
+            scene_asset = SceneAsset(
+                user=user,
+                scene=library,
+                name=name,
+                file=upload,
+                file_type=scene_asset_file_type_for_extension(ext),
+                metadata={
+                    "original_name": upload.name or "",
+                    "size": int(upload.size or 0),
+                    "content_type": getattr(upload, "content_type", "") or "",
+                    "source": "film_upload",
+                },
+            )
+            scene_asset.save(force_insert=True)
+            world_asset = WorldAsset.objects.create(
+                project=project,
+                world_entity=entity,
+                scene_asset=scene_asset,
+                name=name,
+                kind=detected_kind,
+                source="upload",
+                status="pending",
+                analysis={},
+                derived_from=[],
+            )
+    except Exception:
+        _remove_stored_upload(scene_asset)
+        logger.exception("Film asset upload failed")
+        return _json_error(
+            "Asset could not be stored", status=500, code="asset_storage_error"
+        )
     return JsonResponse(
         {
             "ok": True,
@@ -994,9 +1047,13 @@ def film_asset_analyze_api(request, asset_id):
             analysis["size"] = metadata["size"]
     # A later analysis replaces the analysis payload but must not drop the
     # recorded conversion outcome/lineage.
-    previous_conversion = (asset.analysis or {}).get("conversion")
+    previous_analysis = asset.analysis or {}
+    previous_conversion = previous_analysis.get("conversion")
     if isinstance(previous_conversion, dict):
         analysis["conversion"] = previous_conversion
+    previous_conversions = previous_analysis.get("conversions")
+    if isinstance(previous_conversions, list):
+        analysis["conversions"] = previous_conversions
     analysis.update(clean)
 
     asset.analysis = analysis
@@ -1086,35 +1143,70 @@ def film_asset_convert_api(request, asset_id):
     else:
         prompt = prompt[:PROMPT_TEXT_LIMIT]
 
-    run = _as_bool(data.get("run"), default=True)
-    background = _as_bool(data.get("background"), default=True)
+    run, run_error = _parse_bool_flag(data.get("run"), "run", default=True)
+    if run_error:
+        return _json_error(run_error, status=400, code="invalid_run_flag")
+    background, background_error = _parse_bool_flag(
+        data.get("background"), "background", default=True
+    )
+    if background_error:
+        return _json_error(
+            background_error, status=400, code="invalid_background_flag"
+        )
+
+    # A 2D->3D conversion needs a readable 2D source.
+    if asset.kind != "2d_image":
+        return _json_error(
+            f"image_to_3d requires a 2D image source asset; got {asset.kind!r}",
+            status=400,
+            code="unsupported_source_kind",
+        )
+    scene_asset = asset.scene_asset
+    if scene_asset is None or not scene_asset.file:
+        return _json_error(
+            "The asset has no readable source file to convert.",
+            status=400,
+            code="missing_asset_source",
+        )
+
+    # The provider input is always the server-side media URL of the uploaded
+    # file on the *configured public origin*.  The request Host is never
+    # trusted (ALLOWED_HOSTS is '*'), and client supplied URLs are ignored,
+    # so the endpoint can never be used to reach a private network.
+    try:
+        input_path = scene_generation.build_public_media_url(scene_asset.file.url)
+    except Exception:
+        input_path = ""
+    if not input_path:
+        return _json_error(
+            "No public media origin is configured for provider input URLs.",
+            status=400,
+            code="invalid_input_path",
+        )
+    if not scene_generation.is_safe_external_http_url(input_path):
+        return _json_error(
+            "The provider input URL must be a publicly reachable http(s) URL.",
+            status=400,
+            code="invalid_input_path",
+        )
 
     library = _film_library_scene(user)
     entity = asset.world_entity
 
-    # The provider input is always the server-side media URL of the uploaded
-    # file.  Client supplied URLs are ignored, so the endpoint can never be
-    # used to reach a private network.
-    input_path = ""
-    scene_asset = asset.scene_asset
-    if scene_asset is not None:
-        try:
-            if scene_asset.file:
-                input_path = request.build_absolute_uri(scene_asset.file.url)
-        except Exception:
-            input_path = ""
-
-    job = scene_generation.create_asset_conversion_job(
-        user=user,
-        scene=library,
-        world_asset=asset,
-        entity=entity,
-        provider=provider,
-        mode=mode,
-        target=target,
-        prompt=prompt,
-        input_path=input_path,
-    )
+    try:
+        job = scene_generation.create_asset_conversion_job(
+            user=user,
+            scene=library,
+            world_asset=asset,
+            entity=entity,
+            provider=provider,
+            mode=mode,
+            target=target,
+            prompt=prompt,
+            input_path=input_path,
+        )
+    except ValueError as exc:
+        return _json_error(str(exc), status=400, code="invalid_asset_source")
 
     if run and job.status == "pending":
         try:

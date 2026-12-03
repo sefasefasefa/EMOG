@@ -23,6 +23,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 
 from django.conf import settings
+from django.db import IntegrityError, OperationalError, transaction
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,28 @@ def _env(name: str, default: str = "") -> str:
     return str(os.environ.get(name, default) or "").strip()
 
 
+def _resolve_host_addresses(host: str, port: int):
+    """Resolve ``host`` to its IP addresses.
+
+    This is the DNS boundary of the URL safety guard.  It is a separate
+    function so tests can stub name resolution instead of performing real
+    network calls.
+    """
+    try:
+        infos = socket.getaddrinfo(
+            host, port, proto=socket.IPPROTO_TCP
+        )
+    except Exception:
+        return []
+    addresses = []
+    for info in infos or []:
+        sockaddr = info[4] if len(info) > 4 else None
+        if not sockaddr:
+            continue
+        addresses.append(sockaddr[0])
+    return addresses
+
+
 def is_safe_external_http_url(url: str, *, allow_http: bool = True) -> bool:
     """SSRF guard: only public http(s) URLs with globally routable IPs."""
     try:
@@ -77,17 +100,12 @@ def is_safe_external_http_url(url: str, *, allow_http: bool = True) -> bool:
         try:
             ips = [ipaddress.ip_address(host)]
         except Exception:
-            try:
-                infos = socket.getaddrinfo(host, p.port or (443 if p.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
-            except Exception:
-                return False
             ips = []
-            for info in infos:
-                sockaddr = info[4]
-                if not sockaddr:
-                    continue
+            for address in _resolve_host_addresses(
+                host, p.port or (443 if p.scheme == "https" else 80)
+            ):
                 try:
-                    ips.append(ipaddress.ip_address(sockaddr[0]))
+                    ips.append(ipaddress.ip_address(address))
                 except Exception:
                     return False
         if not ips:
@@ -104,6 +122,39 @@ def is_safe_external_http_url(url: str, *, allow_http: bool = True) -> bool:
         )
     except Exception:
         return False
+
+
+def public_media_origin() -> str:
+    """Configured public origin used for provider-facing media URLs.
+
+    The request ``Host`` header is never used for this: ``ALLOWED_HOSTS`` is
+    ``['*']`` in this project, so a request Host could point at a loopback or
+    private address.  Only an explicitly configured public origin is used,
+    and the result is still validated with :func:`is_safe_external_http_url`.
+    """
+    for name in ("PUBLIC_MEDIA_ORIGIN", "FRONTEND_URL"):
+        value = str(getattr(settings, name, "") or "").strip()
+        if value:
+            return value.rstrip("/")
+    return ""
+
+
+def build_public_media_url(relative_path: str) -> str:
+    """Absolute URL for a media path on the configured public origin.
+
+    Returns an empty string when no public origin is configured.  An already
+    absolute URL is returned unchanged; the caller must still validate it
+    with :func:`is_safe_external_http_url`.
+    """
+    raw = str(relative_path or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return raw
+    base = public_media_origin()
+    if not base:
+        return ""
+    return f"{base}/{raw.lstrip('/')}"
 
 
 def _provider_config():
@@ -464,6 +515,14 @@ def create_asset_conversion_job(
     mode_name = str(mode or "image_to_3d").strip().lower()
     target_name = str(target or "3d_model").strip().lower()
 
+    if mode_name == "image_to_3d" and world_asset is not None:
+        source_kind = str(getattr(world_asset, "kind", "") or "")
+        if source_kind != "2d_image":
+            raise ValueError(
+                "image_to_3d requires a 2D image source asset; "
+                f"got {source_kind or 'unknown'!r}."
+            )
+
     params = dict(parameters or {})
     if world_asset is not None:
         params.setdefault("world_asset_id", str(world_asset.id))
@@ -535,6 +594,60 @@ def create_asset_conversion_job(
     return job
 
 
+def _derived_world_asset_id(job_id) -> str:
+    """Deterministic primary key for the asset derived from a conversion job.
+
+    A deterministic id gives the database a hard uniqueness guarantee: at
+    most one derived asset can exist per conversion job, even when two
+    syncs race.  A second, *distinct* conversion job of the same source
+    still produces its own derived asset.
+    """
+    return str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL, f"emog:film:asset-conversion:{job_id}"
+        )
+    )
+
+
+def _conversion_record(job, **extra) -> dict:
+    record = {
+        "job_id": str(job.id),
+        "provider": job.provider or "",
+        "mode": job.mode,
+        "status": job.status,
+        "updated_at": timezone.now().isoformat(),
+    }
+    record.update(extra)
+    return record
+
+
+def _conversion_records(analysis) -> list:
+    records = (analysis or {}).get("conversions")
+    if not isinstance(records, list):
+        return []
+    return [record for record in records if isinstance(record, dict)]
+
+
+def _record_for_job(analysis, job_id):
+    """Return the conversion record that belongs to ``job_id`` (if any)."""
+    for record in _conversion_records(analysis):
+        if str(record.get("job_id")) == str(job_id):
+            return record
+    return None
+
+
+def _upsert_conversion_record(analysis, record) -> list:
+    """Replace the record of the same job, keeping the other jobs' records."""
+    job_id = str(record.get("job_id"))
+    records = [
+        existing
+        for existing in _conversion_records(analysis)
+        if str(existing.get("job_id")) != job_id
+    ]
+    records.append(record)
+    return records
+
+
 def _create_derived_world_asset(job, source):
     """Create the derived 3D world asset that points back at its source."""
     from .models import WorldAsset
@@ -550,6 +663,7 @@ def _create_derived_world_asset(job, source):
         }
     ]
     return WorldAsset.objects.create(
+        id=_derived_world_asset_id(job.id),
         project=source.project,
         world_entity=source.world_entity,
         scene_asset=job.output_asset,
@@ -587,15 +701,96 @@ def _bind_primary_asset_to_entity(derived):
     )
 
 
-def sync_asset_conversion_state(job_id):
-    """Apply the world-side result of a finished asset conversion job.
+def _set_job_sync_state(job, state, *, error="", derived_asset_id=None) -> None:
+    """Record the world-side sync state on the job row.
 
-    A completed job creates the derived ``WorldAsset`` (with source->derived
-    lineage) and updates the bound entity through
-    ``film_world.apply_world_entity_patch(source="asset_convert")``.  A failed
-    job records explicit error metadata on the source asset and never creates
-    a derived asset.
+    ``state`` is ``"applied"`` or ``"failed"``.  A failed sync is explicit
+    and retryable: the job is never left reporting a successful conversion
+    while the world state was not applied.
     """
+    result = dict(job.result or {})
+    sync_info = {
+        "status": state,
+        "updated_at": timezone.now().isoformat(),
+    }
+    if derived_asset_id:
+        sync_info["derived_asset_id"] = str(derived_asset_id)
+    if error:
+        sync_info["error"] = str(error)
+    result["world_sync"] = sync_info
+    job.result = result
+    if state == "applied":
+        # The provider work succeeded; only the world-side application was
+        # missing.  A retry therefore restores the completed status.
+        if job.status == "failed" and job.output_asset_id:
+            job.status = "completed"
+            job.progress = 100
+    else:
+        job.status = "failed"
+        job.progress = 100
+        job.error = str(error or job.error or "Asset conversion sync failed.")
+        job.finished_at = job.finished_at or timezone.now()
+    job.save(
+        update_fields=[
+            "result",
+            "status",
+            "progress",
+            "error",
+            "finished_at",
+            "updated_at",
+        ]
+    )
+
+
+def _mark_asset_conversion_sync_failure(job_id, exc) -> None:
+    """Record an explicit, retryable failure for a failed world-side sync."""
+    from .models import SceneGenerationJob, WorldAsset
+
+    message = f"Asset conversion sync failed: {type(exc).__name__}: {exc}"
+    try:
+        job = SceneGenerationJob.objects.get(id=job_id)
+    except Exception:
+        return
+
+    # A concurrent attempt may already have applied the world state.  In
+    # that case the conversion is not failed.
+    try:
+        if WorldAsset.objects.filter(id=_derived_world_asset_id(job_id)).exists():
+            return
+    except Exception:
+        pass
+
+    try:
+        _set_job_sync_state(job, "failed", error=message)
+    except Exception:
+        logger.exception("Could not persist sync failure for job %s", job_id)
+
+    source_id = (job.parameters or {}).get("world_asset_id")
+    if not source_id:
+        return
+    try:
+        source = WorldAsset.objects.filter(id=source_id).first()
+    except Exception:
+        source = None
+    if source is None:
+        return
+    try:
+        analysis = dict(source.analysis or {})
+        record = _conversion_record(job, error=message, sync_failed=True)
+        previous = analysis.get("conversion")
+        if isinstance(previous, dict):
+            record = {**previous, **record}
+        analysis["conversion"] = record
+        analysis["conversions"] = _upsert_conversion_record(analysis, record)
+        source.analysis = analysis
+        source.status = "failed"
+        source.save(update_fields=["analysis", "status", "updated_at"])
+    except Exception:
+        logger.exception("Could not persist sync failure for asset of job %s", job_id)
+
+
+def _sync_asset_conversion_state_once(job_id):
+    """Single attempt of the world-side conversion sync (atomic)."""
     from .models import SceneGenerationJob, WorldAsset
 
     try:
@@ -627,57 +822,164 @@ def sync_asset_conversion_state(job_id):
         )
         return None
 
-    analysis = dict(source.analysis or {})
-    previous = analysis.get("conversion")
-    conversion = {
-        "job_id": str(job.id),
-        "provider": job.provider or "",
-        "mode": job.mode,
-        "status": job.status,
-        "updated_at": timezone.now().isoformat(),
-    }
-    if isinstance(previous, dict):
-        conversion = {**previous, **conversion}
+    with transaction.atomic():
+        # Row locks make the check-then-apply sequence safe on databases that
+        # support them; the deterministic derived-asset id is the hard
+        # uniqueness guarantee everywhere else.
+        job = SceneGenerationJob.objects.select_for_update().get(id=job.id)
+        source = WorldAsset.objects.select_for_update().get(id=source.id)
+        analysis = dict(source.analysis or {})
 
-    if job.status != "completed" or not job.output_asset_id:
-        conversion["error"] = job.error or "Asset conversion failed."
-        conversion["not_configured"] = bool((job.result or {}).get("not_configured"))
-        analysis["conversion"] = conversion
+        if job.status != "completed" or not job.output_asset_id:
+            record = _conversion_record(job)
+            record["error"] = job.error or "Asset conversion failed."
+            record["not_configured"] = bool(
+                (job.result or {}).get("not_configured")
+            )
+            analysis["conversion"] = record
+            analysis["conversions"] = _upsert_conversion_record(analysis, record)
+            source.analysis = analysis
+            source.status = "failed"
+            if (
+                source.transform_job_id is None
+                or str(source.transform_job_id) == str(job.id)
+            ):
+                source.transform_job = job
+            source.save(
+                update_fields=["analysis", "status", "transform_job", "updated_at"]
+            )
+            _set_job_sync_state(
+                job, "failed", error=record["error"]
+            )
+            return None
+
+        # Idempotency is scoped to *this* job: a previous conversion of the
+        # same source must never be mistaken for this job's result.
+        existing_record = _record_for_job(analysis, job.id)
+        if existing_record and existing_record.get("derived_asset_id"):
+            existing = WorldAsset.objects.filter(
+                id=existing_record["derived_asset_id"]
+            ).first()
+            if existing is not None:
+                # Already applied for this job: no second derived asset and
+                # no second entity revision.
+                _set_job_sync_state(
+                    job, "applied", derived_asset_id=str(existing.id)
+                )
+                return existing
+
+        derived_id = _derived_world_asset_id(job.id)
+        derived = WorldAsset.objects.filter(id=derived_id).first()
+        if derived is None:
+            try:
+                with transaction.atomic():
+                    derived = _create_derived_world_asset(job, source)
+            except IntegrityError:
+                # A concurrent sync won the race.  Its transaction also
+                # applied the world state, so the existing derived asset is
+                # adopted without a second revision.
+                derived = WorldAsset.objects.filter(id=derived_id).first()
+                if derived is None:
+                    raise
+                source.refresh_from_db()
+                record = _record_for_job(source.analysis or {}, job.id)
+                if record is None:
+                    record = _conversion_record(
+                        job,
+                        derived_asset_id=str(derived.id),
+                        output_asset_id=str(job.output_asset_id),
+                    )
+                    analysis = dict(source.analysis or {})
+                    analysis["conversion"] = record
+                    analysis["conversions"] = _upsert_conversion_record(
+                        analysis, record
+                    )
+                    source.analysis = analysis
+                    source.status = "ready"
+                    source.save(
+                        update_fields=["analysis", "status", "updated_at"]
+                    )
+                _set_job_sync_state(
+                    job, "applied", derived_asset_id=str(derived.id)
+                )
+                return derived
+        else:
+            # The derived asset already exists for this job (an earlier
+            # attempt).  Re-applying the entity patch would create a
+            # duplicate revision, so only the bookkeeping is refreshed.
+            record = _conversion_record(
+                job,
+                derived_asset_id=str(derived.id),
+                output_asset_id=str(job.output_asset_id),
+            )
+            analysis["conversion"] = record
+            analysis["conversions"] = _upsert_conversion_record(analysis, record)
+            source.analysis = analysis
+            source.status = "ready"
+            source.save(update_fields=["analysis", "status", "updated_at"])
+            _set_job_sync_state(job, "applied", derived_asset_id=str(derived.id))
+            return derived
+
+        record = _conversion_record(
+            job,
+            derived_asset_id=str(derived.id),
+            output_asset_id=str(job.output_asset_id),
+        )
+        analysis["conversion"] = record
+        analysis["conversions"] = _upsert_conversion_record(analysis, record)
         source.analysis = analysis
-        source.status = "failed"
-        source.transform_job = job
+        source.status = "ready"
+        if (
+            source.transform_job_id is None
+            or str(source.transform_job_id) == str(job.id)
+        ):
+            source.transform_job = job
         source.save(
             update_fields=["analysis", "status", "transform_job", "updated_at"]
         )
-        return None
 
-    # The lineage is applied only once per source asset, so re-running the
-    # same job can never duplicate the derived asset.
-    existing_derived_id = conversion.get("derived_asset_id")
-    if existing_derived_id:
-        existing = WorldAsset.objects.filter(id=existing_derived_id).first()
-        if existing is not None:
-            return existing
-
-    derived = _create_derived_world_asset(job, source)
-    conversion["derived_asset_id"] = str(derived.id)
-    conversion["output_asset_id"] = str(job.output_asset_id)
-    analysis["conversion"] = conversion
-    source.analysis = analysis
-    source.status = "ready"
-    source.transform_job = job
-    source.save(
-        update_fields=["analysis", "status", "transform_job", "updated_at"]
-    )
-    try:
+        # The entity binding is part of the same transaction: if it fails,
+        # the derived asset and the source state are rolled back as well and
+        # the job is reported as failed (retryable), never as a success.
         _bind_primary_asset_to_entity(derived)
-    except Exception:
-        logger.exception(
-            "Asset conversion entity binding failed (%s -> %s)",
-            source.id,
-            derived.id,
-        )
-    return derived
+
+        _set_job_sync_state(job, "applied", derived_asset_id=str(derived.id))
+        return derived
+
+
+def sync_asset_conversion_state(job_id):
+    """Apply the world-side result of a finished asset conversion job.
+
+    A completed job creates the derived ``WorldAsset`` (with source->derived
+    lineage) and updates the bound entity through
+    ``film_world.apply_world_entity_patch(source="asset_convert")``.  A failed
+    job records explicit error metadata on the source asset and never creates
+    a derived asset.
+
+    The whole application is atomic: the derived asset, the source state and
+    the entity revision are written in a single transaction.  A failure is
+    reported explicitly on the job (and stays retryable) instead of being
+    swallowed.
+    """
+    last_error = None
+    for attempt in range(5):
+        try:
+            return _sync_asset_conversion_state_once(job_id)
+        except OperationalError as exc:
+            # Transient lock contention (concurrent syncs): retry.
+            last_error = exc
+            time.sleep(0.05 * (attempt + 1))
+        except Exception as exc:
+            logger.exception("Asset conversion sync failed (%s)", job_id)
+            _mark_asset_conversion_sync_failure(job_id, exc)
+            return None
+    logger.error(
+        "Asset conversion sync failed after retries (%s): %s",
+        job_id,
+        last_error,
+    )
+    _mark_asset_conversion_sync_failure(job_id, last_error)
+    return None
 
 
 def run_asset_conversion_job(job_id, background=False):
@@ -836,6 +1138,31 @@ def _run_procedural(job):
     return job
 
 
+def _require_public_image_input(job) -> str:
+    """Require a readable, publicly reachable 2D source for image_to_3d.
+
+    An ``image_to_3d`` job must never silently fall back to text-to-3D: that
+    would report a successful "conversion" although the source image was
+    never used.  The URL is validated with the shared SSRF guard so a
+    provider is never asked to fetch a loopback/private address.
+    """
+    url = str(getattr(job, "input_path", "") or "").strip()
+    if not url:
+        raise RuntimeError(
+            "image_to_3d requires a readable 2D source image; the job input "
+            "URL is empty."
+        )
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise RuntimeError(
+            "image_to_3d requires an http(s) source image URL."
+        )
+    if not is_safe_external_http_url(url):
+        raise RuntimeError(
+            "image_to_3d requires a publicly reachable http(s) source image URL."
+        )
+    return url
+
+
 def _run_meshy(job, conf) -> None:
     """Meshy Text-to-3D basic integration. Polls until completion or timeout."""
     from . import entity_system
@@ -843,10 +1170,11 @@ def _run_meshy(job, conf) -> None:
     key = conf.get("api_key")
     headers = {"Authorization": f"Bearer {key}"}
     prompt = job.prompt or "a 3d object"
-    if job.mode == "image_to_3d" and job.input_path:
-        if not str(job.input_path).startswith("http"):
-            raise RuntimeError("Meshy image_to_3d için erişilebilir image URL (input_path URL) gerekir.")
-        payload = {"image_url": job.input_path, "enable_pbr": True}
+    if job.mode == "image_to_3d":
+        # Branch on the mode alone: an image job without a usable source URL
+        # must fail explicitly instead of degrading into a text-to-3D call.
+        source_url = _require_public_image_input(job)
+        payload = {"image_url": source_url, "enable_pbr": True}
         endpoint = f"{base}/openapi/v1/image-to-3d"
     else:
         payload = {"mode": "preview", "prompt": prompt, "art_style": "realistic", "negative_prompt": "low quality"}
@@ -910,9 +1238,8 @@ def _run_tripo(job, conf) -> None:
     headers = {"Authorization": f"Bearer {key}"}
     prompt = job.prompt or "a 3d object"
     if job.mode == "image_to_3d":
-        if not (job.input_path or "").startswith("http"):
-            raise RuntimeError("Tripo image_to_3d için erişilebilir image URL gerekir.")
-        payload = {"type": "image_to_model", "file": {"type": "url", "url": job.input_path}}
+        source_url = _require_public_image_input(job)
+        payload = {"type": "image_to_model", "file": {"type": "url", "url": source_url}}
     else:
         payload = {"type": "text_to_model", "prompt": prompt}
     code, data, text = _http_json("POST", f"{base}/openapi/task", headers=headers, payload=payload, timeout=60)
@@ -978,6 +1305,9 @@ def _run_generic_external(job, conf) -> None:
     if not base or not key:
         raise RuntimeError("Generic external 3D provider yapılandırılmadı (SCENE_3D_API_KEY + SCENE_3D_BASE_URL).")
     headers = {"Authorization": f"Bearer {key}"}
+    if job.mode == "image_to_3d":
+        # An image job without a usable source URL must fail explicitly.
+        _require_public_image_input(job)
     payload = {
         "mode": job.mode,
         "prompt": job.prompt,
@@ -1044,11 +1374,52 @@ def _mark_not_configured(job, reason: str) -> None:
 def _run_impl(job_id):
     from .models import SceneGenerationJob
     job = SceneGenerationJob.objects.select_related("scene", "entity_class", "user").get(id=job_id)
-    job.status = "running"
-    job.progress = 5
-    job.started_at = timezone.now()
-    job.error = ""
-    job.save(update_fields=["status", "progress", "started_at", "error", "updated_at"])
+    params = job.parameters or {}
+    is_conversion_job = bool(params.get("world_asset_id"))
+    if is_conversion_job and job.output_asset_id:
+        # The provider already produced an output for this job.  Running it
+        # again would create a second provider output and orphan the first,
+        # so only the (idempotent) world-side sync is applied.  This keeps
+        # unrelated Studio job semantics unchanged.
+        logger.info(
+            "Conversion job %s already produced an output; skipping the "
+            "provider call and re-applying the world state.",
+            job.id,
+        )
+        sync_asset_conversion_state(str(job.id))
+        job.refresh_from_db()
+        return job
+    if is_conversion_job:
+        # Claim the job for execution.  Only one runner may execute a
+        # conversion job, so two concurrent runs cannot produce two provider
+        # outputs for the same job.  This is scoped to conversion jobs;
+        # unrelated Studio job semantics are unchanged.
+        claimed = SceneGenerationJob.objects.filter(id=job.id).filter(
+            status__in=("pending", "queued", "failed")
+        ).update(
+            status="running",
+            progress=5,
+            started_at=timezone.now(),
+            error="",
+            updated_at=timezone.now(),
+        )
+        if not claimed:
+            logger.info(
+                "Conversion job %s is already claimed or finished; skipping "
+                "this run.",
+                job.id,
+            )
+            job.refresh_from_db()
+            return job
+        job.refresh_from_db()
+    else:
+        job.status = "running"
+        job.progress = 5
+        job.started_at = timezone.now()
+        job.error = ""
+        job.save(
+            update_fields=["status", "progress", "started_at", "error", "updated_at"]
+        )
     try:
         provider = (job.provider or "procedural").lower()
         pcfg = _provider_config()
@@ -1100,6 +1471,7 @@ def _run_impl(job_id):
     try:
         if (job.parameters or {}).get("world_asset_id"):
             sync_asset_conversion_state(str(job.id))
+            job.refresh_from_db()
     except Exception:
         logger.exception("Asset conversion state sync failed (%s)", job_id)
     return job

@@ -975,6 +975,32 @@ class FilmAssetApiTests(TransactionTestCase):
         self.assertEqual(resp.status_code, 201, resp.content)
         return resp.json()["asset"]
 
+    def _enable_public_media_origin(self, origin="https://media.emog.test"):
+        """Configure a public media origin and stub DNS resolution.
+
+        The public URL guard resolves the origin hostname; stubbing the
+        resolver keeps the test hermetic (no real DNS/network call).  The
+        origin is a public hostname on purpose: ``testserver``/loopback must
+        never be treated as publicly safe.
+        """
+        override = override_settings(FRONTEND_URL=origin)
+        override.enable()
+        self.addCleanup(override.disable)
+        patcher = mock.patch(
+            "agent_app.scene_generation._resolve_host_addresses",
+            return_value=["93.184.216.34"],
+            create=True,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _enable_meshy_provider(self):
+        provider_settings = override_settings(
+            SCENE_GENERATION={"providers": {"meshy": {"api_key": "test-key"}}}
+        )
+        provider_settings.enable()
+        self.addCleanup(provider_settings.disable)
+
     @staticmethod
     def _fake_meshy(job, conf):
         """Stand-in for the external Meshy provider hook (no network)."""
@@ -1254,6 +1280,27 @@ class FilmAssetApiTests(TransactionTestCase):
             ).exists()
         )
 
+    def test_analyze_rejects_out_of_range_confidence_without_mutation(self):
+        self._auth()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+
+        for payload in (
+            {"analysis": {"confidence": 10 ** 400}},
+            {"analysis": {"confidence": 1.5}},
+            {"analysis": {"confidence": -0.1}},
+            {"analysis": {"confidence": "0.5"}},
+            {"analysis": {"confidence": True}},
+        ):
+            with self.subTest(payload=payload):
+                resp = self._post(
+                    f"/api/film/assets/{asset['id']}/analyze/", payload
+                )
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertFalse(resp.json().get("ok"))
+
+        self.assertEqual(WorldAsset.objects.get(id=asset["id"]).analysis, {})
+
     def test_analyze_requires_auth_and_owner(self):
         self._auth()
         project = self._project()
@@ -1271,6 +1318,7 @@ class FilmAssetApiTests(TransactionTestCase):
     # -- convert ---------------------------------------------------------
     def test_convert_without_provider_returns_failed_not_configured_job(self):
         self._auth()
+        self._enable_public_media_origin()
         project = self._project()
         entity = WorldEntity.objects.create(
             project=project,
@@ -1308,6 +1356,7 @@ class FilmAssetApiTests(TransactionTestCase):
 
     def test_convert_with_unconfigured_provider_fails_explicitly(self):
         self._auth()
+        self._enable_public_media_origin()
         project = self._project()
         asset = self._uploaded_asset(project)
 
@@ -1326,6 +1375,7 @@ class FilmAssetApiTests(TransactionTestCase):
 
     def test_convert_completed_creates_derived_asset_and_updates_entity(self):
         self._auth()
+        self._enable_public_media_origin()
         project = self._project()
         entity = WorldEntity.objects.create(
             project=project,
@@ -1336,11 +1386,7 @@ class FilmAssetApiTests(TransactionTestCase):
         )
         asset = self._uploaded_asset(project, entity=entity)
 
-        provider_settings = override_settings(
-            SCENE_GENERATION={"providers": {"meshy": {"api_key": "test-key"}}}
-        )
-        provider_settings.enable()
-        self.addCleanup(provider_settings.disable)
+        self._enable_meshy_provider()
         with mock.patch(
             "agent_app.scene_generation._run_meshy",
             side_effect=self._fake_meshy,
@@ -1414,17 +1460,14 @@ class FilmAssetApiTests(TransactionTestCase):
 
     def test_convert_job_can_be_deferred_and_run_from_studio_endpoint(self):
         self._auth()
+        self._enable_public_media_origin()
         project = self._project()
         entity = WorldEntity.objects.create(
             project=project, canonical_name="Arda", kind="character"
         )
         asset = self._uploaded_asset(project, entity=entity)
 
-        provider_settings = override_settings(
-            SCENE_GENERATION={"providers": {"meshy": {"api_key": "test-key"}}}
-        )
-        provider_settings.enable()
-        self.addCleanup(provider_settings.disable)
+        self._enable_meshy_provider()
 
         queued = self._post(
             f"/api/film/assets/{asset['id']}/convert/",
@@ -1445,10 +1488,11 @@ class FilmAssetApiTests(TransactionTestCase):
         with mock.patch(
             "agent_app.scene_generation._run_meshy",
             side_effect=self._fake_meshy,
-        ):
+        ) as provider:
             run = self._post(f"/api/3d-jobs/{job_id}/run/", {})
         self.assertEqual(run.status_code, 200, run.content)
         self.assertEqual(run.json()["job"]["status"], "completed")
+        self.assertEqual(provider.call_count, 1)
 
         derived = WorldAsset.objects.exclude(id=asset["id"]).get()
         self.assertEqual(derived.kind, "3d_model")
@@ -1460,18 +1504,30 @@ class FilmAssetApiTests(TransactionTestCase):
         self.assertEqual(entity.revisions.count(), 1)
         self.assertEqual(entity.revisions.first().source, "asset_convert")
 
-        # Re-running the same job must not duplicate the derived asset.
+        provider_outputs = SceneAsset.objects.filter(file_type="gltf").count()
+        self.assertEqual(provider_outputs, 1)
+
+        # Re-running the same completed job must not call the provider again
+        # and must not duplicate the provider output, the derived asset or
+        # the entity revision.
         with mock.patch(
             "agent_app.scene_generation._run_meshy",
             side_effect=self._fake_meshy,
-        ):
+        ) as provider:
             again = self._post(f"/api/3d-jobs/{job_id}/run/", {})
         self.assertEqual(again.status_code, 200, again.content)
+        self.assertEqual(provider.call_count, 0)
         self.assertEqual(WorldAsset.objects.count(), 2)
+        self.assertEqual(SceneAsset.objects.filter(file_type="gltf").count(), 1)
         self.assertEqual(entity.revisions.count(), 1)
+        self.assertEqual(
+            str(again.json()["job"]["output_asset_id"]),
+            str(derived.scene_asset_id),
+        )
 
     def test_convert_ignores_client_supplied_input_path(self):
         self._auth()
+        self._enable_public_media_origin()
         project = self._project()
         asset = self._uploaded_asset(project)
 
@@ -1486,7 +1542,107 @@ class FilmAssetApiTests(TransactionTestCase):
         self.assertEqual(resp.status_code, 202, resp.content)
         job = resp.json()["job"]
         self.assertNotIn("127.0.0.1", job["input_path"])
-        self.assertTrue(job["input_path"].startswith("http://testserver/media/"))
+        self.assertNotIn("secret.png", job["input_path"])
+        self.assertTrue(
+            job["input_path"].startswith("https://media.emog.test/media/")
+        )
+
+    def test_convert_uses_configured_public_origin_not_request_host(self):
+        self._auth()
+        self._enable_public_media_origin()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+
+        # The deployment accepts arbitrary hosts (ALLOWED_HOSTS == '*'), so
+        # the request Host must never leak into the provider-facing URL.
+        self.client.defaults["HTTP_HOST"] = "attacker.example.test"
+
+        resp = self._post(
+            f"/api/film/assets/{asset['id']}/convert/", {"target": "3d_model"}
+        )
+
+        self.assertEqual(resp.status_code, 202, resp.content)
+        input_path = resp.json()["job"]["input_path"]
+        self.assertNotIn("attacker.example.test", input_path)
+        self.assertNotIn("testserver", input_path)
+        self.assertTrue(
+            input_path.startswith("https://media.emog.test/media/")
+        )
+
+    def test_convert_rejects_non_public_media_origin(self):
+        self._auth()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+
+        # A loopback/private origin is not publicly reachable and must never
+        # be forwarded to a provider.
+        private = override_settings(FRONTEND_URL="http://127.0.0.1:8002")
+        private.enable()
+        self.addCleanup(private.disable)
+
+        resp = self._post(
+            f"/api/film/assets/{asset['id']}/convert/", {"target": "3d_model"}
+        )
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json()["code"], "invalid_input_path")
+        self.assertEqual(SceneGenerationJob.objects.count(), 0)
+        self.assertEqual(
+            WorldAsset.objects.get(id=asset["id"]).status, "pending"
+        )
+
+    def test_convert_requires_readable_2d_source(self):
+        self._auth()
+        self._enable_public_media_origin()
+        project = self._project()
+
+        # A 3D model asset is not a valid 2D->3D source.
+        model_asset = self._uploaded_asset(
+            project, filename="model.glb", content=self._valid_glb_bytes()
+        )
+        resp = self._post(
+            f"/api/film/assets/{model_asset['id']}/convert/",
+            {"target": "3d_model"},
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json()["code"], "unsupported_source_kind")
+
+        # An asset without a stored file has no readable source either.
+        orphan = WorldAsset.objects.create(
+            project=project, kind="2d_image", name="orphan.png"
+        )
+        resp = self._post(
+            f"/api/film/assets/{orphan.id}/convert/", {"target": "3d_model"}
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json()["code"], "missing_asset_source")
+
+        self.assertEqual(SceneGenerationJob.objects.count(), 0)
+
+    def test_convert_rejects_malformed_execution_flags(self):
+        self._auth()
+        self._enable_public_media_origin()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+
+        for payload in (
+            {"target": "3d_model", "run": "maybe"},
+            {"target": "3d_model", "background": "sometimes"},
+            {"target": "3d_model", "run": 2},
+            {"target": "3d_model", "background": []},
+            {"target": "3d_model", "run": {"value": True}},
+        ):
+            with self.subTest(payload=payload):
+                resp = self._post(
+                    f"/api/film/assets/{asset['id']}/convert/", payload
+                )
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertFalse(resp.json().get("ok"))
+
+        self.assertEqual(SceneGenerationJob.objects.count(), 0)
+        self.assertEqual(
+            WorldAsset.objects.get(id=asset["id"]).status, "pending"
+        )
 
     def test_convert_requires_auth_and_owner(self):
         self._auth()
@@ -1505,6 +1661,364 @@ class FilmAssetApiTests(TransactionTestCase):
         )
         self.assertEqual(unauth.status_code, 401)
         self.assertEqual(SceneGenerationJob.objects.count(), 0)
+
+    # -- conversion lineage / idempotency --------------------------------
+    def test_sync_is_idempotent_for_the_same_conversion_job(self):
+        from agent_app import scene_generation
+
+        self._auth()
+        self._enable_public_media_origin()
+        project = self._project()
+        entity = WorldEntity.objects.create(
+            project=project, canonical_name="Arda", kind="character"
+        )
+        asset = self._uploaded_asset(project, entity=entity)
+        self._enable_meshy_provider()
+
+        with mock.patch(
+            "agent_app.scene_generation._run_meshy",
+            side_effect=self._fake_meshy,
+        ) as provider:
+            resp = self._post(
+                f"/api/film/assets/{asset['id']}/convert/",
+                {
+                    "target": "3d_model",
+                    "provider": "meshy",
+                    "mode": "image_to_3d",
+                    "background": False,
+                },
+            )
+        self.assertEqual(resp.status_code, 202, resp.content)
+        job_id = resp.json()["job"]["id"]
+        self.assertEqual(provider.call_count, 1)
+
+        # Applying the same job again must be a no-op.
+        for _ in range(3):
+            scene_generation.sync_asset_conversion_state(job_id)
+
+        self.assertEqual(provider.call_count, 1)
+        self.assertEqual(WorldAsset.objects.count(), 2)
+        self.assertEqual(SceneAsset.objects.filter(file_type="gltf").count(), 1)
+        entity.refresh_from_db()
+        self.assertEqual(entity.revisions.count(), 1)
+
+    def test_second_distinct_conversion_creates_new_derived_asset(self):
+        self._auth()
+        self._enable_public_media_origin()
+        project = self._project()
+        entity = WorldEntity.objects.create(
+            project=project, canonical_name="Arda", kind="character"
+        )
+        asset = self._uploaded_asset(project, entity=entity)
+        self._enable_meshy_provider()
+
+        with mock.patch(
+            "agent_app.scene_generation._run_meshy",
+            side_effect=self._fake_meshy,
+        ):
+            first = self._post(
+                f"/api/film/assets/{asset['id']}/convert/",
+                {
+                    "target": "3d_model",
+                    "provider": "meshy",
+                    "mode": "image_to_3d",
+                    "background": False,
+                },
+            )
+        self.assertEqual(first.status_code, 202, first.content)
+        first_job = first.json()["job"]["id"]
+        first_derived = WorldAsset.objects.exclude(id=asset["id"]).get()
+
+        with mock.patch(
+            "agent_app.scene_generation._run_meshy",
+            side_effect=self._fake_meshy,
+        ):
+            second = self._post(
+                f"/api/film/assets/{asset['id']}/convert/",
+                {
+                    "target": "3d_model",
+                    "provider": "meshy",
+                    "mode": "image_to_3d",
+                    "background": False,
+                },
+            )
+        self.assertEqual(second.status_code, 202, second.content)
+        second_job = second.json()["job"]["id"]
+        self.assertNotEqual(first_job, second_job)
+
+        derived_assets = list(WorldAsset.objects.exclude(id=asset["id"]))
+        self.assertEqual(len(derived_assets), 2)
+        second_derived = [
+            asset_row
+            for asset_row in derived_assets
+            if asset_row.id != first_derived.id
+        ][0]
+
+        # The new conversion owns the lineage of the source now.
+        source = WorldAsset.objects.get(id=asset["id"])
+        self.assertEqual(source.status, "ready")
+        self.assertEqual(
+            source.analysis["conversion"]["derived_asset_id"],
+            str(second_derived.id),
+        )
+        self.assertEqual(source.analysis["conversion"]["job_id"], second_job)
+        records = source.analysis["conversions"]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(
+            {record["job_id"] for record in records}, {first_job, second_job}
+        )
+
+        # The derived asset of the *first* job keeps its own lineage.
+        first_derived.refresh_from_db()
+        self.assertEqual(first_derived.derived_from[0]["job_id"], first_job)
+        self.assertEqual(second_derived.derived_from[0]["job_id"], second_job)
+        self.assertEqual(
+            second_derived.derived_from[0]["asset_id"], asset["id"]
+        )
+
+        entity.refresh_from_db()
+        self.assertEqual(
+            entity.state["model"]["primary_asset_id"], str(second_derived.id)
+        )
+        self.assertEqual(entity.revisions.count(), 2)
+
+    def test_concurrent_sync_creates_single_derived_asset(self):
+        import threading
+
+        from django.db import close_old_connections
+
+        from agent_app import scene_generation
+
+        self._auth()
+        self._enable_public_media_origin()
+        project = self._project()
+        entity = WorldEntity.objects.create(
+            project=project, canonical_name="Arda", kind="character"
+        )
+        asset = self._uploaded_asset(project, entity=entity)
+        self._enable_meshy_provider()
+
+        queued = self._post(
+            f"/api/film/assets/{asset['id']}/convert/",
+            {
+                "target": "3d_model",
+                "provider": "meshy",
+                "mode": "image_to_3d",
+                "run": False,
+            },
+        )
+        self.assertEqual(queued.status_code, 202, queued.content)
+        job_id = queued.json()["job"]["id"]
+
+        # The provider produced its output, but the world state was not
+        # applied yet: two concurrent syncs must still apply it once.
+        from django.core.files.base import ContentFile
+
+        job = SceneGenerationJob.objects.get(id=job_id)
+        output = SceneAsset.objects.create(
+            user=self.user,
+            scene=job.scene,
+            name="converted.glb",
+            file_type="gltf",
+        )
+        output.file.save("converted.glb", ContentFile(b"mock-glb"), save=True)
+        job.output_asset = output
+        job.status = "completed"
+        job.progress = 100
+        job.save()
+
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def worker():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=20)
+                scene_generation.sync_asset_conversion_state(job_id)
+            except Exception as exc:  # pragma: no cover - diagnostic only
+                errors.append(exc)
+            finally:
+                close_old_connections()
+
+        # Force both syncs to reach the derived-asset creation at the same
+        # time, so the race is deterministic instead of timing dependent.
+        create_barrier = threading.Barrier(2)
+        original_create = WorldAsset.objects.create
+
+        def _blocking_create(*args, **kwargs):
+            try:
+                create_barrier.wait(timeout=10)
+            except Exception:
+                pass
+            return original_create(*args, **kwargs)
+
+        with mock.patch.object(
+            WorldAsset.objects, "create", side_effect=_blocking_create
+        ):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+
+        self.assertFalse([t for t in threads if t.is_alive()])
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            WorldAsset.objects.exclude(id=asset["id"]).count(), 1
+        )
+        entity.refresh_from_db()
+        self.assertEqual(entity.revisions.count(), 1)
+        self.assertEqual(
+            entity.revisions.first().source, "asset_convert"
+        )
+
+    def test_concurrent_run_of_same_conversion_job_calls_provider_once(self):
+        import threading
+        import time
+
+        from django.db import close_old_connections
+
+        self._auth()
+        self._enable_public_media_origin()
+        project = self._project()
+        entity = WorldEntity.objects.create(
+            project=project, canonical_name="Arda", kind="character"
+        )
+        asset = self._uploaded_asset(project, entity=entity)
+        self._enable_meshy_provider()
+
+        queued = self._post(
+            f"/api/film/assets/{asset['id']}/convert/",
+            {
+                "target": "3d_model",
+                "provider": "meshy",
+                "mode": "image_to_3d",
+                "run": False,
+            },
+        )
+        self.assertEqual(queued.status_code, 202, queued.content)
+        job_id = queued.json()["job"]["id"]
+
+        entered = threading.Event()
+        calls = []
+
+        def _slow_meshy(job, conf):
+            calls.append(str(job.id))
+            entered.set()
+            time.sleep(0.3)
+            return self._fake_meshy(job, conf)
+
+        def worker():
+            close_old_connections()
+            try:
+                self._post(f"/api/3d-jobs/{job_id}/run/", {})
+            finally:
+                close_old_connections()
+
+        with mock.patch(
+            "agent_app.scene_generation._run_meshy", side_effect=_slow_meshy
+        ):
+            first = threading.Thread(target=worker)
+            first.start()
+            self.assertTrue(entered.wait(timeout=20))
+            second = threading.Thread(target=worker)
+            second.start()
+            first.join(timeout=60)
+            second.join(timeout=60)
+
+        self.assertFalse([t for t in (first, second) if t.is_alive()])
+        # The provider is only called once, so only one provider output and
+        # one derived asset can exist.
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(SceneAsset.objects.filter(file_type="gltf").count(), 1)
+        self.assertEqual(
+            WorldAsset.objects.exclude(id=asset["id"]).count(), 1
+        )
+        entity.refresh_from_db()
+        self.assertEqual(entity.revisions.count(), 1)
+
+    def test_entity_patch_failure_marks_conversion_failed(self):
+        from agent_app import scene_generation
+
+        self._auth()
+        self._enable_public_media_origin()
+        project = self._project()
+        entity = WorldEntity.objects.create(
+            project=project, canonical_name="Arda", kind="character"
+        )
+        asset = self._uploaded_asset(project, entity=entity)
+        self._enable_meshy_provider()
+
+        with mock.patch(
+            "agent_app.scene_generation._run_meshy",
+            side_effect=self._fake_meshy,
+        ):
+            with mock.patch(
+                "agent_app.film_world.apply_world_entity_patch",
+                side_effect=RuntimeError("entity patch exploded"),
+            ):
+                resp = self._post(
+                    f"/api/film/assets/{asset['id']}/convert/",
+                    {
+                        "target": "3d_model",
+                        "provider": "meshy",
+                        "mode": "image_to_3d",
+                        "background": False,
+                    },
+                )
+
+        self.assertEqual(resp.status_code, 202, resp.content)
+        job = resp.json()["job"]
+        # The conversion must not be reported as a success.
+        self.assertNotEqual(job["status"], "completed")
+        self.assertTrue(job["error"])
+        self.assertEqual(job["result"]["world_sync"]["status"], "failed")
+
+        # Nothing was applied: no derived asset, no revision, no state change.
+        self.assertEqual(WorldAsset.objects.count(), 1)
+        entity.refresh_from_db()
+        self.assertNotIn("model", entity.state)
+        self.assertFalse(entity.revisions.exists())
+
+        source = WorldAsset.objects.get(id=asset["id"])
+        self.assertEqual(source.status, "failed")
+        self.assertTrue(source.analysis["conversion"]["error"])
+
+        # The failed sync stays retryable: the provider is not called again.
+        with mock.patch(
+            "agent_app.scene_generation._run_meshy",
+            side_effect=self._fake_meshy,
+        ) as provider:
+            retry = self._post(f"/api/3d-jobs/{job['id']}/run/", {})
+        self.assertEqual(retry.status_code, 200, retry.content)
+        self.assertEqual(provider.call_count, 0)
+
+    # -- upload atomicity ------------------------------------------------
+    def test_upload_is_atomic_when_database_write_fails(self):
+        self._auth()
+        project = self._project()
+
+        with mock.patch(
+            "agent_app.models.WorldAsset.objects.create",
+            side_effect=RuntimeError("database write exploded"),
+        ):
+            resp = self._upload(project)
+
+        self.assertEqual(resp.status_code, 500, resp.content)
+        self.assertFalse(resp.json().get("ok"))
+
+        # No partial rows ...
+        self.assertEqual(WorldAsset.objects.count(), 0)
+        self.assertEqual(SceneAsset.objects.count(), 0)
+        self.assertEqual(Scene.objects.count(), 0)
+        self.assertEqual(SceneGenerationJob.objects.count(), 0)
+        # ... and no leftover file.
+        stored = [
+            path
+            for path in self.media_root.rglob("*")
+            if path.is_file()
+        ]
+        self.assertEqual(stored, [])
 
 
 class FilmAssetConversionGuardTests(TestCase):
@@ -1563,3 +2077,84 @@ class FilmAssetConversionGuardTests(TestCase):
         self.assertIsNone(source.transform_job_id)
         self.assertNotIn("model", entity.state)
         self.assertFalse(entity.revisions.exists())
+
+    def test_meshy_image_to_3d_without_source_does_not_use_text_to_3d(self):
+        """An image job without a source URL must fail, never text-to-3D."""
+        from agent_app import scene_generation
+        from agent_app.models import SceneGenerationJob as _Job
+
+        provider_settings = override_settings(
+            SCENE_GENERATION={"providers": {"meshy": {"api_key": "test-key"}}}
+        )
+        provider_settings.enable()
+        self.addCleanup(provider_settings.disable)
+
+        user = User.objects.create(email="meshy@example.com", username="meshy")
+        job = _Job.objects.create(
+            user=user,
+            provider="meshy",
+            mode="image_to_3d",
+            prompt="convert",
+            input_path="",
+        )
+
+        calls = []
+
+        def _fake_http(method, url, **kwargs):
+            calls.append((method, url))
+            if method == "POST":
+                return 200, {"result": "task-1"}, "{}"
+            return 400, {"status": "FAILED"}, "{}"
+
+        with mock.patch(
+            "agent_app.scene_generation._http_json", side_effect=_fake_http
+        ):
+            result = scene_generation.run_generation_job(
+                str(job.id), background=False
+            )
+
+        result.refresh_from_db()
+        self.assertEqual(result.status, "failed")
+        self.assertTrue(result.error)
+        self.assertIsNone(result.output_asset_id)
+        # No provider call at all: neither image-to-3D nor text-to-3D.
+        self.assertEqual(calls, [])
+
+    def test_meshy_image_to_3d_rejects_private_source_url(self):
+        from agent_app import scene_generation
+        from agent_app.models import SceneGenerationJob as _Job
+
+        provider_settings = override_settings(
+            SCENE_GENERATION={"providers": {"meshy": {"api_key": "test-key"}}}
+        )
+        provider_settings.enable()
+        self.addCleanup(provider_settings.disable)
+
+        user = User.objects.create(email="ssrf@example.com", username="ssrf")
+        job = _Job.objects.create(
+            user=user,
+            provider="meshy",
+            mode="image_to_3d",
+            prompt="convert",
+            input_path="http://127.0.0.1:8002/media/secret.png",
+        )
+
+        calls = []
+
+        def _fake_http(method, url, **kwargs):
+            calls.append((method, url))
+            if method == "POST":
+                return 200, {"result": "task-1"}, "{}"
+            return 400, {"status": "FAILED"}, "{}"
+
+        with mock.patch(
+            "agent_app.scene_generation._http_json", side_effect=_fake_http
+        ):
+            result = scene_generation.run_generation_job(
+                str(job.id), background=False
+            )
+
+        result.refresh_from_db()
+        self.assertEqual(result.status, "failed")
+        self.assertIsNone(result.output_asset_id)
+        self.assertEqual(calls, [])
