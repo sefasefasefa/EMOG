@@ -22,6 +22,7 @@ from .neural_core import views as neural_views
 from . import video_views
 from . import image_views
 from . import scene_views
+from . import film_views
 from . import admin_views
 
 from .auth_views import (
@@ -216,6 +217,15 @@ urlpatterns = [
     path('api/learned-knowledge/entities/', scene_views.learned_entity_knowledge_api, name='learned_entity_knowledge_api'),
     path('api/learned-knowledge/entities/<str:knowledge_id>/', scene_views.learned_entity_knowledge_detail_api, name='learned_entity_knowledge_detail_api'),
     path('api/learned-knowledge/video/', scene_views.learned_video_knowledge_api, name='learned_video_knowledge_api'),
+
+    # Film project / canonical world / shot API
+    path('api/film/projects/', film_views.film_projects_api, name='film_projects_api'),
+    path('api/film/projects/<str:project_id>/', film_views.film_project_detail_api, name='film_project_detail_api'),
+    path('api/film/projects/<str:project_id>/entities/', film_views.film_entities_api, name='film_entities_api'),
+    path('api/film/entities/<str:entity_id>/', film_views.film_entity_detail_api, name='film_entity_detail_api'),
+    path('api/film/entities/<str:entity_id>/revisions/', film_views.film_entity_revisions_api, name='film_entity_revisions_api'),
+    path('api/film/projects/<str:project_id>/sequences/', film_views.film_sequences_api, name='film_sequences_api'),
+    path('api/film/sequences/<str:sequence_id>/shots/', film_views.film_shots_api, name='film_shots_api'),
 
     # WhatsApp Page
     path('whatsapp/', whatsapp_page, name='whatsapp_page'),

@@ -1,7 +1,9 @@
 import copy
+import json
 
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 
+from agent_app import tokens
 from agent_app.models import (
     FilmProject,
     FilmSequence,
@@ -442,3 +444,382 @@ class FilmWorldHelperTests(TestCase):
         self.assertEqual(components["continuity"]["facts"], ["forged"])
         self.assertEqual(components["continuity"]["last_seen_shot"], "shot-1")
         self.assertEqual(components["mesh"]["asset_id"], "asset-1")
+
+
+class FilmWorldApiTests(TransactionTestCase):
+    def setUp(self):
+        self.user = User.objects.create(
+            email="film-api@example.com", username="film-api"
+        )
+        self.other = User.objects.create(
+            email="film-api-other@example.com", username="film-api-other"
+        )
+        self.client.defaults["HTTP_HOST"] = "testserver"
+
+    def _auth(self, user=None):
+        self.client.cookies["emog_at"] = tokens.create_access_token(
+            user or self.user
+        )
+
+    def _post(self, path, payload):
+        return self.client.post(
+            path, data=json.dumps(payload), content_type="application/json"
+        )
+
+    def _patch(self, path, payload):
+        return self.client.patch(
+            path, data=json.dumps(payload), content_type="application/json"
+        )
+
+    def _create_project(self, title="Film"):
+        resp = self._post("/api/film/projects/", {"title": title})
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["project"]
+
+    def test_film_api_requires_auth(self):
+        missing_id = "00000000-0000-0000-0000-000000000000"
+        for path in (
+            "/api/film/projects/",
+            f"/api/film/projects/{missing_id}/",
+            f"/api/film/projects/{missing_id}/entities/",
+            f"/api/film/projects/{missing_id}/sequences/",
+            f"/api/film/entities/{missing_id}/",
+            f"/api/film/entities/{missing_id}/revisions/",
+            f"/api/film/sequences/{missing_id}/shots/",
+        ):
+            self.assertEqual(self.client.get(path).status_code, 401, path)
+
+    def test_project_entity_sequence_shot_crud_scoped_to_user(self):
+        self._auth(self.user)
+        project = self._create_project()
+        pid = project["id"]
+        self.assertEqual(project["title"], "Film")
+
+        listed = self.client.get("/api/film/projects/")
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual([p["id"] for p in listed.json()["projects"]], [pid])
+
+        detail = self.client.get(f"/api/film/projects/{pid}/")
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json()["project"]["id"], pid)
+
+        patched = self._patch(
+            f"/api/film/projects/{pid}/",
+            {"title": "Renamed", "description": "A film", "settings": {"fps": 24}},
+        )
+        self.assertEqual(patched.status_code, 200, patched.content)
+        self.assertEqual(patched.json()["project"]["title"], "Renamed")
+        self.assertEqual(patched.json()["project"]["settings"], {"fps": 24})
+
+        entity_resp = self._post(
+            f"/api/film/projects/{pid}/entities/",
+            {
+                "canonical_name": "Arda",
+                "kind": "character",
+                "state": {"identity": {"name": "Arda"}, "appearance": {"hair": "dark"}},
+            },
+        )
+        self.assertEqual(entity_resp.status_code, 201, entity_resp.content)
+        entity = entity_resp.json()["entity"]
+        eid = entity["id"]
+        self.assertEqual(entity["canonical_name"], "Arda")
+        self.assertEqual(entity["kind"], "character")
+        self.assertEqual(entity["state"]["appearance"]["hair"], "dark")
+
+        entities = self.client.get(f"/api/film/projects/{pid}/entities/")
+        self.assertEqual(entities.status_code, 200)
+        self.assertEqual([e["id"] for e in entities.json()["entities"]], [eid])
+
+        seq_resp = self._post(
+            f"/api/film/projects/{pid}/sequences/",
+            {"name": "Sequence 1", "order": 1, "synopsis": "Opening"},
+        )
+        self.assertEqual(seq_resp.status_code, 201, seq_resp.content)
+        seq_id = seq_resp.json()["sequence"]["id"]
+
+        sequences = self.client.get(f"/api/film/projects/{pid}/sequences/")
+        self.assertEqual(sequences.status_code, 200)
+        self.assertEqual(
+            [s["id"] for s in sequences.json()["sequences"]], [seq_id]
+        )
+
+        shot_resp = self._post(
+            f"/api/film/sequences/{seq_id}/shots/",
+            {"title": "Shot 1", "order": 1, "summary": "Arda enters"},
+        )
+        self.assertEqual(shot_resp.status_code, 201, shot_resp.content)
+        shot = shot_resp.json()["shot"]
+        self.assertEqual(shot["project_id"], pid)
+        self.assertEqual(shot["sequence_id"], seq_id)
+
+        shots = self.client.get(f"/api/film/sequences/{seq_id}/shots/")
+        self.assertEqual(shots.status_code, 200)
+        self.assertEqual([s["id"] for s in shots.json()["shots"]], [shot["id"]])
+
+        self._auth(self.other)
+        self.assertEqual(
+            self.client.get(f"/api/film/projects/{pid}/").status_code, 404
+        )
+        self.assertEqual(
+            self.client.get(f"/api/film/projects/{pid}/entities/").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(f"/api/film/projects/{pid}/sequences/").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(f"/api/film/sequences/{seq_id}/shots/").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(f"/api/film/entities/{eid}/revisions/").status_code,
+            404,
+        )
+        self.assertEqual(
+            self._patch(
+                f"/api/film/entities/{eid}/",
+                {"state_patch": {"appearance": {"cape": True}}},
+            ).status_code,
+            404,
+        )
+
+    def test_entity_patch_preserves_locks_and_records_revision(self):
+        self._auth(self.user)
+        pid = self._create_project()["id"]
+        entity_resp = self._post(
+            f"/api/film/projects/{pid}/entities/",
+            {
+                "canonical_name": "Arda",
+                "kind": "character",
+                "identity_lock": ["face"],
+                "state": {"identity": {"face": "original", "name": "Arda"}},
+            },
+        )
+        eid = entity_resp.json()["entity"]["id"]
+        seq_resp = self._post(
+            f"/api/film/projects/{pid}/sequences/", {"name": "Seq"}
+        )
+        seq_id = seq_resp.json()["sequence"]["id"]
+        shot_resp = self._post(
+            f"/api/film/sequences/{seq_id}/shots/", {"title": "Shot"}
+        )
+        shot_id = shot_resp.json()["shot"]["id"]
+
+        resp = self._patch(
+            f"/api/film/entities/{eid}/",
+            {
+                "state_patch": {
+                    "identity": {"face": "changed"},
+                    "appearance": {"outfit": {"shirt": "blue"}},
+                },
+                "source": "edit",
+                "shot_id": shot_id,
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["entity"]["state"]["identity"]["face"], "original")
+        self.assertEqual(
+            resp.json()["entity"]["state"]["appearance"]["outfit"]["shirt"], "blue"
+        )
+
+        revisions = self.client.get(f"/api/film/entities/{eid}/revisions/")
+        self.assertEqual(revisions.status_code, 200, revisions.content)
+        rows = revisions.json()["revisions"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source"], "edit")
+        self.assertEqual(rows[0]["shot_id"], shot_id)
+        self.assertEqual(rows[0]["patch"].get("identity", {}), {})
+
+        # ``patch`` is accepted as an alias for the plan-style ``state_patch``.
+        alias = self._patch(
+            f"/api/film/entities/{eid}/",
+            {"patch": {"props": {"phone": {"open": True}}}},
+        )
+        self.assertEqual(alias.status_code, 200, alias.content)
+        self.assertTrue(alias.json()["entity"]["state"]["props"]["phone"]["open"])
+
+    def test_entity_patch_rejects_invalid_payload_without_mutation(self):
+        self._auth(self.user)
+        pid = self._create_project()["id"]
+        entity = WorldEntity.objects.create(
+            project=FilmProject.objects.get(id=pid),
+            canonical_name="Arda",
+            state={"identity": {"name": "Arda"}},
+        )
+
+        for payload in (
+            {"state_patch": "make him taller"},
+            {"state_patch": ["appearance"]},
+            {"state_patch": {"identity": "not-an-object"}},
+            {"source": "edit"},
+        ):
+            resp = self._patch(
+                f"/api/film/entities/{entity.id}/", payload
+            )
+            self.assertEqual(resp.status_code, 400, (payload, resp.content))
+
+        malformed = self.client.patch(
+            f"/api/film/entities/{entity.id}/",
+            data="{not-json",
+            content_type="application/json",
+        )
+        self.assertEqual(malformed.status_code, 400, malformed.content)
+
+        entity.refresh_from_db()
+        self.assertEqual(entity.state, {"identity": {"name": "Arda"}})
+        self.assertEqual(WorldEntityStateRevision.objects.count(), 0)
+
+    def test_create_validation_and_foreign_shot_scene(self):
+        self._auth(self.user)
+        pid = self._create_project()["id"]
+
+        missing_title = self._post("/api/film/projects/", {})
+        self.assertEqual(missing_title.status_code, 400, missing_title.content)
+
+        bad_kind = self._post(
+            f"/api/film/projects/{pid}/entities/",
+            {"canonical_name": "Arda", "kind": "not-a-kind"},
+        )
+        self.assertEqual(bad_kind.status_code, 400, bad_kind.content)
+
+        bad_components = self._post(
+            f"/api/film/projects/{pid}/entities/",
+            {"canonical_name": "Arda", "components": "nope"},
+        )
+        self.assertEqual(bad_components.status_code, 400, bad_components.content)
+
+        missing_name = self._post(f"/api/film/projects/{pid}/sequences/", {})
+        self.assertEqual(missing_name.status_code, 400, missing_name.content)
+
+        seq_resp = self._post(
+            f"/api/film/projects/{pid}/sequences/", {"name": "Seq"}
+        )
+        seq_id = seq_resp.json()["sequence"]["id"]
+        foreign_scene = Scene.objects.create(user=self.other, name="Foreign")
+
+        for payload, expected_status in (
+            ({"title": "Bad status", "status": "unknown"}, 400),
+            ({"title": "Bad duration", "duration_sec": -1}, 400),
+            ({"title": "Bad scene", "scene_id": str(foreign_scene.id)}, 404),
+        ):
+            resp = self._post(
+                f"/api/film/sequences/{seq_id}/shots/", payload
+            )
+            self.assertEqual(resp.status_code, expected_status, resp.content)
+        self.assertFalse(FilmShot.objects.filter(sequence_id=seq_id).exists())
+
+        shot_resp = self._post(
+            f"/api/film/sequences/{seq_id}/shots/",
+            {"title": "Defaulted", "scene_id": None},
+        )
+        self.assertEqual(shot_resp.status_code, 201, shot_resp.content)
+        self.assertEqual(shot_resp.json()["shot"]["order"], 1)
+        self.assertIsNone(shot_resp.json()["shot"]["scene_id"])
+
+    def test_entity_patch_rejects_non_string_source_without_mutation(self):
+        self._auth(self.user)
+        pid = self._create_project()["id"]
+        entity_resp = self._post(
+            f"/api/film/projects/{pid}/entities/",
+            {"canonical_name": "Arda", "state": {"appearance": {"hair": "dark"}}},
+        )
+        entity_id = entity_resp.json()["entity"]["id"]
+
+        # Keep unexpected view exceptions as responses so every malformed value
+        # must satisfy the controlled-400 contract.
+        self.client.raise_request_exception = False
+        try:
+            for source in (False, 0, [], {"unexpected": "object"}):
+                with self.subTest(source=source):
+                    resp = self._patch(
+                        f"/api/film/entities/{entity_id}/",
+                        {
+                            "state_patch": {"appearance": {"hair": "white"}},
+                            "source": source,
+                        },
+                    )
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    entity = WorldEntity.objects.get(id=entity_id)
+                    self.assertEqual(entity.state["appearance"]["hair"], "dark")
+                    self.assertFalse(entity.revisions.exists())
+        finally:
+            self.client.raise_request_exception = True
+
+    def test_project_rejects_sequence_from_another_project(self):
+        self._auth(self.user)
+        first_id = self._create_project("First")["id"]
+        second_id = self._create_project("Second")["id"]
+        sequence_resp = self._post(
+            f"/api/film/projects/{second_id}/sequences/", {"name": "Second seq"}
+        )
+        sequence_id = sequence_resp.json()["sequence"]["id"]
+
+        resp = self._patch(
+            f"/api/film/projects/{first_id}/",
+            {"active_sequence_id": sequence_id},
+        )
+
+        self.assertEqual(resp.status_code, 404)
+        first = FilmProject.objects.get(id=first_id)
+        self.assertIsNone(first.active_sequence)
+
+    def test_entity_patch_rejects_shot_from_another_project(self):
+        self._auth(self.user)
+        first_id = self._create_project("First")["id"]
+        second_id = self._create_project("Second")["id"]
+        entity_resp = self._post(
+            f"/api/film/projects/{first_id}/entities/",
+            {"canonical_name": "Arda", "state": {"appearance": {"hair": "dark"}}},
+        )
+        entity_id = entity_resp.json()["entity"]["id"]
+        sequence_resp = self._post(
+            f"/api/film/projects/{second_id}/sequences/", {"name": "Second seq"}
+        )
+        sequence_id = sequence_resp.json()["sequence"]["id"]
+        shot_resp = self._post(
+            f"/api/film/sequences/{sequence_id}/shots/", {"title": "Second shot"}
+        )
+        shot_id = shot_resp.json()["shot"]["id"]
+
+        resp = self._patch(
+            f"/api/film/entities/{entity_id}/",
+            {
+                "state_patch": {"appearance": {"hair": "white"}},
+                "shot_id": shot_id,
+            },
+        )
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        entity = WorldEntity.objects.get(id=entity_id)
+        self.assertEqual(entity.state["appearance"]["hair"], "dark")
+        self.assertFalse(entity.revisions.exists())
+
+    def test_entity_patch_rejects_other_users_shot_as_not_found(self):
+        self._auth(self.user)
+        project_id = self._create_project()["id"]
+        entity_resp = self._post(
+            f"/api/film/projects/{project_id}/entities/",
+            {"canonical_name": "Arda", "state": {"appearance": {"hair": "dark"}}},
+        )
+        entity_id = entity_resp.json()["entity"]["id"]
+        foreign_project = FilmProject.objects.create(user=self.other, title="Foreign")
+        foreign_sequence = FilmSequence.objects.create(
+            project=foreign_project, name="Foreign seq"
+        )
+        foreign_shot = FilmShot.objects.create(
+            project=foreign_project, sequence=foreign_sequence, title="Foreign shot"
+        )
+
+        resp = self._patch(
+            f"/api/film/entities/{entity_id}/",
+            {
+                "state_patch": {"appearance": {"hair": "white"}},
+                "shot_id": str(foreign_shot.id),
+            },
+        )
+
+        self.assertEqual(resp.status_code, 404)
+        entity = WorldEntity.objects.get(id=entity_id)
+        self.assertEqual(entity.state["appearance"]["hair"], "dark")
+        self.assertFalse(entity.revisions.exists())
