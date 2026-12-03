@@ -1248,6 +1248,338 @@ class SceneGenerationJob(models.Model):
         return f"3DJob {str(self.id)[:8]} ({self.provider}/{self.status})"
 
 
+class FilmProject(models.Model):
+    """Film projesi: sequence, shot, canonical world ve asset'leri kapsar."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="film_projects",
+    )
+    title = models.CharField(max_length=200)
+    description = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=24, default="draft", db_index=True)
+    settings = models.JSONField(default=dict, blank=True)
+    active_sequence = models.ForeignKey(
+        "FilmSequence", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "film_projects"
+        ordering = ["-updated_at", "-created_at"]
+        indexes = [
+            models.Index(fields=["user", "-updated_at"]),
+            models.Index(fields=["status", "-updated_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.title} ({str(self.id)[:8]})"
+
+
+class WorldBible(models.Model):
+    """Projenin canonical dunya tanimi: stil, ozet ve sureklilik kurallari."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.OneToOneField(
+        FilmProject, on_delete=models.CASCADE, related_name="world_bible",
+    )
+    summary = models.TextField(blank=True, default="")
+    style_bible = models.JSONField(default=dict, blank=True)
+    continuity_rules = models.JSONField(default=dict, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "film_world_bibles"
+        ordering = ["-updated_at"]
+        indexes = [
+            models.Index(fields=["project", "-updated_at"]),
+        ]
+
+    def __str__(self):
+        return f"WorldBible {self.project_id}"
+
+
+class WorldEntity(models.Model):
+    """Film boyunca yeniden kullanilan canonical varlik (karakter, prop, set...)."""
+
+    KIND_CHOICES = [
+        ("character", "Character"),
+        ("prop", "Prop"),
+        ("vehicle", "Vehicle"),
+        ("set", "Set"),
+        ("sound", "Sound"),
+        ("image", "Image"),
+        ("other", "Other"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(
+        FilmProject, on_delete=models.CASCADE, related_name="world_entities",
+    )
+    entity_class = models.ForeignKey(
+        EntityClass, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="world_entities",
+    )
+    canonical_name = models.CharField(max_length=200)
+    slug = models.SlugField(max_length=220, blank=True, default="")
+    kind = models.CharField(
+        max_length=24, choices=KIND_CHOICES, default="other", db_index=True,
+    )
+    components = models.JSONField(default=dict, blank=True)
+    state = models.JSONField(default=dict, blank=True)
+    identity_lock = models.JSONField(default=list, blank=True)
+    created_from = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "film_world_entities"
+        ordering = ["canonical_name", "-updated_at"]
+        indexes = [
+            models.Index(fields=["project", "-updated_at"]),
+            models.Index(fields=["project", "kind"]),
+        ]
+
+    def __str__(self):
+        return f"{self.canonical_name} ({self.kind})"
+
+
+class WorldAsset(models.Model):
+    """World entity'ye bagli kullanici/AI asset kaydi ve donusum lineage'i."""
+
+    KIND_CHOICES = [
+        ("2d_image", "2D Image"),
+        ("3d_model", "3D Model"),
+        ("audio", "Audio"),
+        ("video", "Video"),
+        ("texture", "Texture"),
+        ("other", "Other"),
+    ]
+    SOURCE_CHOICES = [
+        ("upload", "Upload"),
+        ("generated", "Generated"),
+        ("imported", "Imported"),
+    ]
+    STATUS_CHOICES = [
+        ("pending", "Pending"),
+        ("analyzing", "Analyzing"),
+        ("ready", "Ready"),
+        ("converting", "Converting"),
+        ("failed", "Failed"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(
+        FilmProject, on_delete=models.CASCADE, related_name="world_assets",
+    )
+    world_entity = models.ForeignKey(
+        WorldEntity, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="assets",
+    )
+    scene_asset = models.ForeignKey(
+        SceneAsset, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="world_assets",
+    )
+    name = models.CharField(max_length=255, blank=True, default="")
+    kind = models.CharField(
+        max_length=24, choices=KIND_CHOICES, default="other", db_index=True,
+    )
+    source = models.CharField(
+        max_length=24, choices=SOURCE_CHOICES, default="upload", db_index=True,
+    )
+    status = models.CharField(
+        max_length=24, choices=STATUS_CHOICES, default="pending", db_index=True,
+    )
+    analysis = models.JSONField(default=dict, blank=True)
+    derived_from = models.JSONField(default=list, blank=True)
+    transform_job = models.ForeignKey(
+        SceneGenerationJob, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="world_assets",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "film_world_assets"
+        ordering = ["-updated_at", "-created_at"]
+        indexes = [
+            models.Index(fields=["project", "-updated_at"]),
+            models.Index(fields=["world_entity", "-updated_at"]),
+            models.Index(fields=["project", "kind"]),
+        ]
+
+    def __str__(self):
+        return self.name or f"WorldAsset {str(self.id)[:8]} ({self.kind})"
+
+
+class WorldEntityStateRevision(models.Model):
+    """Canonical world entity durumunun degismez gecmis kaydi."""
+
+    SOURCE_CHOICES = [
+        ("prompt", "Prompt"),
+        ("edit", "Edit"),
+        ("manual", "Manual"),
+        ("system", "System"),
+        ("asset", "Asset"),
+        ("asset_convert", "Asset Convert"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    world_entity = models.ForeignKey(
+        WorldEntity, on_delete=models.CASCADE, related_name="revisions",
+    )
+    scene = models.ForeignKey(
+        Scene, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="world_entity_revisions",
+    )
+    shot = models.ForeignKey(
+        "FilmShot", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="entity_state_revisions",
+    )
+    source = models.CharField(
+        max_length=24, choices=SOURCE_CHOICES, default="system", db_index=True,
+    )
+    patch = models.JSONField(default=dict, blank=True)
+    snapshot = models.JSONField(default=dict, blank=True)
+    actor_user = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="world_entity_revisions",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = "world_entity_state_revisions"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["world_entity", "-created_at"]),
+            models.Index(fields=["shot", "-created_at"]),
+        ]
+
+    def __str__(self):
+        return f"Revision {str(self.id)[:8]} ({self.source})"
+
+
+class FilmSequence(models.Model):
+    """Film icindeki bolum/sira; shot'lari gruplar."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(
+        FilmProject, on_delete=models.CASCADE, related_name="sequences",
+    )
+    name = models.CharField(max_length=200)
+    order = models.IntegerField(default=0)
+    synopsis = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "film_sequences"
+        ordering = ["order", "created_at"]
+        indexes = [
+            models.Index(fields=["project", "order"]),
+            models.Index(fields=["project", "-updated_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.name} [{self.order}]"
+
+
+class FilmShot(models.Model):
+    """Oynatilabilir bir Scene'e bagli film shot'i."""
+
+    STATUS_CHOICES = [
+        ("draft", "Draft"),
+        ("ready", "Ready"),
+        ("rendering", "Rendering"),
+        ("rendered", "Rendered"),
+        ("archived", "Archived"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(
+        FilmProject, on_delete=models.CASCADE, related_name="shots",
+    )
+    sequence = models.ForeignKey(
+        FilmSequence, on_delete=models.CASCADE, related_name="shots",
+    )
+    scene = models.ForeignKey(
+        Scene, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="film_shots",
+    )
+    order = models.IntegerField(default=0)
+    title = models.CharField(max_length=200, blank=True, default="")
+    summary = models.TextField(blank=True, default="")
+    prompt = models.TextField(blank=True, default="")
+    status = models.CharField(
+        max_length=24, choices=STATUS_CHOICES, default="draft", db_index=True,
+    )
+    duration_sec = models.FloatField(default=0.0)
+    continuity_snapshot = models.JSONField(default=dict, blank=True)
+    render_job = models.ForeignKey(
+        SceneGenerationJob, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="film_shots",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "film_shots"
+        ordering = ["order", "created_at"]
+        indexes = [
+            models.Index(fields=["sequence", "order"]),
+            models.Index(fields=["project", "-updated_at"]),
+        ]
+
+    def __str__(self):
+        return self.title or f"Shot {self.order} ({str(self.id)[:8]})"
+
+
+class SceneBinding(models.Model):
+    """SceneNode ile canonical WorldEntity/WorldAsset arasindaki bag."""
+
+    BINDING_TYPE_CHOICES = [
+        ("instance", "Instance"),
+        ("prop", "Prop"),
+        ("audio", "Audio"),
+        ("camera", "Camera"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    scene = models.ForeignKey(
+        Scene, on_delete=models.CASCADE, related_name="film_bindings",
+    )
+    node = models.ForeignKey(
+        SceneNode, on_delete=models.CASCADE, related_name="film_bindings",
+    )
+    world_entity = models.ForeignKey(
+        WorldEntity, on_delete=models.CASCADE, related_name="scene_bindings",
+    )
+    world_asset = models.ForeignKey(
+        WorldAsset, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="scene_bindings",
+    )
+    binding_type = models.CharField(
+        max_length=24, choices=BINDING_TYPE_CHOICES, default="instance",
+        db_index=True,
+    )
+    locked_fields = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "scene_bindings"
+        ordering = ["-updated_at"]
+        indexes = [
+            models.Index(fields=["scene", "node"]),
+            models.Index(fields=["world_entity", "-updated_at"]),
+        ]
+
+    def __str__(self):
+        return f"Binding {str(self.id)[:8]} ({self.binding_type})"
 
 
 def chat_attachment_upload_to(instance, filename):
