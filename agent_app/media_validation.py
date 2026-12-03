@@ -27,6 +27,16 @@ GLB_JSON_CHUNK = 0x4E4F534A
 GLB_BIN_CHUNK = 0x004E4942
 MEDIA_PROBE_TIMEOUT = 8
 
+# Shared scene-asset upload rules.  The Studio scene API and the film asset
+# ingest API both accept exactly these extensions and run the same deep
+# content validation, so an upload cannot bypass the media guard through a
+# different entry point.
+SCENE_ASSET_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+SCENE_ASSET_MODEL_EXTENSIONS = {".glb", ".gltf"}
+SCENE_ASSET_ALLOWED_EXTENSIONS = (
+    SCENE_ASSET_IMAGE_EXTENSIONS | SCENE_ASSET_MODEL_EXTENSIONS
+)
+
 
 class InvalidMediaError(ValueError):
     pass
@@ -103,9 +113,8 @@ def _materialize_upload(upload: UploadedFile, suffix: str) -> str:
 
 
 def sniff_image_format(upload: UploadedFile) -> Optional[str]:
-    head = _read_head(upload, 32)
     try:
-        from PIL import Image, ImageFile, UnidentifiedImageError
+        from PIL import Image, UnidentifiedImageError
 
         pos = None
         try:
@@ -117,26 +126,25 @@ def sniff_image_format(upload: UploadedFile) -> Optional[str]:
                 upload.seek(0)
             except Exception:
                 pass
-            # Full parse+decode; truncated/corrupt images must fail validation.
-            p = ImageFile.Parser()
-            while True:
-                chunk = upload.read(64 * 1024)
-                if not chunk:
-                    break
-                p.feed(chunk)
-            im = p.close()
-            im.verify()
+            # Structure check first.  ``verify()`` is only valid directly
+            # after ``open()``; calling it on a parser-built image raises
+            # "verify must be called directly after open" and would reject
+            # every valid upload.
+            with Image.open(upload) as im:
+                fmt = (im.format or "").upper()
+                im.verify()
 
+            # Full decode; truncated/corrupt images must fail validation.
             try:
                 upload.seek(0)
             except Exception:
                 pass
             with Image.open(upload) as im2:
                 im2.load()
-                fmt = (im2.format or "").upper()
+                decoded_fmt = (im2.format or "").upper()
                 if im2.width <= 0 or im2.height <= 0:
                     return None
-            return fmt or None
+            return decoded_fmt or fmt or None
         finally:
             _restore_pos(upload, pos)
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
@@ -423,6 +431,26 @@ def sniff_bin_safe(upload: UploadedFile) -> bool:
         if ratio > 0.95 and b"\x00" not in sample[:256]:
             return False
     return True
+
+
+def scene_asset_file_type_for_extension(ext: str) -> str:
+    """Map a file extension to the ``SceneAsset.file_type`` bucket."""
+    e = str(ext or "").lower()
+    if e in SCENE_ASSET_MODEL_EXTENSIONS:
+        return "gltf"
+    if e in SCENE_ASSET_IMAGE_EXTENSIONS:
+        return "image"
+    return "other"
+
+
+def world_asset_kind_for_extension(ext: str) -> str:
+    """Map a file extension to the canonical ``WorldAsset.kind`` bucket."""
+    e = str(ext or "").lower()
+    if e in SCENE_ASSET_MODEL_EXTENSIONS:
+        return "3d_model"
+    if e in SCENE_ASSET_IMAGE_EXTENSIONS:
+        return "2d_image"
+    return "other"
 
 
 def validate_uploaded_media(upload: UploadedFile, *, allowed_exts: set[str], kind: str) -> str:

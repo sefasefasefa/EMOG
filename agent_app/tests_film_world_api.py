@@ -1,7 +1,13 @@
 import copy
 import json
+import shutil
+import tempfile
+from io import BytesIO
+from pathlib import Path
+from unittest import mock
 
-from django.test import TestCase, TransactionTestCase
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, TransactionTestCase, override_settings
 
 from agent_app import tokens
 from agent_app.models import (
@@ -9,7 +15,9 @@ from agent_app.models import (
     FilmSequence,
     FilmShot,
     Scene,
+    SceneAsset,
     SceneBinding,
+    SceneGenerationJob,
     SceneNode,
     User,
     WorldAsset,
@@ -879,4 +887,679 @@ class FilmWorldApiTests(TransactionTestCase):
         self.assertEqual(resp.status_code, 404)
         entity = WorldEntity.objects.get(id=entity_id)
         self.assertEqual(entity.state["appearance"]["hair"], "dark")
+        self.assertFalse(entity.revisions.exists())
+
+
+class FilmAssetApiTests(TransactionTestCase):
+    """Task 4: film asset ingest, analysis and 2D->3D conversion endpoints."""
+
+    def setUp(self):
+        self.user = User.objects.create(
+            email="film-asset@example.com", username="film-asset"
+        )
+        self.other = User.objects.create(
+            email="film-asset-other@example.com", username="film-asset-other"
+        )
+        self.client.defaults["HTTP_HOST"] = "testserver"
+        self.media_root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.media_root, ignore_errors=True))
+        media_override = override_settings(MEDIA_ROOT=self.media_root)
+        media_override.enable()
+        self.addCleanup(media_override.disable)
+
+    # -- helpers ---------------------------------------------------------
+    def _auth(self, user=None):
+        self.client.cookies["emog_at"] = tokens.create_access_token(
+            user or self.user
+        )
+
+    def _post(self, path, payload):
+        return self.client.post(
+            path, data=json.dumps(payload), content_type="application/json"
+        )
+
+    def _project(self, user=None, title="Film"):
+        return FilmProject.objects.create(user=user or self.user, title=title)
+
+    @staticmethod
+    def _png_bytes():
+        from PIL import Image
+
+        buffer = BytesIO()
+        Image.new("RGB", (2, 2), (12, 34, 56)).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    @staticmethod
+    def _valid_glb_bytes():
+        import struct
+
+        json_chunk = json.dumps(
+            {
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": 8}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": 8}
+                ],
+            }
+        ).encode("utf-8")
+        while len(json_chunk) % 4:
+            json_chunk += b" "
+        bin_chunk = b"\x00" * 8
+        total = 12 + 8 + len(json_chunk) + 8 + len(bin_chunk)
+        buf = b"glTF" + struct.pack("<II", 2, total)
+        buf += struct.pack("<II", len(json_chunk), 0x4E4F534A) + json_chunk
+        buf += struct.pack("<II", len(bin_chunk), 0x004E4942) + bin_chunk
+        return buf
+
+    def _upload(self, project, *, filename="ref.png", content=None, kind=None,
+                entity=None, name=None):
+        data = {
+            "file": SimpleUploadedFile(
+                filename,
+                self._png_bytes() if content is None else content,
+                content_type="image/png",
+            )
+        }
+        if kind is not None:
+            data["kind"] = kind
+        if entity is not None:
+            data["entity_id"] = str(entity.id)
+        if name is not None:
+            data["name"] = name
+        return self.client.post(
+            f"/api/film/projects/{project.id}/assets/", data=data
+        )
+
+    def _uploaded_asset(self, project, **kwargs):
+        resp = self._upload(project, **kwargs)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["asset"]
+
+    @staticmethod
+    def _fake_meshy(job, conf):
+        """Stand-in for the external Meshy provider hook (no network)."""
+        from django.core.files.base import ContentFile
+
+        from agent_app.models import SceneAsset as _SceneAsset
+
+        asset = _SceneAsset.objects.create(
+            user=job.user,
+            scene=job.scene,
+            name="converted.glb",
+            file_type="gltf",
+            metadata={"provider": "meshy", "mock": True},
+        )
+        asset.file.save("converted.glb", ContentFile(b"mock-glb"), save=True)
+        job.output_asset = asset
+        job.status = "completed"
+        job.progress = 100
+        job.result = {
+            **(job.result or {}),
+            "provider": "meshy",
+            "asset_id": str(asset.id),
+        }
+
+    # -- upload ----------------------------------------------------------
+    def test_upload_2d_asset_creates_scene_and_world_asset(self):
+        self._auth()
+        project = self._project()
+
+        resp = self._upload(project, kind="2d_image")
+
+        self.assertEqual(resp.status_code, 201, resp.content)
+        body = resp.json()
+        self.assertTrue(body["ok"])
+        asset = body["asset"]
+        self.assertEqual(asset["kind"], "2d_image")
+        self.assertEqual(asset["source"], "upload")
+        self.assertEqual(asset["status"], "pending")
+        self.assertEqual(asset["analysis"], {})
+        self.assertEqual(asset["derived_from"], [])
+        self.assertIsNone(asset["transform_job_id"])
+        self.assertEqual(asset["project_id"], str(project.id))
+        self.assertIsNone(asset["world_entity_id"])
+
+        world_asset = WorldAsset.objects.get(id=asset["id"])
+        self.assertIsNotNone(world_asset.scene_asset_id)
+        scene_asset = SceneAsset.objects.get(id=world_asset.scene_asset_id)
+        self.assertEqual(scene_asset.user_id, self.user.id)
+        self.assertEqual(scene_asset.file_type, "image")
+        self.assertTrue(scene_asset.file.name)
+
+        library = Scene.objects.get(id=scene_asset.scene_id)
+        self.assertEqual(library.user_id, self.user.id)
+        self.assertTrue((library.meta or {}).get("internal"))
+        self.assertGreater(scene_asset.file.size, 0)
+        self.assertTrue(Path(scene_asset.file.path).exists())
+
+    def test_upload_3d_model_asset_creates_3d_model_world_asset(self):
+        self._auth()
+        project = self._project()
+
+        resp = self.client.post(
+            f"/api/film/projects/{project.id}/assets/",
+            data={
+                "file": SimpleUploadedFile(
+                    "model.glb",
+                    self._valid_glb_bytes(),
+                    content_type="model/gltf-binary",
+                ),
+                "kind": "3d_model",
+            },
+        )
+
+        self.assertEqual(resp.status_code, 201, resp.content)
+        asset = resp.json()["asset"]
+        self.assertEqual(asset["kind"], "3d_model")
+        self.assertEqual(asset["source"], "upload")
+        self.assertEqual(asset["status"], "pending")
+        scene_asset = SceneAsset.objects.get(id=asset["scene_asset_id"])
+        self.assertEqual(scene_asset.file_type, "gltf")
+        self.assertEqual(scene_asset.user_id, self.user.id)
+        self.assertGreater(scene_asset.file.size, 0)
+
+    def test_upload_reuses_single_owned_library_scene(self):
+        self._auth()
+        project = self._project()
+
+        first = self._uploaded_asset(project)
+        second = self._uploaded_asset(project, filename="second.png")
+
+        self.assertEqual(Scene.objects.filter(user=self.user).count(), 1)
+        self.assertEqual(
+            WorldAsset.objects.get(id=first["id"]).scene_asset.scene_id,
+            WorldAsset.objects.get(id=second["id"]).scene_asset.scene_id,
+        )
+
+    def test_upload_rejects_invalid_files_without_mutation(self):
+        self._auth()
+        project = self._project()
+
+        cases = (
+            ("bad.png", b"not a png", "image/png"),
+            ("evil.py", b"print(1)", "text/x-python"),
+            ("bad.glb", b"not glb", "model/gltf-binary"),
+            ("buffer.bin", b"\x00" * 32, "application/octet-stream"),
+        )
+        for filename, content, content_type in cases:
+            with self.subTest(filename=filename):
+                resp = self.client.post(
+                    f"/api/film/projects/{project.id}/assets/",
+                    data={
+                        "file": SimpleUploadedFile(
+                            filename, content, content_type=content_type
+                        )
+                    },
+                )
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertFalse(resp.json().get("ok"))
+
+        self.assertEqual(SceneAsset.objects.count(), 0)
+        self.assertEqual(WorldAsset.objects.count(), 0)
+        self.assertEqual(Scene.objects.count(), 0)
+        self.assertEqual(SceneGenerationJob.objects.count(), 0)
+
+    def test_upload_rejects_kind_mismatch_without_mutation(self):
+        self._auth()
+        project = self._project()
+
+        resp = self._upload(project, kind="3d_model")
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(SceneAsset.objects.count(), 0)
+        self.assertEqual(WorldAsset.objects.count(), 0)
+
+    def test_upload_binds_entity_from_same_project(self):
+        self._auth()
+        project = self._project()
+        entity = WorldEntity.objects.create(
+            project=project, canonical_name="Arda", kind="character"
+        )
+
+        resp = self._upload(project, kind="2d_image", entity=entity)
+
+        self.assertEqual(resp.status_code, 201, resp.content)
+        asset = resp.json()["asset"]
+        self.assertEqual(asset["world_entity_id"], str(entity.id))
+        stored = WorldAsset.objects.get(id=asset["id"])
+        self.assertEqual(stored.world_entity_id, entity.id)
+
+    def test_upload_rejects_foreign_and_cross_project_entities(self):
+        self._auth()
+        project = self._project()
+        foreign_project = self._project(user=self.other, title="Foreign")
+        cross_project = self._project(title="Other")
+
+        foreign_entity = WorldEntity.objects.create(
+            project=foreign_project, canonical_name="Foreign", kind="character"
+        )
+        cross_project_entity = WorldEntity.objects.create(
+            project=cross_project, canonical_name="Cross", kind="prop"
+        )
+
+        for entity in (foreign_entity, cross_project_entity):
+            with self.subTest(entity=str(entity.id)):
+                resp = self._upload(project, entity=entity)
+                self.assertEqual(resp.status_code, 404, resp.content)
+
+        self.assertEqual(SceneAsset.objects.count(), 0)
+        self.assertEqual(WorldAsset.objects.count(), 0)
+
+    def test_upload_requires_auth_and_owner(self):
+        project = self._project()
+        foreign_project = self._project(user=self.other, title="Foreign")
+
+        unauth = self.client.post(
+            f"/api/film/projects/{project.id}/assets/",
+            data={"file": SimpleUploadedFile("ref.png", self._png_bytes(),
+                                            content_type="image/png")},
+        )
+        self.assertEqual(unauth.status_code, 401)
+
+        self._auth()
+        resp = self.client.post(
+            f"/api/film/projects/{foreign_project.id}/assets/",
+            data={"file": SimpleUploadedFile("ref.png", self._png_bytes(),
+                                            content_type="image/png")},
+        )
+        self.assertEqual(resp.status_code, 404, resp.content)
+        self.assertEqual(SceneAsset.objects.count(), 0)
+
+    # -- analyze ---------------------------------------------------------
+    def test_analyze_stores_structured_metadata(self):
+        self._auth()
+        project = self._project()
+        asset = self._uploaded_asset(project, kind="2d_image")
+
+        resp = self._post(
+            f"/api/film/assets/{asset['id']}/analyze/",
+            {
+                "analysis": {
+                    "description": "kirmizi telefon referansi",
+                    "tags": ["prop", "phone"],
+                    "confidence": 0.8,
+                }
+            },
+        )
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        body = resp.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["asset"]["status"], "ready")
+        analysis = body["asset"]["analysis"]
+        self.assertEqual(analysis["description"], "kirmizi telefon referansi")
+        self.assertEqual(analysis["tags"], ["prop", "phone"])
+        self.assertAlmostEqual(analysis["confidence"], 0.8)
+        self.assertEqual(analysis["detected_kind"], "2d_image")
+
+        stored = WorldAsset.objects.get(id=asset["id"])
+        self.assertEqual(stored.status, "ready")
+        self.assertEqual(stored.analysis["tags"], ["prop", "phone"])
+
+    def test_analyze_without_payload_stores_local_analysis(self):
+        self._auth()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+
+        resp = self._post(f"/api/film/assets/{asset['id']}/analyze/", {})
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        analysis = resp.json()["asset"]["analysis"]
+        self.assertEqual(analysis["detected_kind"], "2d_image")
+        self.assertEqual(analysis["file_type"], "image")
+        self.assertEqual(WorldAsset.objects.get(id=asset["id"]).status, "ready")
+
+    def test_analyze_rejects_malformed_payloads_without_mutation(self):
+        self._auth()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+        baseline = self._post(
+            f"/api/film/assets/{asset['id']}/analyze/",
+            {"analysis": {"description": "baseline"}},
+        )
+        self.assertEqual(baseline.status_code, 200, baseline.content)
+
+        malformed = (
+            {"analysis": "not-an-object"},
+            {"analysis": {"tags": "prop"}},
+            {"analysis": {"tags": [1, 2]}},
+            {"analysis": {"confidence": "high"}},
+            {"analysis": {"confidence": 5}},
+            {"analysis": {"description": 5}},
+            {"analysis": {"detected_kind": "not-a-kind"}},
+            {"analysis": {"dimensions": {"width": "wide"}}},
+            {"analysis": {"suggestions": []}},
+        )
+        for payload in malformed:
+            with self.subTest(payload=payload):
+                resp = self._post(
+                    f"/api/film/assets/{asset['id']}/analyze/", payload
+                )
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertFalse(resp.json().get("ok"))
+
+        broken = self.client.post(
+            f"/api/film/assets/{asset['id']}/analyze/",
+            data="{not-json",
+            content_type="application/json",
+        )
+        self.assertEqual(broken.status_code, 400, broken.content)
+
+        stored = WorldAsset.objects.get(id=asset["id"])
+        self.assertEqual(stored.analysis["description"], "baseline")
+        self.assertEqual(stored.status, "ready")
+        self.assertFalse(
+            WorldEntityStateRevision.objects.filter(
+                world_entity__project=project
+            ).exists()
+        )
+
+    def test_analyze_requires_auth_and_owner(self):
+        self._auth()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+
+        self.client.cookies["emog_at"] = tokens.create_access_token(self.other)
+        resp = self._post(f"/api/film/assets/{asset['id']}/analyze/", {})
+        self.assertEqual(resp.status_code, 404, resp.content)
+
+        self.client.cookies.pop("emog_at")
+        unauth = self._post(f"/api/film/assets/{asset['id']}/analyze/", {})
+        self.assertEqual(unauth.status_code, 401)
+        self.assertEqual(WorldAsset.objects.get(id=asset["id"]).analysis, {})
+
+    # -- convert ---------------------------------------------------------
+    def test_convert_without_provider_returns_failed_not_configured_job(self):
+        self._auth()
+        project = self._project()
+        entity = WorldEntity.objects.create(
+            project=project,
+            canonical_name="Arda",
+            kind="character",
+            identity_lock=["face"],
+            state={"identity": {"face": "original"}},
+        )
+        asset = self._uploaded_asset(project, entity=entity)
+
+        resp = self._post(
+            f"/api/film/assets/{asset['id']}/convert/", {"target": "3d_model"}
+        )
+
+        self.assertEqual(resp.status_code, 202, resp.content)
+        job = resp.json()["job"]
+        self.assertEqual(job["status"], "failed")
+        self.assertTrue(job["error"])
+        self.assertIn("not configured", job["error"].lower())
+        self.assertTrue(job["result"].get("not_configured"))
+        self.assertIsNone(job["output_asset_id"])
+
+        # No fake 3D output and no derived asset.
+        self.assertEqual(WorldAsset.objects.count(), 1)
+        self.assertFalse(SceneAsset.objects.filter(file_type="gltf").exists())
+        source = WorldAsset.objects.get(id=asset["id"])
+        self.assertEqual(source.status, "failed")
+        self.assertEqual(str(source.transform_job_id), job["id"])
+        self.assertIn("conversion", source.analysis)
+        self.assertTrue(source.analysis["conversion"].get("not_configured"))
+
+        entity.refresh_from_db()
+        self.assertNotIn("model", entity.state)
+        self.assertFalse(entity.revisions.exists())
+
+    def test_convert_with_unconfigured_provider_fails_explicitly(self):
+        self._auth()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+
+        resp = self._post(
+            f"/api/film/assets/{asset['id']}/convert/",
+            {"target": "3d_model", "provider": "meshy"},
+        )
+
+        self.assertEqual(resp.status_code, 202, resp.content)
+        job = resp.json()["job"]
+        self.assertEqual(job["status"], "failed")
+        self.assertTrue(job["result"].get("not_configured"))
+        self.assertIn("not configured", job["error"].lower())
+        self.assertIsNone(job["output_asset_id"])
+        self.assertEqual(WorldAsset.objects.count(), 1)
+
+    def test_convert_completed_creates_derived_asset_and_updates_entity(self):
+        self._auth()
+        project = self._project()
+        entity = WorldEntity.objects.create(
+            project=project,
+            canonical_name="Arda",
+            kind="character",
+            identity_lock=["face"],
+            state={"identity": {"face": "original"}},
+        )
+        asset = self._uploaded_asset(project, entity=entity)
+
+        provider_settings = override_settings(
+            SCENE_GENERATION={"providers": {"meshy": {"api_key": "test-key"}}}
+        )
+        provider_settings.enable()
+        self.addCleanup(provider_settings.disable)
+        with mock.patch(
+            "agent_app.scene_generation._run_meshy",
+            side_effect=self._fake_meshy,
+        ):
+            resp = self._post(
+                f"/api/film/assets/{asset['id']}/convert/",
+                {
+                    "target": "3d_model",
+                    "provider": "meshy",
+                    "mode": "image_to_3d",
+                    "background": False,
+                },
+            )
+
+        self.assertEqual(resp.status_code, 202, resp.content)
+        job = resp.json()["job"]
+        self.assertEqual(job["status"], "completed")
+        self.assertTrue(job["output_asset_id"])
+
+        derived = WorldAsset.objects.exclude(id=asset["id"]).get()
+        self.assertEqual(derived.kind, "3d_model")
+        self.assertEqual(derived.source, "generated")
+        self.assertEqual(derived.status, "ready")
+        self.assertEqual(derived.project_id, project.id)
+        self.assertEqual(derived.world_entity_id, entity.id)
+        self.assertEqual(str(derived.scene_asset_id), job["output_asset_id"])
+        self.assertEqual(len(derived.derived_from), 1)
+        self.assertEqual(derived.derived_from[0]["asset_id"], asset["id"])
+        self.assertEqual(derived.derived_from[0]["kind"], "2d_image")
+
+        source = WorldAsset.objects.get(id=asset["id"])
+        self.assertEqual(source.status, "ready")
+        self.assertEqual(str(source.transform_job_id), job["id"])
+        self.assertEqual(
+            source.analysis["conversion"]["derived_asset_id"], str(derived.id)
+        )
+
+        entity.refresh_from_db()
+        self.assertEqual(
+            entity.state["model"]["primary_asset_id"], str(derived.id)
+        )
+        self.assertEqual(entity.state["identity"]["face"], "original")
+        revisions = list(entity.revisions.all())
+        self.assertEqual(len(revisions), 1)
+        self.assertEqual(revisions[0].source, "asset_convert")
+
+    def test_convert_rejects_invalid_payloads_without_creating_job(self):
+        self._auth()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+
+        for payload in (
+            {"target": "texture"},
+            {"target": "3d_model", "provider": "bogus"},
+            {"target": "3d_model", "provider": "procedural"},
+            {"target": "3d_model", "mode": "text_to_3d"},
+            {"target": 5},
+        ):
+            with self.subTest(payload=payload):
+                resp = self._post(
+                    f"/api/film/assets/{asset['id']}/convert/", payload
+                )
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertFalse(resp.json().get("ok"))
+
+        self.assertEqual(SceneGenerationJob.objects.count(), 0)
+        self.assertEqual(WorldAsset.objects.count(), 1)
+        self.assertEqual(
+            WorldAsset.objects.get(id=asset["id"]).status, "pending"
+        )
+
+    def test_convert_job_can_be_deferred_and_run_from_studio_endpoint(self):
+        self._auth()
+        project = self._project()
+        entity = WorldEntity.objects.create(
+            project=project, canonical_name="Arda", kind="character"
+        )
+        asset = self._uploaded_asset(project, entity=entity)
+
+        provider_settings = override_settings(
+            SCENE_GENERATION={"providers": {"meshy": {"api_key": "test-key"}}}
+        )
+        provider_settings.enable()
+        self.addCleanup(provider_settings.disable)
+
+        queued = self._post(
+            f"/api/film/assets/{asset['id']}/convert/",
+            {
+                "target": "3d_model",
+                "provider": "meshy",
+                "mode": "image_to_3d",
+                "run": False,
+            },
+        )
+        self.assertEqual(queued.status_code, 202, queued.content)
+        job_id = queued.json()["job"]["id"]
+        self.assertEqual(queued.json()["job"]["status"], "pending")
+        self.assertEqual(
+            WorldAsset.objects.get(id=asset["id"]).status, "converting"
+        )
+
+        with mock.patch(
+            "agent_app.scene_generation._run_meshy",
+            side_effect=self._fake_meshy,
+        ):
+            run = self._post(f"/api/3d-jobs/{job_id}/run/", {})
+        self.assertEqual(run.status_code, 200, run.content)
+        self.assertEqual(run.json()["job"]["status"], "completed")
+
+        derived = WorldAsset.objects.exclude(id=asset["id"]).get()
+        self.assertEqual(derived.kind, "3d_model")
+        self.assertEqual(derived.derived_from[0]["asset_id"], asset["id"])
+        entity.refresh_from_db()
+        self.assertEqual(
+            entity.state["model"]["primary_asset_id"], str(derived.id)
+        )
+        self.assertEqual(entity.revisions.count(), 1)
+        self.assertEqual(entity.revisions.first().source, "asset_convert")
+
+        # Re-running the same job must not duplicate the derived asset.
+        with mock.patch(
+            "agent_app.scene_generation._run_meshy",
+            side_effect=self._fake_meshy,
+        ):
+            again = self._post(f"/api/3d-jobs/{job_id}/run/", {})
+        self.assertEqual(again.status_code, 200, again.content)
+        self.assertEqual(WorldAsset.objects.count(), 2)
+        self.assertEqual(entity.revisions.count(), 1)
+
+    def test_convert_ignores_client_supplied_input_path(self):
+        self._auth()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+
+        resp = self._post(
+            f"/api/film/assets/{asset['id']}/convert/",
+            {
+                "target": "3d_model",
+                "input_path": "http://127.0.0.1/secret.png",
+            },
+        )
+
+        self.assertEqual(resp.status_code, 202, resp.content)
+        job = resp.json()["job"]
+        self.assertNotIn("127.0.0.1", job["input_path"])
+        self.assertTrue(job["input_path"].startswith("http://testserver/media/"))
+
+    def test_convert_requires_auth_and_owner(self):
+        self._auth()
+        project = self._project()
+        asset = self._uploaded_asset(project)
+
+        self.client.cookies["emog_at"] = tokens.create_access_token(self.other)
+        resp = self._post(
+            f"/api/film/assets/{asset['id']}/convert/", {"target": "3d_model"}
+        )
+        self.assertEqual(resp.status_code, 404, resp.content)
+
+        self.client.cookies.pop("emog_at")
+        unauth = self._post(
+            f"/api/film/assets/{asset['id']}/convert/", {"target": "3d_model"}
+        )
+        self.assertEqual(unauth.status_code, 401)
+        self.assertEqual(SceneGenerationJob.objects.count(), 0)
+
+
+class FilmAssetConversionGuardTests(TestCase):
+    """The procedural provider must never fake an image->3D conversion."""
+
+    def test_procedural_image_to_3d_job_fails_explicitly(self):
+        from agent_app import scene_generation
+        from agent_app.models import SceneGenerationJob as _Job
+
+        user = User.objects.create(email="guard@example.com", username="guard")
+        job = _Job.objects.create(
+            user=user,
+            provider="procedural",
+            mode="image_to_3d",
+            prompt="convert",
+        )
+
+        result = scene_generation.run_generation_job(str(job.id), background=False)
+
+        result.refresh_from_db()
+        self.assertEqual(result.status, "failed")
+        self.assertTrue(result.error)
+        self.assertIsNone(result.output_asset_id)
+        self.assertEqual(SceneAsset.objects.count(), 0)
+
+    def test_conversion_job_cannot_write_into_another_users_world(self):
+        from agent_app import scene_generation
+        from agent_app.models import SceneGenerationJob as _Job
+
+        owner = User.objects.create(email="owner@example.com", username="owner")
+        attacker = User.objects.create(
+            email="attacker@example.com", username="attacker"
+        )
+        project = FilmProject.objects.create(user=owner, title="Owned")
+        entity = WorldEntity.objects.create(
+            project=project, canonical_name="Arda", kind="character"
+        )
+        source = WorldAsset.objects.create(
+            project=project,
+            world_entity=entity,
+            kind="2d_image",
+            name="ref.png",
+        )
+        job = _Job.objects.create(
+            user=attacker,
+            provider="procedural",
+            mode="image_to_3d",
+            parameters={"world_asset_id": str(source.id)},
+        )
+
+        scene_generation.run_generation_job(str(job.id), background=False)
+
+        source.refresh_from_db()
+        entity.refresh_from_db()
+        self.assertEqual(WorldAsset.objects.count(), 1)
+        self.assertIsNone(source.transform_job_id)
+        self.assertNotIn("model", entity.state)
         self.assertFalse(entity.revisions.exists())

@@ -226,6 +226,9 @@ urlpatterns = [
     path('api/film/entities/<str:entity_id>/revisions/', film_views.film_entity_revisions_api, name='film_entity_revisions_api'),
     path('api/film/projects/<str:project_id>/sequences/', film_views.film_sequences_api, name='film_sequences_api'),
     path('api/film/sequences/<str:sequence_id>/shots/', film_views.film_shots_api, name='film_shots_api'),
+    path('api/film/projects/<str:project_id>/assets/', film_views.film_project_assets_api, name='film_project_assets_api'),
+    path('api/film/assets/<str:asset_id>/analyze/', film_views.film_asset_analyze_api, name='film_asset_analyze_api'),
+    path('api/film/assets/<str:asset_id>/convert/', film_views.film_asset_convert_api, name='film_asset_convert_api'),
 
     # WhatsApp Page
     path('whatsapp/', whatsapp_page, name='whatsapp_page'),

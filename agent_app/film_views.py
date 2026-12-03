@@ -7,24 +7,49 @@ are preserved.  Free-form model prose is never written to world state here.
 """
 
 import json
+import logging
 import math
+import os
 from uuid import UUID
 
+from django.conf import settings
 from django.db.models import Max
 from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_http_methods
 
+from . import scene_generation
 from .film_world import apply_world_entity_patch, ensure_world_entity
+from .media_validation import (
+    InvalidMediaError,
+    SCENE_ASSET_ALLOWED_EXTENSIONS,
+    scene_asset_file_type_for_extension,
+    validate_uploaded_media,
+    world_asset_kind_for_extension,
+)
 from .models import (
     FilmProject,
     FilmSequence,
     FilmShot,
     Scene,
+    SceneAsset,
+    WorldAsset,
     WorldEntity,
     WorldEntityStateRevision,
 )
 from .permissions import current_user
+
+logger = logging.getLogger(__name__)
+
+# Internal scene that stores the uploaded film assets.  It is owned by the
+# uploading user and reused for every upload of that user.
+FILM_LIBRARY_SCENE_PURPOSE = "film_asset_library"
+FILM_LIBRARY_SCENE_NAME = "Film Asset Library"
+
+# Structured analysis metadata limits.
+ANALYSIS_TEXT_LIMIT = 2000
+ANALYSIS_TAG_LIMIT = 120
+PROMPT_TEXT_LIMIT = 2000
 
 
 def _json_error(message, status=400, **extra):
@@ -97,6 +122,36 @@ def _shot_for_user(shot_id, user):
         id=_uuid_or_404(shot_id, "Invalid shot id"),
         project__user=user,
     )
+
+
+def _world_asset_for_user(asset_id, user):
+    return get_object_or_404(
+        WorldAsset.objects.select_related("project", "world_entity", "scene_asset"),
+        id=_uuid_or_404(asset_id, "Invalid asset id"),
+        project__user=user,
+    )
+
+
+def _film_library_scene(user):
+    """Return (or create) the user's internal film asset library scene."""
+    scene = (
+        Scene.objects.filter(
+            user=user, meta__purpose=FILM_LIBRARY_SCENE_PURPOSE
+        )
+        .order_by("created_at", "id")
+        .first()
+    )
+    if scene is None:
+        scene = Scene.objects.create(
+            user=user,
+            name=FILM_LIBRARY_SCENE_NAME,
+            description=(
+                "Film projelerine yuklenen asset'ler icin ic library sahnesi."
+            ),
+            settings={},
+            meta={"purpose": FILM_LIBRARY_SCENE_PURPOSE, "internal": True},
+        )
+    return scene
 
 
 def _scene_for_user(scene_id, user):
@@ -191,6 +246,51 @@ def _serialize_revision(revision):
             str(revision.actor_user_id) if revision.actor_user_id else None
         ),
         "created_at": _iso(revision.created_at),
+    }
+
+
+def _serialize_scene_asset(asset, request=None):
+    url = ""
+    try:
+        if asset.file:
+            url = asset.file.url
+            if request is not None:
+                url = request.build_absolute_uri(url)
+    except Exception:
+        url = ""
+    return {
+        "id": str(asset.id),
+        "scene_id": str(asset.scene_id) if asset.scene_id else None,
+        "name": asset.name or "",
+        "file_type": asset.file_type,
+        "url": url,
+        "metadata": asset.metadata or {},
+        "created_at": _iso(asset.created_at),
+        "updated_at": _iso(asset.updated_at),
+    }
+
+
+def _serialize_world_asset(asset):
+    return {
+        "id": str(asset.id),
+        "project_id": str(asset.project_id),
+        "world_entity_id": (
+            str(asset.world_entity_id) if asset.world_entity_id else None
+        ),
+        "scene_asset_id": (
+            str(asset.scene_asset_id) if asset.scene_asset_id else None
+        ),
+        "name": asset.name or "",
+        "kind": asset.kind,
+        "source": asset.source,
+        "status": asset.status,
+        "analysis": asset.analysis or {},
+        "derived_from": asset.derived_from or [],
+        "transform_job_id": (
+            str(asset.transform_job_id) if asset.transform_job_id else None
+        ),
+        "created_at": _iso(asset.created_at),
+        "updated_at": _iso(asset.updated_at),
     }
 
 
@@ -664,4 +764,379 @@ def film_shots_api(request, sequence_id):
     )
     return JsonResponse(
         {"ok": True, "shot": _serialize_shot(shot)}, status=201
+    )
+
+
+def _as_bool(value, default=True):
+    """Parse a permissive boolean flag from a JSON/multipart payload."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def _validate_analysis_payload(payload):
+    """Validate structured analysis metadata.
+
+    Raises ``ValueError`` for malformed payloads so the caller can answer with
+    a controlled 400 before anything is written.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("analysis must be a JSON object")
+
+    clean = {}
+    for key, value in payload.items():
+        if not isinstance(key, str):
+            raise ValueError("analysis keys must be strings")
+        clean[key] = value
+
+    description = clean.get("description")
+    if description is not None:
+        if not isinstance(description, str):
+            raise ValueError("analysis.description must be a string")
+        clean["description"] = description[:ANALYSIS_TEXT_LIMIT]
+
+    tags = clean.get("tags")
+    if tags is not None:
+        if not isinstance(tags, (list, tuple)):
+            raise ValueError("analysis.tags must be a list of strings")
+        for tag in tags:
+            if not isinstance(tag, str):
+                raise ValueError("analysis.tags must be a list of strings")
+        clean["tags"] = [tag[:ANALYSIS_TAG_LIMIT] for tag in tags]
+
+    confidence = clean.get("confidence")
+    if confidence is not None:
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            raise ValueError("analysis.confidence must be a number between 0 and 1")
+        if not (0.0 <= float(confidence) <= 1.0):
+            raise ValueError("analysis.confidence must be between 0 and 1")
+        clean["confidence"] = float(confidence)
+
+    detected_kind = clean.get("detected_kind")
+    if detected_kind is not None:
+        allowed = {choice[0] for choice in WorldAsset.KIND_CHOICES}
+        if not isinstance(detected_kind, str) or detected_kind not in allowed:
+            raise ValueError("analysis.detected_kind must be a supported asset kind")
+
+    dimensions = clean.get("dimensions")
+    if dimensions is not None:
+        if not isinstance(dimensions, dict):
+            raise ValueError("analysis.dimensions must be a JSON object")
+        for axis in ("width", "height"):
+            value = dimensions.get(axis)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(
+                    "analysis.dimensions values must be positive integers"
+                )
+
+    suggestions = clean.get("suggestions")
+    if suggestions is not None and not isinstance(suggestions, dict):
+        raise ValueError("analysis.suggestions must be a JSON object")
+
+    return clean
+
+
+@require_http_methods(["POST"])
+def film_project_assets_api(request, project_id):
+    """Ingest an uploaded 2D/3D asset into a project library."""
+    user, err = _require_user(request)
+    if err:
+        return err
+    project = _project_for_user(project_id, user)
+
+    upload = request.FILES.get("file") or request.FILES.get("asset")
+    if not upload:
+        return _json_error(
+            "Dosya gerekli (file)", status=400, code="missing_file"
+        )
+
+    raw_name = request.POST.get("name")
+    if raw_name in (None, ""):
+        name = os.path.basename(upload.name or "") or "asset"
+    elif not isinstance(raw_name, str):
+        return _json_error(
+            "name must be a string", status=400, code="invalid_asset"
+        )
+    else:
+        name = raw_name.strip() or (os.path.basename(upload.name or "") or "asset")
+    name = name[:255]
+
+    ext = os.path.splitext(upload.name or "")[1].lower()
+    if ext == ".bin":
+        return _json_error(
+            "Ayrı .bin buffer yükleme desteklenmiyor; GLB veya gömülü buffer "
+            "içeren glTF kullanın.",
+            status=400,
+            code="unsupported_file_type",
+        )
+    if ext not in SCENE_ASSET_ALLOWED_EXTENSIONS:
+        return _json_error(
+            f"Desteklenmeyen dosya türü: {ext}",
+            status=400,
+            code="unsupported_file_type",
+        )
+
+    max_bytes = int(getattr(settings, "SCENE_ASSET_MAX_BYTES", 50 * 1024 * 1024))
+    if upload.size and upload.size > max_bytes:
+        return _json_error(
+            f"Dosya çok büyük (max {max_bytes} bayt)",
+            status=413,
+            code="file_too_large",
+        )
+
+    try:
+        validate_uploaded_media(
+            upload,
+            allowed_exts=SCENE_ASSET_ALLOWED_EXTENSIONS,
+            kind="scene",
+        )
+    except InvalidMediaError as exc:
+        return _json_error(str(exc), status=400, code="invalid_file_content")
+
+    detected_kind = world_asset_kind_for_extension(ext)
+    requested_kind = request.POST.get("kind")
+    if requested_kind not in (None, ""):
+        if (
+            not isinstance(requested_kind, str)
+            or requested_kind.strip().lower() != detected_kind
+        ):
+            return _json_error(
+                f"Unsupported asset kind for '{ext}': {requested_kind!r}",
+                status=400,
+                code="invalid_asset_kind",
+            )
+
+    entity = None
+    entity_id = request.POST.get("entity_id")
+    if entity_id not in (None, ""):
+        entity = get_object_or_404(
+            WorldEntity,
+            id=_uuid_or_404(entity_id, "Invalid entity id"),
+            project=project,
+        )
+
+    library = _film_library_scene(user)
+    scene_asset = SceneAsset.objects.create(
+        user=user,
+        scene=library,
+        name=name,
+        file=upload,
+        file_type=scene_asset_file_type_for_extension(ext),
+        metadata={
+            "original_name": upload.name or "",
+            "size": int(upload.size or 0),
+            "content_type": getattr(upload, "content_type", "") or "",
+            "source": "film_upload",
+        },
+    )
+    world_asset = WorldAsset.objects.create(
+        project=project,
+        world_entity=entity,
+        scene_asset=scene_asset,
+        name=name,
+        kind=detected_kind,
+        source="upload",
+        status="pending",
+        analysis={},
+        derived_from=[],
+    )
+    return JsonResponse(
+        {
+            "ok": True,
+            "asset": _serialize_world_asset(world_asset),
+            "scene_asset": _serialize_scene_asset(scene_asset, request),
+        },
+        status=201,
+    )
+
+
+@require_http_methods(["POST"])
+def film_asset_analyze_api(request, asset_id):
+    """Store structured analysis metadata for an ingested asset."""
+    user, err = _require_user(request)
+    if err:
+        return err
+    asset = _world_asset_for_user(asset_id, user)
+
+    data, err = _read_json(request)
+    if err:
+        return err
+
+    payload = data.get("analysis") if "analysis" in data else data
+    try:
+        clean = _validate_analysis_payload(payload)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400, code="invalid_analysis")
+
+    analysis = {
+        "detected_kind": asset.kind,
+        "source": "local",
+    }
+    scene_asset = asset.scene_asset
+    if scene_asset is not None:
+        analysis["file_type"] = scene_asset.file_type
+        metadata = scene_asset.metadata or {}
+        if metadata.get("original_name"):
+            analysis["original_name"] = metadata["original_name"]
+        if metadata.get("size") is not None:
+            analysis["size"] = metadata["size"]
+    # A later analysis replaces the analysis payload but must not drop the
+    # recorded conversion outcome/lineage.
+    previous_conversion = (asset.analysis or {}).get("conversion")
+    if isinstance(previous_conversion, dict):
+        analysis["conversion"] = previous_conversion
+    analysis.update(clean)
+
+    asset.analysis = analysis
+    if asset.status != "converting":
+        asset.status = "ready"
+    asset.save(update_fields=["analysis", "status", "updated_at"])
+
+    return JsonResponse(
+        {"ok": True, "asset": _serialize_world_asset(asset)}, status=200
+    )
+
+
+@require_http_methods(["POST"])
+def film_asset_convert_api(request, asset_id):
+    """Queue an async 2D->3D conversion job for an ingested asset."""
+    user, err = _require_user(request)
+    if err:
+        return err
+    asset = _world_asset_for_user(asset_id, user)
+
+    data, err = _read_json(request)
+    if err:
+        return err
+
+    target = data.get("target")
+    if target in (None, ""):
+        target = "3d_model"
+    elif not isinstance(target, str):
+        return _json_error(
+            "target must be a string", status=400, code="invalid_target"
+        )
+    else:
+        target = target.strip().lower()
+    if target != "3d_model":
+        return _json_error(
+            f"Unsupported conversion target: {target!r}",
+            status=400,
+            code="invalid_target",
+        )
+
+    mode = data.get("mode")
+    if mode in (None, ""):
+        mode = "image_to_3d"
+    elif not isinstance(mode, str):
+        return _json_error(
+            "mode must be a string", status=400, code="invalid_mode"
+        )
+    else:
+        mode = mode.strip().lower()
+    if mode != "image_to_3d":
+        return _json_error(
+            f"Unsupported conversion mode: {mode!r}",
+            status=400,
+            code="invalid_mode",
+        )
+
+    provider = data.get("provider")
+    if provider in (None, ""):
+        provider = ""
+    elif not isinstance(provider, str):
+        return _json_error(
+            "provider must be a string", status=400, code="invalid_provider"
+        )
+    else:
+        provider = provider.strip().lower()
+        if provider == "procedural":
+            return _json_error(
+                "The procedural provider cannot convert 2D images to 3D; "
+                "choose an image-to-3D provider.",
+                status=400,
+                code="invalid_provider",
+            )
+        if provider not in scene_generation.ASSET_CONVERSION_PROVIDERS:
+            return _json_error(
+                f"Invalid provider for image_to_3d conversion: {provider!r}",
+                status=400,
+                code="invalid_provider",
+            )
+
+    prompt = data.get("prompt")
+    if prompt in (None, ""):
+        prompt = ""
+    elif not isinstance(prompt, str):
+        return _json_error(
+            "prompt must be a string", status=400, code="invalid_prompt"
+        )
+    else:
+        prompt = prompt[:PROMPT_TEXT_LIMIT]
+
+    run = _as_bool(data.get("run"), default=True)
+    background = _as_bool(data.get("background"), default=True)
+
+    library = _film_library_scene(user)
+    entity = asset.world_entity
+
+    # The provider input is always the server-side media URL of the uploaded
+    # file.  Client supplied URLs are ignored, so the endpoint can never be
+    # used to reach a private network.
+    input_path = ""
+    scene_asset = asset.scene_asset
+    if scene_asset is not None:
+        try:
+            if scene_asset.file:
+                input_path = request.build_absolute_uri(scene_asset.file.url)
+        except Exception:
+            input_path = ""
+
+    job = scene_generation.create_asset_conversion_job(
+        user=user,
+        scene=library,
+        world_asset=asset,
+        entity=entity,
+        provider=provider,
+        mode=mode,
+        target=target,
+        prompt=prompt,
+        input_path=input_path,
+    )
+
+    if run and job.status == "pending":
+        try:
+            scene_generation.run_asset_conversion_job(
+                str(job.id), background=background
+            )
+        except Exception as exc:
+            logger.exception("Asset conversion job error: %s", exc)
+        try:
+            job.refresh_from_db()
+        except Exception:
+            pass
+    try:
+        asset.refresh_from_db()
+    except Exception:
+        pass
+
+    return JsonResponse(
+        {
+            "ok": True,
+            "job": scene_generation.serialize_job(job, request),
+            "asset": _serialize_world_asset(asset),
+        },
+        status=202,
     )

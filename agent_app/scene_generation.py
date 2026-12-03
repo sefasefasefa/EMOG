@@ -27,6 +27,25 @@ from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
+# Providers that can actually turn an uploaded 2D image into a 3D model.
+# The built-in ``procedural`` provider is intentionally excluded: it cannot
+# convert images and must never be used as a fake image->3D fallback.
+ASSET_CONVERSION_PROVIDERS = (
+    "meshy",
+    "tripo",
+    "external_image_to_3d",
+    "generic",
+)
+
+KNOWN_PROVIDERS = (
+    "procedural",
+    "meshy",
+    "tripo",
+    "external_text_to_3d",
+    "external_image_to_3d",
+    "generic",
+)
+
 
 def _cfg() -> dict:
     cfg = {}
@@ -325,6 +344,370 @@ def create_generation_job(
         result={"name": (name or "")[:200]} if name else {},
     )
     return job
+
+
+def provider_config_status(provider: str) -> dict:
+    """Describe whether an external 3D provider can be used right now.
+
+    The result is explicit so callers can surface a "not configured" status
+    instead of pretending a conversion succeeded.
+    """
+    name = str(provider or "").strip().lower()
+    if not name:
+        return {
+            "provider": "",
+            "configured": False,
+            "reason": "No 3D conversion provider was requested.",
+        }
+    if name == "procedural":
+        return {
+            "provider": name,
+            "configured": False,
+            "reason": (
+                "The procedural provider cannot convert 2D images to 3D; "
+                "configure an image-to-3D provider."
+            ),
+        }
+    if name not in KNOWN_PROVIDERS:
+        return {
+            "provider": name,
+            "configured": False,
+            "reason": f"Unknown 3D provider: {name}",
+        }
+
+    pcfg = _provider_config()
+    if name == "meshy":
+        conf = pcfg["meshy"]
+        missing = "MESHY_API_KEY"
+    elif name == "tripo":
+        conf = pcfg["tripo"]
+        missing = "TRIPO_API_KEY"
+    else:
+        conf = pcfg["generic"]
+        missing = "SCENE_3D_API_KEY + SCENE_3D_BASE_URL"
+
+    if not conf.get("enabled"):
+        return {
+            "provider": name,
+            "configured": False,
+            "reason": f"Provider '{name}' is disabled by configuration.",
+        }
+    if not conf.get("api_key"):
+        return {
+            "provider": name,
+            "configured": False,
+            "reason": (
+                f"Provider '{name}' is not configured ({missing} is missing)."
+            ),
+        }
+    if name not in ("meshy", "tripo") and not conf.get("base_url"):
+        return {
+            "provider": name,
+            "configured": False,
+            "reason": (
+                f"Provider '{name}' is not configured ({missing} is missing)."
+            ),
+        }
+    return {"provider": name, "configured": True, "reason": ""}
+
+
+def _entity_locked_fields(entity) -> list:
+    """Collect the identity locks of a canonical world entity."""
+    locks = set()
+
+    def _add(value):
+        if isinstance(value, str):
+            if value:
+                locks.add(value)
+        elif isinstance(value, (list, tuple, set)):
+            for item in value:
+                if item:
+                    locks.add(str(item))
+
+    _add(getattr(entity, "identity_lock", None))
+    state = getattr(entity, "state", None)
+    if isinstance(state, dict):
+        identity = state.get("identity")
+        if isinstance(identity, dict):
+            _add(identity.get("locked_fields"))
+    components = getattr(entity, "components", None)
+    if isinstance(components, dict):
+        identity = components.get("identity")
+        if isinstance(identity, dict):
+            _add(identity.get("locked_fields"))
+    return sorted(locks)
+
+
+def create_asset_conversion_job(
+    user,
+    *,
+    scene=None,
+    world_asset=None,
+    entity=None,
+    provider="",
+    mode="image_to_3d",
+    target="3d_model",
+    prompt="",
+    input_path="",
+    parameters=None,
+    consistency=None,
+    name=None,
+):
+    """Create a tracked ``SceneGenerationJob`` for a world asset conversion.
+
+    The job records the source asset/entity lineage in ``parameters``.  When no
+    provider is requested, or the requested provider is not configured, the job
+    is created in an explicit ``failed`` state with ``not_configured`` metadata
+    instead of pretending a conversion happened.
+    """
+    provider_name = str(provider or "").strip().lower()
+    mode_name = str(mode or "image_to_3d").strip().lower()
+    target_name = str(target or "3d_model").strip().lower()
+
+    params = dict(parameters or {})
+    if world_asset is not None:
+        params.setdefault("world_asset_id", str(world_asset.id))
+        if world_asset.scene_asset_id:
+            params.setdefault("source_scene_asset_id", str(world_asset.scene_asset_id))
+    if entity is not None:
+        params["world_entity_id"] = str(entity.id)
+    elif world_asset is not None and world_asset.world_entity_id:
+        params.setdefault(
+            "world_entity_id", str(world_asset.world_entity_id)
+        )
+    params.setdefault("target", target_name)
+    params.setdefault("conversion", True)
+
+    cons = copy.deepcopy(consistency or {})
+    if entity is not None:
+        cons.setdefault("locked_fields", _entity_locked_fields(entity))
+
+    asset_name = str(getattr(world_asset, "name", "") or "").strip()
+    prompt_text = str(prompt or "").strip() or (
+        f"Convert asset {asset_name or 'uploaded reference'} to 3D"
+    )
+
+    job = create_generation_job(
+        user=user,
+        scene=scene,
+        entity_class=getattr(entity, "entity_class", None),
+        provider=provider_name or "",
+        mode=mode_name,
+        prompt=prompt_text,
+        input_path=input_path,
+        parameters=params,
+        consistency=cons,
+        name=name or asset_name or "Asset conversion",
+    )
+    # ``create_generation_job`` normalizes an empty provider to "procedural".
+    # Asset conversion jobs must keep the real (possibly empty) provider so an
+    # unconfigured conversion is never mistaken for a procedural one.
+    if (job.provider or "") != provider_name:
+        job.provider = provider_name[:32]
+        job.save(update_fields=["provider", "updated_at"])
+
+    status = provider_config_status(provider_name)
+    if not status["configured"]:
+        job.status = "failed"
+        job.progress = 100
+        job.error = f"Asset conversion is not configured: {status['reason']}"
+        job.result = {
+            **(job.result or {}),
+            "not_configured": True,
+            "reason": status["reason"],
+            "provider": provider_name,
+            "mode": mode_name,
+            "target": target_name,
+        }
+        job.finished_at = timezone.now()
+        job.save()
+
+    if world_asset is not None:
+        world_asset.transform_job = job
+        if status["configured"]:
+            world_asset.status = "converting"
+        world_asset.save(update_fields=["transform_job", "status", "updated_at"])
+
+    if not status["configured"]:
+        sync_asset_conversion_state(str(job.id))
+        job.refresh_from_db()
+
+    return job
+
+
+def _create_derived_world_asset(job, source):
+    """Create the derived 3D world asset that points back at its source."""
+    from .models import WorldAsset
+
+    lineage = [
+        {
+            "asset_id": str(source.id),
+            "world_asset_id": str(source.id),
+            "kind": source.kind,
+            "name": source.name or "",
+            "job_id": str(job.id),
+            "relation": "converted_from",
+        }
+    ]
+    return WorldAsset.objects.create(
+        project=source.project,
+        world_entity=source.world_entity,
+        scene_asset=job.output_asset,
+        name=source.name or "Converted asset",
+        kind="3d_model",
+        source="generated",
+        status="ready",
+        analysis={
+            "detected_kind": "3d_model",
+            "conversion": {
+                "job_id": str(job.id),
+                "provider": job.provider or "",
+                "mode": job.mode,
+                "status": job.status,
+                "source_asset_id": str(source.id),
+            },
+        },
+        derived_from=lineage,
+        transform_job=job,
+    )
+
+
+def _bind_primary_asset_to_entity(derived):
+    """Point the bound world entity at the derived asset (canonical path)."""
+    from .film_world import apply_world_entity_patch
+
+    entity = derived.world_entity
+    if entity is None:
+        return None
+    return apply_world_entity_patch(
+        entity,
+        {"model": {"primary_asset_id": str(derived.id)}},
+        source="asset_convert",
+        actor_user=derived.project.user,
+    )
+
+
+def sync_asset_conversion_state(job_id):
+    """Apply the world-side result of a finished asset conversion job.
+
+    A completed job creates the derived ``WorldAsset`` (with source->derived
+    lineage) and updates the bound entity through
+    ``film_world.apply_world_entity_patch(source="asset_convert")``.  A failed
+    job records explicit error metadata on the source asset and never creates
+    a derived asset.
+    """
+    from .models import SceneGenerationJob, WorldAsset
+
+    try:
+        job = SceneGenerationJob.objects.get(id=job_id)
+    except SceneGenerationJob.DoesNotExist:
+        return None
+    except (ValueError, TypeError):
+        return None
+
+    params = job.parameters or {}
+    source_id = params.get("world_asset_id")
+    if not source_id:
+        return None
+    try:
+        source = WorldAsset.objects.filter(id=source_id).first()
+    except (ValueError, TypeError):
+        return None
+    if source is None:
+        return None
+
+    # The job must belong to the owner of the source project.  Otherwise a
+    # crafted job parameter could write into another user's world state.
+    owner_id = getattr(source.project, "user_id", None)
+    if job.user_id != owner_id:
+        logger.warning(
+            "Rejected asset conversion sync for job %s: source asset %s is owned by another user",
+            job.id,
+            source.id,
+        )
+        return None
+
+    analysis = dict(source.analysis or {})
+    previous = analysis.get("conversion")
+    conversion = {
+        "job_id": str(job.id),
+        "provider": job.provider or "",
+        "mode": job.mode,
+        "status": job.status,
+        "updated_at": timezone.now().isoformat(),
+    }
+    if isinstance(previous, dict):
+        conversion = {**previous, **conversion}
+
+    if job.status != "completed" or not job.output_asset_id:
+        conversion["error"] = job.error or "Asset conversion failed."
+        conversion["not_configured"] = bool((job.result or {}).get("not_configured"))
+        analysis["conversion"] = conversion
+        source.analysis = analysis
+        source.status = "failed"
+        source.transform_job = job
+        source.save(
+            update_fields=["analysis", "status", "transform_job", "updated_at"]
+        )
+        return None
+
+    # The lineage is applied only once per source asset, so re-running the
+    # same job can never duplicate the derived asset.
+    existing_derived_id = conversion.get("derived_asset_id")
+    if existing_derived_id:
+        existing = WorldAsset.objects.filter(id=existing_derived_id).first()
+        if existing is not None:
+            return existing
+
+    derived = _create_derived_world_asset(job, source)
+    conversion["derived_asset_id"] = str(derived.id)
+    conversion["output_asset_id"] = str(job.output_asset_id)
+    analysis["conversion"] = conversion
+    source.analysis = analysis
+    source.status = "ready"
+    source.transform_job = job
+    source.save(
+        update_fields=["analysis", "status", "transform_job", "updated_at"]
+    )
+    try:
+        _bind_primary_asset_to_entity(derived)
+    except Exception:
+        logger.exception(
+            "Asset conversion entity binding failed (%s -> %s)",
+            source.id,
+            derived.id,
+        )
+    return derived
+
+
+def run_asset_conversion_job(job_id, background=False):
+    """Run an asset conversion job and apply its world-side result."""
+    if background:
+        return _run_asset_conversion_job_background(job_id)
+    job = run_generation_job(job_id, background=False)
+    try:
+        sync_asset_conversion_state(str(job_id))
+    except Exception:
+        logger.exception("Asset conversion state sync failed (%s)", job_id)
+    return job
+
+
+def _run_asset_conversion_job_background(job_id):
+    def _target():
+        from django.db import close_old_connections
+
+        try:
+            run_asset_conversion_job(job_id, background=False)
+        except Exception:
+            logger.exception("Background asset conversion failed (%s)", job_id)
+        finally:
+            close_old_connections()
+
+    thread = threading.Thread(
+        target=_target, daemon=True, name=f"asset-conversion-{job_id}"
+    )
+    thread.start()
+    return thread
 
 
 def _resolve_or_create_entity_class(user, prompt: str, category: str = "other"):
@@ -645,6 +1028,19 @@ def _run_generic_external(job, conf) -> None:
     job.result = {**(job.result or {}), "external": data}
 
 
+def _mark_not_configured(job, reason: str) -> None:
+    """Record an explicit "provider not configured" marker on a job."""
+    job.result = {
+        **(job.result or {}),
+        "not_configured": True,
+        "reason": str(reason or ""),
+    }
+    try:
+        job.save(update_fields=["result", "updated_at"])
+    except Exception:
+        logger.warning("Could not persist not_configured marker for job %s", job.id)
+
+
 def _run_impl(job_id):
     from .models import SceneGenerationJob
     job = SceneGenerationJob.objects.select_related("scene", "entity_class", "user").get(id=job_id)
@@ -657,20 +1053,35 @@ def _run_impl(job_id):
         provider = (job.provider or "procedural").lower()
         pcfg = _provider_config()
         if provider == "procedural":
+            if job.mode == "image_to_3d":
+                # The procedural provider cannot turn an image into a 3D
+                # model.  Failing explicitly avoids a fake "converted" asset.
+                raise RuntimeError(
+                    "The procedural provider cannot convert 2D images to 3D; "
+                    "configure an image-to-3D provider (meshy/tripo/generic)."
+                )
             job = _run_procedural(job)
         elif provider == "meshy":
             if not (pcfg["meshy"]["api_key"] and pcfg["meshy"]["enabled"]):
+                _mark_not_configured(job, "Meshy API anahtarı yapılandırılmadı (MESHY_API_KEY).")
                 raise RuntimeError("Meshy API anahtarı yapılandırılmadı (MESHY_API_KEY).")
             _run_meshy(job, pcfg["meshy"])
         elif provider == "tripo":
             if not (pcfg["tripo"]["api_key"] and pcfg["tripo"]["enabled"]):
+                _mark_not_configured(job, "Tripo API anahtarı yapılandırılmadı (TRIPO_API_KEY).")
                 raise RuntimeError("Tripo API anahtarı yapılandırılmadı (TRIPO_API_KEY).")
             _run_tripo(job, pcfg["tripo"])
         elif provider in ("external_text_to_3d", "external_image_to_3d", "generic"):
             if not (pcfg["generic"]["api_key"] and pcfg["generic"]["base_url"] and pcfg["generic"]["enabled"]):
+                _mark_not_configured(job, "Generic external 3D provider yapılandırılmadı (SCENE_3D_API_KEY + SCENE_3D_BASE_URL).")
                 raise RuntimeError("Generic external 3D provider yapılandırılmadı (SCENE_3D_API_KEY + SCENE_3D_BASE_URL).")
             _run_generic_external(job, pcfg["generic"])
         else:
+            if job.mode == "image_to_3d":
+                raise RuntimeError(
+                    f"Unknown 3D provider for image_to_3d: {provider!r}; "
+                    "configure an image-to-3D provider (meshy/tripo/generic)."
+                )
             job.provider = "procedural"
             job = _run_procedural(job)
         if job.status not in ("completed", "failed"):
@@ -683,6 +1094,14 @@ def _run_impl(job_id):
         job.error = f"{type(exc).__name__}: {exc}"
     job.finished_at = timezone.now()
     job.save()
+    # Film asset conversion jobs carry their world-side lineage in
+    # ``parameters``.  Applying it here keeps the contract identical for
+    # every execution path (film endpoint, Studio run endpoint, worker).
+    try:
+        if (job.parameters or {}).get("world_asset_id"):
+            sync_asset_conversion_state(str(job.id))
+    except Exception:
+        logger.exception("Asset conversion state sync failed (%s)", job_id)
     return job
 
 
