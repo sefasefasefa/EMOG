@@ -6,6 +6,7 @@ from uuid import UUID
 from django.conf import settings
 from django.http import JsonResponse, HttpResponse, FileResponse, Http404
 from django.shortcuts import render, get_object_or_404, redirect
+from django.views.decorators.clickjacking import xframe_options_sameorigin
 from django.views.decorators.http import require_http_methods
 from django.views.decorators.csrf import csrf_exempt
 from django.db import transaction
@@ -933,6 +934,7 @@ def learned_video_knowledge_api(request):
 
 
 @require_auth
+@xframe_options_sameorigin
 @require_http_methods(["GET"])
 def studio_page(request):
     return render(request, "agent_app/studio.html")

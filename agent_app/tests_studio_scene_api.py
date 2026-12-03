@@ -35,6 +35,7 @@ class StudioSceneApiTests(TestCase):
         body = resp.content.decode("utf-8")
         self.assertIn("job-provider", body)
         self.assertIn("jobs-list", body)
+        self.assertEqual(resp.get("X-Frame-Options"), "SAMEORIGIN")
 
     def test_scenes_requires_auth(self):
         resp = self.client.get("/api/scenes/")
