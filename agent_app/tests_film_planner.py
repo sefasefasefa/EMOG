@@ -1,0 +1,637 @@
+import builtins
+import copy
+import math
+from unittest import mock
+
+from django.test import SimpleTestCase, TestCase
+
+from agent_app.film_world import (
+    MAX_ENTITY_SNAPSHOTS,
+    apply_world_entity_patch,
+)
+from agent_app.models import (
+    FilmProject,
+    FilmSequence,
+    FilmShot,
+    Scene,
+    SceneAsset,
+    SceneBinding,
+    SceneNode,
+    User,
+    WorldAsset,
+    WorldEntity,
+    WorldEntityStateRevision,
+)
+
+
+def empty_plan():
+    return {
+        "entities": [],
+        "scene_updates": {},
+        "timeline_actions": [],
+        "notes": [],
+    }
+
+
+def entity_plan(name="Arda", patch=None, **scene_updates):
+    return {
+        "entities": [
+            {
+                "name": name,
+                "kind": "character",
+                "state_patch": patch or {},
+            }
+        ],
+        "scene_updates": scene_updates,
+        "timeline_actions": [],
+        "notes": ["offline test"],
+    }
+
+
+class FilmPlannerValidationTests(SimpleTestCase):
+    def test_validate_plan_accepts_minimal_plan_and_returns_a_copy(self):
+        from agent_app.film_planner import validate_plan
+
+        plan = empty_plan()
+        validated = validate_plan(plan)
+        self.assertEqual(validated, plan)
+        self.assertIsNot(validated, plan)
+        validated["notes"].append("changed")
+        self.assertEqual(plan["notes"], [])
+
+    def test_validate_plan_rejects_free_form_missing_and_extra_root_fields(self):
+        from agent_app.film_planner import validate_plan
+
+        cases = [
+            "make Arda taller",
+            [],
+            None,
+            {},
+            {"entities": "bad"},
+            {**empty_plan(), "raw_llm_text": "ignored"},
+        ]
+        for plan in cases:
+            with self.subTest(plan=plan), self.assertRaises(ValueError):
+                validate_plan(plan)
+
+    def test_validate_plan_rejects_malformed_entities_and_nested_state(self):
+        from agent_app.film_planner import validate_plan
+
+        valid_entity = {
+            "name": "Arda",
+            "kind": "character",
+            "state_patch": {"identity": {"name": "Arda"}},
+        }
+        cases = [
+            [None],
+            [{"name": "Arda", "kind": "character"}],
+            [{**valid_entity, "extra": True}],
+            [{**valid_entity, "name": ""}],
+            [{**valid_entity, "kind": "unknown"}],
+            [{**valid_entity, "state_patch": "red shirt"}],
+            [{**valid_entity, "state_patch": {"identity": "Arda"}}],
+            [{**valid_entity, "state_patch": {"unknown_section": {}}}],
+            [{**valid_entity, "state_patch": {"transform": {"position": [0, 1]}}}],
+            [{**valid_entity, "state_patch": {"model": {"primary_asset_id": ""}}}],
+            [{**valid_entity, "locked_fields": "face"}],
+            [{**valid_entity, "locked_fields": [1]}],
+        ]
+        for entities in cases:
+            plan = {**empty_plan(), "entities": entities}
+            with self.subTest(entities=entities), self.assertRaises(ValueError):
+                validate_plan(plan)
+
+    def test_validate_plan_rejects_malformed_scene_updates(self):
+        from agent_app.film_planner import validate_plan
+
+        cases = [
+            [],
+            {"unexpected": {}},
+            {"name": 7},
+            {"camera": []},
+            {"camera": {"position": [0, 1]}},
+            {"camera": {"position": [0, 1, 2], "unexpected": True}},
+            {"camera": {"fov": math.nan}},
+            {"environment": {"fog": {"density": "dense"}}},
+        ]
+        for updates in cases:
+            plan = {**empty_plan(), "scene_updates": updates}
+            with self.subTest(updates=updates), self.assertRaises(ValueError):
+                validate_plan(plan)
+
+    def test_validate_plan_rejects_unknown_or_malformed_timeline_actions(self):
+        from agent_app.film_planner import validate_plan
+
+        valid_action = {
+            "time": 0.5,
+            "action": "wave",
+            "target": "Arda",
+            "params": {},
+        }
+        cases = [
+            [None],
+            [{"time": 0.5, "action": "wave", "target": "Arda"}],
+            [{**valid_action, "extra": "not-allowed"}],
+            [{**valid_action, "action": "rewrite_world"}],
+            [{**valid_action, "action": ""}],
+            [{**valid_action, "target": ""}],
+            [{**valid_action, "time": True}],
+            [{**valid_action, "time": -1}],
+            [{**valid_action, "time": math.inf}],
+            [{**valid_action, "params": []}],
+            [{**valid_action, "params": {"unexpected": 1}}],
+            [
+                {
+                    **valid_action,
+                    "action": "jump",
+                    "params": {"force": [0, 1], "duration": 0.2},
+                }
+            ],
+        ]
+        for actions in cases:
+            plan = {**empty_plan(), "timeline_actions": actions}
+            with self.subTest(actions=actions), self.assertRaises(ValueError):
+                validate_plan(plan)
+
+    def test_manual_validation_matches_jsonschema_rejection_without_dependency(self):
+        from agent_app.film_planner import validate_plan
+
+        real_import = builtins.__import__
+
+        def without_jsonschema(name, *args, **kwargs):
+            if name == "jsonschema":
+                raise ImportError("jsonschema disabled for test")
+            return real_import(name, *args, **kwargs)
+
+        invalid = {
+            **empty_plan(),
+            "timeline_actions": [
+                {
+                    "time": 0,
+                    "action": "wave",
+                    "target": "Arda",
+                    "params": {},
+                    "extra": True,
+                }
+            ],
+        }
+        with mock.patch("builtins.__import__", side_effect=without_jsonschema):
+            self.assertEqual(validate_plan(empty_plan()), empty_plan())
+            with self.assertRaises(ValueError):
+                validate_plan(invalid)
+
+    def test_fallback_is_deterministic_for_name_color_and_phone_details(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        message = (
+            'Arda kırmızı tişört giyiyor, telefonu açıyor; '
+            'ekranda anneden "Neredesin?" mesajı var'
+        )
+        expected = {
+            "entities": [
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "state_patch": {
+                        "appearance": {"outfit": {"tshirt": "red"}},
+                        "props": {
+                            "phone_01": {
+                                "state": "on",
+                                "screen": {
+                                    "app": "messages",
+                                    "from": "Anne",
+                                    "text": "Neredesin?",
+                                },
+                            }
+                        },
+                    },
+                }
+            ],
+            "scene_updates": {},
+            "timeline_actions": [],
+            "notes": [],
+        }
+        first = build_fallback_plan(message, {"entities": []}, None)
+        second = build_fallback_plan(message, {"entities": []}, None)
+        self.assertEqual(first, expected)
+        self.assertEqual(second, expected)
+
+    def test_fallback_phone_text_does_not_mistake_neredesin_for_red(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        plan = build_fallback_plan(
+            'Arda telefonu açıyor, ekranda "Neredesin?" yazıyor',
+            {"entities": []},
+            None,
+        )
+        patch = plan["entities"][0]["state_patch"]
+        self.assertNotIn("appearance", patch)
+        self.assertEqual(patch["props"]["phone_01"]["state"], "on")
+        self.assertEqual(
+            patch["props"]["phone_01"]["screen"]["text"], "Neredesin?"
+        )
+
+    def test_fallback_resolves_name_from_continuity_snapshot(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        snapshot = {
+            "entities": [
+                {"id": "entity-1", "name": "Arda", "state": {}},
+                {"id": "entity-2", "name": "Leyla", "state": {}},
+            ]
+        }
+        plan = build_fallback_plan("Leyla'nın tişörtü mavi olsun", snapshot, None)
+        self.assertEqual(len(plan["entities"]), 1)
+        self.assertEqual(plan["entities"][0]["name"], "Leyla")
+        self.assertEqual(
+            plan["entities"][0]["state_patch"],
+            {"appearance": {"outfit": {"tshirt": "blue"}}},
+        )
+
+
+class FilmPlannerApplyTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create(email="planner@example.com", username="planner")
+        self.other = User.objects.create(email="planner-other@example.com", username="planner-other")
+        self.project = FilmProject.objects.create(user=self.user, title="Film")
+        self.sequence = FilmSequence.objects.create(
+            project=self.project, name="Sequence", order=1
+        )
+        self.scene1 = Scene.objects.create(
+            user=self.user,
+            name="Shot one",
+            settings={"timeline": {"fps": 24, "duration": 4}},
+        )
+        self.scene2 = Scene.objects.create(user=self.user, name="Shot two")
+        self.shot1 = FilmShot.objects.create(
+            project=self.project,
+            sequence=self.sequence,
+            scene=self.scene1,
+            order=1,
+            title="Shot 1",
+        )
+        self.shot2 = FilmShot.objects.create(
+            project=self.project,
+            sequence=self.sequence,
+            scene=self.scene2,
+            order=2,
+            title="Shot 2",
+        )
+
+    def test_apply_plan_reuses_entity_across_shots_and_binds_stable_identity(self):
+        from agent_app.film_planner import apply_plan
+
+        first = apply_plan(
+            entity_plan(patch={"appearance": {"outfit": {"tshirt": "red"}}}),
+            project=self.project,
+            shot=self.shot1,
+            user=self.user,
+        )
+        second = apply_plan(
+            entity_plan(
+                patch={
+                    "props": {
+                        "phone_01": {
+                            "state": "on",
+                            "screen": {"text": "Neredesin?"},
+                        }
+                    }
+                }
+            ),
+            project=self.project,
+            shot=self.shot2,
+            user=self.user,
+        )
+
+        self.assertEqual(WorldEntity.objects.count(), 1)
+        entity = WorldEntity.objects.get()
+        self.assertEqual(first["updated_entity_ids"], [str(entity.id)])
+        self.assertEqual(second["updated_entity_ids"], [str(entity.id)])
+        self.assertEqual(entity.state["appearance"]["outfit"]["tshirt"], "red")
+        self.assertEqual(entity.state["props"]["phone_01"]["screen"]["text"], "Neredesin?")
+        self.assertEqual(entity.revisions.count(), 2)
+        self.assertEqual(
+            set(entity.revisions.values_list("shot_id", flat=True)),
+            {self.shot1.id, self.shot2.id},
+        )
+        for scene in (self.scene1, self.scene2):
+            binding = SceneBinding.objects.get(scene=scene, world_entity=entity)
+            self.assertEqual(binding.node.scene_id, scene.id)
+            self.assertEqual(
+                binding.node.components["identity"]["stable_id"], str(entity.id)
+            )
+            self.assertEqual(binding.world_entity_id, entity.id)
+        self.assertEqual(second["notes"], ["offline test"])
+        self.shot2.refresh_from_db()
+        self.assertEqual(second["continuity"], self.shot2.continuity_snapshot)
+        self.assertEqual(
+            set(second),
+            {"scene", "timeline", "camera", "continuity", "updated_entity_ids", "notes"},
+        )
+
+    def test_apply_plan_preserves_identity_locks_and_canonical_revision(self):
+        from agent_app.film_planner import apply_plan
+
+        entity = WorldEntity.objects.create(
+            project=self.project,
+            canonical_name="Arda",
+            kind="character",
+            identity_lock=["face"],
+            state={"identity": {"face": "original", "name": "Arda"}},
+        )
+        plan = entity_plan(
+            patch={
+                "identity": {"face": "changed", "name": "Arda"},
+                "appearance": {"outfit": {"tshirt": "blue"}},
+            }
+        )
+        plan["entities"][0]["locked_fields"] = []
+
+        result = apply_plan(plan, project=self.project, shot=self.shot1, user=self.user)
+
+        entity.refresh_from_db()
+        self.assertEqual(entity.identity_lock, ["face"])
+        self.assertEqual(entity.state["identity"]["face"], "original")
+        self.assertEqual(entity.state["appearance"]["outfit"]["tshirt"], "blue")
+        revision = entity.revisions.get()
+        self.assertEqual(revision.patch["identity"], {"name": "Arda"})
+        self.assertEqual(revision.actor_user_id, self.user.id)
+        self.assertEqual(revision.scene_id, self.scene1.id)
+        self.assertEqual(result["updated_entity_ids"], [str(entity.id)])
+
+    def test_invalid_apply_plan_never_mutates_world_scene_or_shot(self):
+        from agent_app.film_planner import apply_plan
+
+        original_settings = copy.deepcopy(self.scene1.settings)
+        invalid = entity_plan()
+        invalid["timeline_actions"] = [
+            {"time": 0, "action": "unknown", "target": "Arda", "params": {}}
+        ]
+        with self.assertRaises(ValueError):
+            apply_plan(invalid, project=self.project, shot=self.shot1, user=self.user)
+
+        self.scene1.refresh_from_db()
+        self.shot1.refresh_from_db()
+        self.assertEqual(self.scene1.settings, original_settings)
+        self.assertEqual(self.shot1.continuity_snapshot, {})
+        self.assertEqual(WorldEntity.objects.count(), 0)
+        self.assertEqual(WorldEntityStateRevision.objects.count(), 0)
+        self.assertEqual(SceneNode.objects.count(), 0)
+        self.assertEqual(SceneBinding.objects.count(), 0)
+
+    def test_application_error_rolls_back_every_write(self):
+        from agent_app.film_planner import apply_plan
+
+        plan = empty_plan()
+        plan["scene_updates"] = {"name": "Must roll back"}
+        plan["entities"] = [
+            {"name": "Arda", "kind": "character", "state_patch": {}},
+            {"name": "Leyla", "kind": "character", "state_patch": {}},
+        ]
+        real_patch = apply_world_entity_patch
+        calls = 0
+
+        def fail_second_patch(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("forced patch failure")
+            return real_patch(*args, **kwargs)
+
+        with mock.patch(
+            "agent_app.film_planner.apply_world_entity_patch",
+            side_effect=fail_second_patch,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "forced patch failure"):
+                apply_plan(plan, project=self.project, shot=self.shot1, user=self.user)
+
+        self.scene1.refresh_from_db()
+        self.shot1.refresh_from_db()
+        self.assertEqual(self.scene1.name, "Shot one")
+        self.assertEqual(self.scene1.settings["timeline"]["fps"], 24)
+        self.assertEqual(self.shot1.continuity_snapshot, {})
+        self.assertEqual(WorldEntity.objects.count(), 0)
+        self.assertEqual(WorldEntityStateRevision.objects.count(), 0)
+        self.assertEqual(SceneNode.objects.count(), 0)
+        self.assertEqual(SceneBinding.objects.count(), 0)
+
+    def test_apply_plan_rejects_ownership_and_broken_project_chain(self):
+        from agent_app.film_planner import apply_plan
+
+        foreign_project = FilmProject.objects.create(user=self.other, title="Foreign")
+        foreign_sequence = FilmSequence.objects.create(project=foreign_project, name="Foreign")
+        foreign_scene = Scene.objects.create(user=self.other, name="Foreign scene")
+        foreign_shot = FilmShot.objects.create(
+            project=foreign_project,
+            sequence=foreign_sequence,
+            scene=foreign_scene,
+            order=1,
+        )
+        broken_chain = FilmShot.objects.create(
+            project=self.project,
+            sequence=foreign_sequence,
+            scene=self.scene1,
+            order=3,
+        )
+        cases = [
+            (self.project, self.shot1, self.other),
+            (foreign_project, self.shot1, self.user),
+            (self.project, foreign_shot, self.user),
+            (self.project, broken_chain, self.user),
+            (foreign_project, foreign_shot, self.user),
+        ]
+        for project, shot, user in cases:
+            with self.subTest(project=project.id, shot=shot.id, user=user.id):
+                with self.assertRaises(ValueError):
+                    apply_plan(entity_plan(), project=project, shot=shot, user=user)
+        self.assertEqual(WorldEntity.objects.count(), 0)
+        self.assertEqual(WorldEntityStateRevision.objects.count(), 0)
+
+    def test_apply_plan_rejects_foreign_owned_scene(self):
+        from agent_app.film_planner import apply_plan
+
+        foreign_scene = Scene.objects.create(user=self.other, name="Foreign")
+        self.shot1.scene = foreign_scene
+        self.shot1.save(update_fields=["scene"])
+        with self.assertRaises(ValueError):
+            apply_plan(entity_plan(), project=self.project, shot=self.shot1, user=self.user)
+        self.assertEqual(WorldEntity.objects.count(), 0)
+
+    def test_apply_plan_binds_only_same_project_entity_assets(self):
+        from agent_app.film_planner import apply_plan
+
+        library = Scene.objects.create(user=self.user, name="Library")
+        scene_asset = SceneAsset.objects.create(
+            user=self.user, scene=library, name="Arda model", file_type="gltf"
+        )
+        entity = WorldEntity.objects.create(
+            project=self.project, canonical_name="Arda", kind="character"
+        )
+        asset = WorldAsset.objects.create(
+            project=self.project,
+            world_entity=entity,
+            scene_asset=scene_asset,
+            kind="3d_model",
+        )
+        plan = entity_plan(
+            patch={"model": {"primary_asset_id": str(asset.id), "representation": "3d"}}
+        )
+        apply_plan(plan, project=self.project, shot=self.shot1, user=self.user)
+        binding = SceneBinding.objects.get(scene=self.scene1, world_entity=entity)
+        self.assertEqual(binding.world_asset_id, asset.id)
+        self.assertEqual(binding.node.asset_id, scene_asset.id)
+
+        other_project = FilmProject.objects.create(user=self.user, title="Other")
+        foreign_asset = WorldAsset.objects.create(
+            project=other_project,
+            world_entity=entity,
+            scene_asset=scene_asset,
+            kind="3d_model",
+        )
+        bad_plan = entity_plan(patch={"model": {"primary_asset_id": str(foreign_asset.id)}})
+        with self.assertRaises(ValueError):
+            apply_plan(bad_plan, project=self.project, shot=self.shot2, user=self.user)
+        entity.refresh_from_db()
+        self.assertEqual(entity.state["model"]["primary_asset_id"], str(asset.id))
+        self.assertEqual(entity.revisions.count(), 1)
+        self.assertFalse(SceneBinding.objects.filter(scene=self.scene2).exists())
+
+    def test_apply_plan_rejects_malformed_asset_id_without_revision(self):
+        from agent_app.film_planner import apply_plan
+
+        WorldEntity.objects.create(
+            project=self.project, canonical_name="Arda", kind="character"
+        )
+        plan = entity_plan(patch={"model": {"primary_asset_id": "not-a-uuid"}})
+        with self.assertRaises(ValueError):
+            apply_plan(plan, project=self.project, shot=self.shot1, user=self.user)
+        self.assertEqual(WorldEntityStateRevision.objects.count(), 0)
+        self.assertEqual(SceneBinding.objects.count(), 0)
+
+    def test_apply_plan_rejects_cross_project_asset_on_existing_binding(self):
+        from agent_app.film_planner import apply_plan
+
+        entity = WorldEntity.objects.create(
+            project=self.project, canonical_name="Arda", kind="character"
+        )
+        other_project = FilmProject.objects.create(user=self.user, title="Other")
+        foreign_asset = WorldAsset.objects.create(
+            project=other_project, world_entity=entity, kind="3d_model"
+        )
+        node = SceneNode.objects.create(
+            scene=self.scene1,
+            name="Arda",
+            components={
+                "identity": {
+                    "stable_id": str(entity.id),
+                    "world_entity_id": str(entity.id),
+                }
+            },
+        )
+        SceneBinding.objects.create(
+            scene=self.scene1,
+            node=node,
+            world_entity=entity,
+            world_asset=foreign_asset,
+        )
+        with self.assertRaises(ValueError):
+            apply_plan(empty_plan(), project=self.project, shot=self.shot1, user=self.user)
+        self.assertEqual(WorldEntityStateRevision.objects.count(), 0)
+
+    def test_timeline_actions_use_supported_handler_and_normalized_timeline(self):
+        from agent_app.film_planner import apply_plan
+
+        self.scene1.settings = {
+            "timeline": {
+                "fps": 0,
+                "duration": 2,
+                "keyframes": [{"time": 1, "node_id": "existing"}],
+            }
+        }
+        self.scene1.save(update_fields=["settings"])
+        plan = entity_plan(camera={"position": [3, 2, 4], "fov": 50})
+        plan["timeline_actions"] = [
+            {"time": 99, "action": "wave", "target": "Arda", "params": {}}
+        ]
+
+        result = apply_plan(plan, project=self.project, shot=self.shot1, user=self.user)
+
+        self.scene1.refresh_from_db()
+        entity = WorldEntity.objects.get()
+        node = SceneNode.objects.get(scene=self.scene1)
+        self.assertEqual(result["timeline"]["fps"], 30)
+        self.assertEqual(result["timeline"]["duration"], 2.0)
+        self.assertEqual(
+            [keyframe["time"] for keyframe in result["timeline"]["keyframes"]],
+            [1.0, 2.0],
+        )
+        action_keyframe = result["timeline"]["keyframes"][-1]
+        self.assertEqual(action_keyframe["action"], "wave")
+        self.assertEqual(action_keyframe["node_id"], str(node.id))
+        self.assertEqual(node.components["animation"]["active_action"], "wave")
+        self.assertEqual(node.components["identity"]["stable_id"], str(entity.id))
+        self.assertEqual(result["scene"]["settings"]["timeline"], result["timeline"])
+        self.assertEqual(result["camera"]["position"], [3, 2, 4])
+        self.assertEqual(result["camera"]["fov"], 50)
+
+    def test_unknown_timeline_target_rolls_back_entity_and_revision(self):
+        from agent_app.film_planner import apply_plan
+
+        plan = entity_plan()
+        plan["timeline_actions"] = [
+            {"time": 0, "action": "wave", "target": "Nobody", "params": {}}
+        ]
+        with self.assertRaises(ValueError):
+            apply_plan(plan, project=self.project, shot=self.shot1, user=self.user)
+        self.assertEqual(WorldEntity.objects.count(), 0)
+        self.assertEqual(WorldEntityStateRevision.objects.count(), 0)
+        self.assertEqual(SceneNode.objects.count(), 0)
+
+    def test_continuity_snapshot_is_bounded_and_persisted(self):
+        from agent_app.film_planner import apply_plan
+
+        for index in range(MAX_ENTITY_SNAPSHOTS + 5):
+            WorldEntity.objects.create(
+                project=self.project,
+                canonical_name=f"Entity {index:02d}",
+                kind="prop",
+            )
+        for index in range(3, 9):
+            FilmShot.objects.create(
+                project=self.project,
+                sequence=self.sequence,
+                scene=self.scene1,
+                order=index,
+                title=f"Shot {index}",
+            )
+        future = FilmShot.objects.create(
+            project=self.project,
+            sequence=self.sequence,
+            scene=self.scene1,
+            order=9,
+            title="Future",
+        )
+
+        result = apply_plan(empty_plan(), project=self.project, shot=self.shot2, user=self.user)
+
+        self.shot2.refresh_from_db()
+        continuity = result["continuity"]
+        self.assertEqual(continuity, self.shot2.continuity_snapshot)
+        self.assertEqual(continuity["last_n_shots"], 5)
+        self.assertLessEqual(len(continuity["entities"]), MAX_ENTITY_SNAPSHOTS)
+        self.assertLessEqual(len(continuity["recent_shots"]), 5)
+        self.assertNotIn(str(future.id), [shot["id"] for shot in continuity["recent_shots"]])
+
+    def test_apply_plan_creates_real_owned_scene_for_sceneless_shot(self):
+        from agent_app.film_planner import apply_plan
+
+        self.shot1.scene = None
+        self.shot1.save(update_fields=["scene"])
+        result = apply_plan(empty_plan(), project=self.project, shot=self.shot1, user=self.user)
+
+        self.shot1.refresh_from_db()
+        self.assertIsNotNone(self.shot1.scene_id)
+        self.assertEqual(self.shot1.scene.user_id, self.user.id)
+        self.assertEqual(result["scene"]["id"], str(self.shot1.scene_id))
+        self.assertEqual(result["scene"]["nodes"], [])
+        self.assertIn("tracks", result["timeline"])
