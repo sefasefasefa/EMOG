@@ -758,21 +758,6 @@ _COLOR_TARGETS = (
 )
 _PHONE_TOKENS = ("telefon", "phone")
 _MESSAGE_TOKENS = ("mesaj", "message")
-# Words that look like names but never are; using them as entity names would
-# invent canonical entities out of ordinary sentences.
-_NAME_STOP_WORDS = set(_COLORS)
-_NAME_PREFIX_STOP_WORDS = {
-    "mesaj",
-    "message",
-    "telefon",
-    "phone",
-    "karakter",
-    "character",
-    "kisi",
-    "person",
-    "actor",
-    "oyuncu",
-}
 _NEGATION_RE = re.compile(
     r"(?<!\w)(yok|yoktur|değil|deyil|olmıyor|olmuyor|not|never|no)(?!\w)",
     re.IGNORECASE,
@@ -786,7 +771,6 @@ _CHARACTER_CONTEXT_RE = re.compile(
     r"(?<!\w)(?i:karakter|character|kişi|kisi|person|actor|oyuncu)(?!\w)\s+"
     r"([A-ZÇĞİÖŞÜ][\wÇĞİÖŞÜçğıöşü-]*)"
 )
-_NAME_TOKEN_RE = r"[A-ZÇĞİÖŞÜ][\wÇĞİÖŞÜçğıöşü-]*"
 # Turkish possessive/case suffixes may follow a canonical name.  The bare
 # suffix forms are deliberately excluded: "Ar" must not match the "Arda" of
 # "Ardahan" just because "Ar" + "da" is a legal-looking suffix.
@@ -908,27 +892,19 @@ def _match_snapshot_name(folded, snapshot):
     return best[3] if best else None
 
 
-def _starts_with_name(message):
-    match = re.match(rf"^\s*({_NAME_TOKEN_RE})", message)
-    if not match:
-        return None
-    token = match.group(1)
-    folded = token.casefold()
-    # Stop words are matched by prefix so inflected forms ("Mesajı") are not
-    # mistaken for character names either.
-    if folded in _NAME_STOP_WORDS:
-        return None
-    if any(folded.startswith(stop) for stop in _NAME_PREFIX_STOP_WORDS):
-        return None
-    return token
+def _fallback_name(message, folded, snapshot):
+    """Resolve the entity a fallback edit may apply to.
 
+    A canonical name is only ever taken from two places:
 
-def _fallback_name(message, folded, snapshot, has_recognized_edit):
-    """Resolve the entity a fallback edit applies to.
+    * an explicit character-creation context ("Karakter Arda"), which is the
+      only way the fallback may introduce a new entity, and
+    * an exact, boundary-safe match of a canonical name that already exists
+      in the bounded continuity snapshot.
 
-    Returns ``(name, explicit_context)``.  ``explicit_context`` is true only
-    when the message itself introduced the character ("Karakter Arda"), which
-    is the single case where an entity may be created without an edit.
+    An arbitrary capitalized word is never treated as a character name: an
+    unrecognized target has to produce an empty plan instead of a guessed
+    entity.
     """
     context_match = _CHARACTER_CONTEXT_RE.search(message)
     if context_match:
@@ -938,13 +914,7 @@ def _fallback_name(message, folded, snapshot, has_recognized_edit):
     if snapshot_name:
         return snapshot_name, False
 
-    # A lone existing entity is the deterministic target of a context-free
-    # edit, but only when the sentence does not name somebody else.
-    names = _snapshot_entity_names(snapshot)
-    if has_recognized_edit and len(names) == 1 and not _starts_with_name(message):
-        return names[0], False
-
-    return _starts_with_name(message), False
+    return None, False
 
 
 def build_fallback_plan(message, snapshot, shot):
@@ -966,10 +936,12 @@ def build_fallback_plan(message, snapshot, shot):
     if phone:
         patch["props"] = {"phone_01": phone}
 
-    name, explicit_context = _fallback_name(message, folded, snapshot, bool(patch))
+    name, explicit_context = _fallback_name(message, folded, snapshot)
     entities = []
     # Without a recognized edit the fallback must not invent a world change;
-    # only an explicit "Karakter <name>" may introduce an entity.
+    # only an explicit "Karakter <name>" may introduce an entity.  A
+    # recognized edit without a known or explicit target is dropped as well,
+    # so no arbitrary capitalized word can become a canonical entity.
     if name and (patch or explicit_context):
         entities.append(
             {"name": name, "kind": "character", "state_patch": patch}

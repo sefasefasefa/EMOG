@@ -49,6 +49,16 @@ def entity_plan(name="Arda", patch=None, **scene_updates):
 
 
 class FilmPlannerValidationTests(SimpleTestCase):
+    @staticmethod
+    def _snapshot_with(*names):
+        """A bounded continuity snapshot holding the given canonical names."""
+        return {
+            "entities": [
+                {"id": f"entity-{index}", "name": name, "state": {}}
+                for index, name in enumerate(names)
+            ]
+        }
+
     def test_validate_plan_accepts_minimal_plan_and_returns_a_copy(self):
         from agent_app.film_planner import validate_plan
 
@@ -338,8 +348,8 @@ class FilmPlannerValidationTests(SimpleTestCase):
             "timeline_actions": [],
             "notes": [],
         }
-        first = build_fallback_plan(message, {"entities": []}, None)
-        second = build_fallback_plan(message, {"entities": []}, None)
+        first = build_fallback_plan(message, self._snapshot_with("Arda"), None)
+        second = build_fallback_plan(message, self._snapshot_with("Arda"), None)
         self.assertEqual(first, expected)
         self.assertEqual(second, expected)
 
@@ -347,7 +357,7 @@ class FilmPlannerValidationTests(SimpleTestCase):
         from agent_app.film_planner import build_fallback_plan
 
         plan = build_fallback_plan(
-            'Arda telefonu açıyor, ekranda "Neredesin?" yazıyor',
+            'Karakter Arda telefonu açıyor, ekranda "Neredesin?" yazıyor',
             {"entities": []},
             None,
         )
@@ -395,11 +405,13 @@ class FilmPlannerValidationTests(SimpleTestCase):
     def test_fallback_name_matching_is_boundary_safe(self):
         from agent_app.film_planner import build_fallback_plan
 
+        # A shorter snapshot name must not be selected for a longer, different
+        # word, and the longer word must not be turned into a new entity.
         cases = [
-            (["Ar", "Arda", "Ley"], "Ardahan'ın tişörtü mavi olsun", "Ardahan"),
-            (["Ley"], "Leyla'nın tişörtü mavi olsun", "Leyla"),
+            (["Ar", "Arda", "Ley"], "Ardahan'ın tişörtü mavi olsun"),
+            (["Ley"], "Leyla'nın tişörtü mavi olsun"),
         ]
-        for names, message, expected_name in cases:
+        for names, message in cases:
             snapshot = {
                 "entities": [
                     {"id": f"entity-{index}", "name": name, "state": {}}
@@ -407,9 +419,57 @@ class FilmPlannerValidationTests(SimpleTestCase):
                 ]
             }
             with self.subTest(message=message):
-                plan = build_fallback_plan(message, snapshot, None)
-                self.assertEqual(len(plan["entities"]), 1)
-                self.assertEqual(plan["entities"][0]["name"], expected_name)
+                self.assertEqual(
+                    build_fallback_plan(message, snapshot, None),
+                    empty_plan(),
+                )
+
+    def test_fallback_existing_snapshot_name_edit_uses_the_exact_name(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        snapshot = self._snapshot_with("Arda", "Ardahan")
+        plan = build_fallback_plan(
+            "Ardahan kırmızı tişört giyiyor", snapshot, None
+        )
+        self.assertEqual(len(plan["entities"]), 1)
+        self.assertEqual(plan["entities"][0]["name"], "Ardahan")
+        self.assertEqual(
+            plan["entities"][0]["state_patch"],
+            {"appearance": {"outfit": {"tshirt": "red"}}},
+        )
+
+    def test_fallback_ordinary_capitalized_words_never_become_entities(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        for message in (
+            "The red shirt",
+            "Bright red shirt",
+            "The phone is on",
+        ):
+            with self.subTest(message=message):
+                plan = build_fallback_plan(message, {"entities": []}, None)
+                self.assertEqual(plan, empty_plan())
+                names = [entity["name"] for entity in plan["entities"]]
+                self.assertNotIn("The", names)
+                self.assertNotIn("Bright", names)
+
+    def test_fallback_explicit_character_creation_applies_colour_and_phone(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        plan = build_fallback_plan(
+            "Karakter Arda kırmızı tişört giyiyor, telefonu açıyor",
+            {"entities": []},
+            None,
+        )
+        self.assertEqual(len(plan["entities"]), 1)
+        self.assertEqual(plan["entities"][0]["name"], "Arda")
+        self.assertEqual(
+            plan["entities"][0]["state_patch"],
+            {
+                "appearance": {"outfit": {"tshirt": "red"}},
+                "props": {"phone_01": {"state": "on"}},
+            },
+        )
 
     def test_fallback_name_only_creation_requires_explicit_character_context(self):
         from agent_app.film_planner import build_fallback_plan
