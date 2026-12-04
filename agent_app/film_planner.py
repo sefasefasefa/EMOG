@@ -11,9 +11,11 @@ import re
 from uuid import UUID
 
 from django.db import transaction
+from django.db.models import Q
 
 from . import entity_system
 from .film_world import (
+    MAX_RECENT_SHOTS,
     apply_world_entity_patch,
     build_continuity_snapshot,
     ensure_world_entity,
@@ -30,7 +32,8 @@ from .models import (
 )
 
 
-_JSON = {}
+_TEXT_OR_NULL = {"type": ["string", "null"]}
+_SCALAR = {"type": ["string", "number", "boolean", "null"]}
 _STRING_LIST = {"type": "array", "items": {"type": "string", "minLength": 1}}
 _VEC3 = {
     "type": "array",
@@ -40,7 +43,7 @@ _VEC3 = {
 }
 _COLOR = {
     "anyOf": [
-        {"type": ["string", "null"]},
+        _TEXT_OR_NULL,
         {
             "type": "array",
             "minItems": 3,
@@ -48,6 +51,227 @@ _COLOR = {
             "items": {"type": "number"},
         },
     ]
+}
+_TRANSFORM_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "position": _VEC3,
+        "rotation": _VEC3,
+        "scale": _VEC3,
+    },
+}
+_POSE_BONE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "position": _VEC3,
+        "rotation": _VEC3,
+        "scale": _VEC3,
+    },
+}
+# Dynamic bone/prop/color names remain valid, but every dynamic value has a
+# closed schema.  No arbitrary object is accepted merely because its key is
+# a legitimate canonical identifier.
+_POSE_MAP_SCHEMA = {
+    "type": "object",
+    "additionalProperties": _POSE_BONE_SCHEMA,
+}
+_BONE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "name": _TEXT_OR_NULL,
+        "parent": _TEXT_OR_NULL,
+        "head": _VEC3,
+        "tail": _VEC3,
+        "length": {"type": "number", "minimum": 0},
+        "roll": {"type": "number"},
+        "rest_transform": _TRANSFORM_SCHEMA,
+    },
+}
+_BONES_SCHEMA = {
+    "anyOf": [
+        {"type": "array", "items": _BONE_SCHEMA},
+        {"type": "object", "additionalProperties": _BONE_SCHEMA},
+    ]
+}
+_FACE_SCHEMA = {
+    "anyOf": [
+        _TEXT_OR_NULL,
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "shape": _TEXT_OR_NULL,
+                "reference": _TEXT_OR_NULL,
+                "features": {
+                    "type": "object",
+                    "additionalProperties": _SCALAR,
+                },
+            },
+        },
+    ]
+}
+_BODY_PROPORTIONS_SCHEMA = {
+    "anyOf": [
+        _TEXT_OR_NULL,
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "build": _TEXT_OR_NULL,
+                "height": {"type": "number", "minimum": 0},
+                "shoulder_width": {"type": "number", "minimum": 0},
+                "hip_width": {"type": "number", "minimum": 0},
+                "arm_length": {"type": "number", "minimum": 0},
+                "leg_length": {"type": "number", "minimum": 0},
+                "measurements": {
+                    "type": "object",
+                    "additionalProperties": {"type": "number"},
+                },
+            },
+        },
+    ]
+}
+_OUTFIT_VALUE_SCHEMA = {
+    "anyOf": [
+        _TEXT_OR_NULL,
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "color": _COLOR,
+                "material": _TEXT_OR_NULL,
+                "style": _TEXT_OR_NULL,
+                "pattern": _TEXT_OR_NULL,
+                "details": {
+                    "type": "object",
+                    "additionalProperties": _SCALAR,
+                },
+            },
+        },
+    ]
+}
+_ACCESSORIES_SCHEMA = {
+    "anyOf": [
+        _OUTFIT_VALUE_SCHEMA,
+        {"type": "array", "items": _OUTFIT_VALUE_SCHEMA},
+    ]
+}
+_SURFACE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "color": _COLOR,
+        "metalness": {"type": "number", "minimum": 0, "maximum": 1},
+        "roughness": {"type": "number", "minimum": 0, "maximum": 1},
+    },
+}
+_HAIR_SCHEMA = {
+    "anyOf": [
+        _TEXT_OR_NULL,
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "color": _COLOR,
+                "style": _TEXT_OR_NULL,
+                "length": _TEXT_OR_NULL,
+                "texture": _TEXT_OR_NULL,
+            },
+        },
+    ]
+}
+_SKIN_SCHEMA = {
+    "anyOf": [
+        _TEXT_OR_NULL,
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"color": _COLOR, "tone": _TEXT_OR_NULL},
+        },
+    ]
+}
+_APPEARANCE_MATERIAL_SCHEMA = {"anyOf": [_TEXT_OR_NULL, _SURFACE_SCHEMA]}
+_CONSTRAINT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["type"],
+    "properties": {
+        "type": {"type": "string", "minLength": 1},
+        "target": _TEXT_OR_NULL,
+        "body_a": _TEXT_OR_NULL,
+        "body_b": _TEXT_OR_NULL,
+        "anchor": _VEC3,
+        "axis": _VEC3,
+        "limits": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "min": {"type": "number"},
+                "max": {"type": "number"},
+            },
+        },
+        "stiffness": {"type": "number", "minimum": 0},
+        "damping": {"type": "number", "minimum": 0},
+    },
+}
+_IMPULSE_PROPERTIES = {
+    "enabled": {"type": "boolean"},
+    "force": _VEC3,
+    "torque": _VEC3,
+    "duration": {"type": "number", "minimum": 0},
+}
+_TIMELINE_PARAMS_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": _IMPULSE_PROPERTIES,
+}
+_PHYSICS_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "enabled": {"type": "boolean"},
+        "body": _TEXT_OR_NULL,
+        "mass": {"type": ["number", "null"], "minimum": 0},
+        "collider": _TEXT_OR_NULL,
+        "constraints": {"type": "array", "items": _CONSTRAINT_SCHEMA},
+        "gravity": _VEC3,
+        "damping": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "velocity": _VEC3,
+        "angular_velocity": _VEC3,
+        "last_impulse": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": _IMPULSE_PROPERTIES,
+        },
+    },
+}
+_KEYFRAME_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "anyOf": [{"required": ["time"]}, {"required": ["t"]}],
+    "properties": {
+        "time": {"type": "number", "minimum": 0, "maximum": 36000},
+        "t": {"type": "number", "minimum": 0, "maximum": 36000},
+        "node_id": {"type": ["string", "number", "null"]},
+        "target_node_id": {"type": ["string", "number", "null"]},
+        "target": _TEXT_OR_NULL,
+        "action": _TEXT_OR_NULL,
+        "params": _TIMELINE_PARAMS_SCHEMA,
+        "transform": _TRANSFORM_SCHEMA,
+        "pose": _POSE_MAP_SCHEMA,
+        "physics": _PHYSICS_SCHEMA,
+    },
+}
+_RENDER_MATERIAL_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        **_SURFACE_SCHEMA["properties"],
+        "texture_asset_id": {"type": ["string", "null"], "minLength": 1},
+    },
 }
 
 _CAMERA_SCHEMA = {
@@ -101,7 +325,7 @@ _PROP_SCHEMA = {
         "state": {"type": ["string", "null"]},
         "open": {"type": "boolean"},
         "screen": _SCREEN_SCHEMA,
-        "asset_id": {"type": ["string", "null"]},
+        "asset_id": {"type": ["string", "null"], "minLength": 1},
         "transform": {
             "type": "object",
             "additionalProperties": False,
@@ -124,8 +348,8 @@ _STATE_PATCH_SCHEMA = {
             "properties": {
                 "name": {"type": "string"},
                 "class": {"type": ["string", "null"]},
-                "face": _JSON,
-                "body_proportions": _JSON,
+                "face": _FACE_SCHEMA,
+                "body_proportions": _BODY_PROPORTIONS_SCHEMA,
                 "voice_id": {"type": ["string", "null"]},
                 "locked_fields": _STRING_LIST,
             },
@@ -138,7 +362,7 @@ _STATE_PATCH_SCHEMA = {
                     "type": "object",
                     "additionalProperties": False,
                     "properties": {
-                        key: _JSON
+                        key: _OUTFIT_VALUE_SCHEMA
                         for key in (
                             "tshirt",
                             "shirt",
@@ -157,10 +381,10 @@ _STATE_PATCH_SCHEMA = {
                     "type": "object",
                     "additionalProperties": _COLOR,
                 },
-                "hair": _JSON,
-                "skin": _JSON,
-                "material": _JSON,
-                "accessories": _JSON,
+                "hair": _HAIR_SCHEMA,
+                "skin": _SKIN_SCHEMA,
+                "material": _APPEARANCE_MATERIAL_SCHEMA,
+                "accessories": _ACCESSORIES_SCHEMA,
             },
         },
         "transform": {
@@ -176,9 +400,9 @@ _STATE_PATCH_SCHEMA = {
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "rig": {"type": ["string", "null"]},
-                "pose": {"type": "object", "additionalProperties": {"type": "object"}},
-                "bones": {"type": ["array", "object"]},
+                "rig": _TEXT_OR_NULL,
+                "pose": _POSE_MAP_SCHEMA,
+                "bones": _BONES_SCHEMA,
             },
         },
         "model": {
@@ -213,66 +437,22 @@ _STATE_PATCH_SCHEMA = {
             "additionalProperties": False,
             "properties": {
                 "clips": {"type": "array", "items": {"type": "string"}},
-                "active": {"type": ["string", "null"]},
-                "active_action": {"type": ["string", "null"]},
-                "pose": {"type": "object", "additionalProperties": {"type": "object"}},
-                "keyframes": {"type": "array", "items": {"type": "object"}},
+                "active": _TEXT_OR_NULL,
+                "active_action": _TEXT_OR_NULL,
+                "pose": _POSE_MAP_SCHEMA,
+                "keyframes": {"type": "array", "items": _KEYFRAME_SCHEMA},
                 "last_duration": {"type": "number", "minimum": 0},
             },
         },
-        "physics": {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "enabled": {"type": "boolean"},
-                "body": {"type": ["string", "null"]},
-                "mass": {"type": ["number", "null"], "minimum": 0},
-                "collider": {"type": ["string", "null"]},
-                "constraints": {"type": "array", "items": {"type": "object"}},
-                "gravity": _VEC3,
-                "damping": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
-                "velocity": _VEC3,
-                "angular_velocity": _VEC3,
-                "last_impulse": {
-                    "type": ["object", "null"],
-                    "additionalProperties": False,
-                    "properties": {
-                        "enabled": {"type": "boolean"},
-                        "force": _VEC3,
-                        "torque": _VEC3,
-                        "duration": {"type": "number", "minimum": 0},
-                    },
-                },
-            },
-        },
+        "physics": _PHYSICS_SCHEMA,
         "render": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "visible": {"type": "boolean"},
-                "material": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "color": _COLOR,
-                        "metalness": {"type": "number", "minimum": 0, "maximum": 1},
-                        "roughness": {"type": "number", "minimum": 0, "maximum": 1},
-                        "texture_asset_id": {"type": ["string", "null"]},
-                    },
-                },
+                "material": _RENDER_MATERIAL_SCHEMA,
             },
         },
-    },
-}
-
-_TIMELINE_PARAMS_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "properties": {
-        "enabled": {"type": "boolean"},
-        "force": _VEC3,
-        "torque": _VEC3,
-        "duration": {"type": "number", "minimum": 0},
     },
 }
 
@@ -400,15 +580,19 @@ def _manual_schema_validate(value, schema, path="plan"):
     This runs even when jsonschema is installed, making the no-dependency path
     identical for every allowlist, nested type and numeric constraint.
     """
-    for alternative in schema.get("anyOf", []):
-        try:
-            _manual_schema_validate(value, alternative, path)
-        except ValueError:
-            continue
+    alternatives = schema.get("anyOf")
+    if alternatives:
+        # ``anyOf`` only decides whether the value matches one branch; the
+        # sibling keywords of the parent schema still have to be enforced.
+        # Returning early here would let nested extras slip through.
+        for alternative in alternatives:
+            try:
+                _manual_schema_validate(value, alternative, path)
+            except ValueError:
+                continue
+            break
         else:
-            return
-    if "anyOf" in schema:
-        raise ValueError(f"{path} does not match an allowed schema")
+            raise ValueError(f"{path} does not match an allowed schema")
 
     expected = schema.get("type")
     if expected is not None:
@@ -537,33 +721,230 @@ def _snapshot_entity_names(snapshot):
     return names
 
 
-def _fallback_name(message, snapshot, has_recognized_edit):
-    folded = message.casefold()
+# A colour only becomes an edit when the sentence also says what is coloured.
+# Without that explicit context the fallback would invent wardrobe changes.
+_COLOR_TARGETS = (
+    "tişört",
+    "tshirt",
+    "t-shirt",
+    "gömlek",
+    "gomlek",
+    "shirt",
+    "elbise",
+    "dress",
+    "pantolon",
+    "pants",
+    "etek",
+    "skirt",
+    "ayakkabı",
+    "ayakkabi",
+    "shoes",
+    "ceket",
+    "jacket",
+    "mont",
+    "coat",
+    "kıyafet",
+    "kiyafet",
+    "outfit",
+    "clothing",
+    "renk",
+    "rengi",
+    "color",
+    "giyiyor",
+    "giyin",
+    "giydi",
+    "wear",
+    "wearing",
+)
+_PHONE_TOKENS = ("telefon", "phone")
+_MESSAGE_TOKENS = ("mesaj", "message")
+# Words that look like names but never are; using them as entity names would
+# invent canonical entities out of ordinary sentences.
+_NAME_STOP_WORDS = set(_COLORS)
+_NAME_PREFIX_STOP_WORDS = {
+    "mesaj",
+    "message",
+    "telefon",
+    "phone",
+    "karakter",
+    "character",
+    "kisi",
+    "person",
+    "actor",
+    "oyuncu",
+}
+_NEGATION_RE = re.compile(
+    r"(?<!\w)(yok|yoktur|değil|deyil|olmıyor|olmuyor|not|never|no)(?!\w)",
+    re.IGNORECASE,
+)
+_PHONE_OPEN_RE = re.compile(
+    r"(?<!\w)(açıyor|aciyor|açılıyor|acilmiyor|açık|acik|açtı|acti|acildi|"
+    r"açildi|turned on|turns on|is on|opens|opened|open|aç)(?!\w)"
+)
+_QUOTED_RE = re.compile(r'"([^"\n]+)"|“([^”\n]+)”|\'([^\'\n]+)\'|«([^»\n]+)»')
+_CHARACTER_CONTEXT_RE = re.compile(
+    r"(?<!\w)(?i:karakter|character|kişi|kisi|person|actor|oyuncu)(?!\w)\s+"
+    r"([A-ZÇĞİÖŞÜ][\wÇĞİÖŞÜçğıöşü-]*)"
+)
+_NAME_TOKEN_RE = r"[A-ZÇĞİÖŞÜ][\wÇĞİÖŞÜçğıöşü-]*"
+# Turkish possessive/case suffixes may follow a canonical name.  The bare
+# suffix forms are deliberately excluded: "Ar" must not match the "Arda" of
+# "Ardahan" just because "Ar" + "da" is a legal-looking suffix.
+_NAME_SUFFIX_PATTERN = (
+    r"(?:['’](?:nın|nin|nun|nün|ın|in|un|ün|sı|si|su|sü|sını|sini|sunu|sünu|"
+    r"daki|eki|lar|ler)"
+    r"|y(?:ın|in|un|ün|ı|i|u|ü))?"
+)
+
+
+def _contains_token(text, tokens):
+    """Casefolded prefix match anchored at a word start."""
+    return _find_token(text, tokens) is not None
+
+
+def _find_token(text, tokens):
+    """Return the earliest casefolded token match anchored at a word start."""
+    best = None
+    for token in tokens:
+        match = re.search(rf"(?<!\w){re.escape(token)}", text)
+        if match and (best is None or match.start() < best.start()):
+            best = match
+    return best
+
+
+def _is_negated(text, start, end, window=16):
+    """True when a negation appears right before or after a matched phrase."""
+    before = text[max(0, start - window):start]
+    after = text[end:end + window]
+    return bool(_NEGATION_RE.search(before) or _NEGATION_RE.search(after))
+
+
+def _detect_color(folded):
+    """Return the canonical colour of an explicit wardrobe edit, or ``None``."""
     matches = []
-    for index, name in enumerate(_snapshot_entity_names(snapshot)):
-        position = folded.find(name.casefold())
-        if position >= 0:
-            matches.append((position, index, name))
-    if matches:
-        return min(matches)[2]
-
-    # A lone existing entity is the deterministic target of a context-free edit.
-    names = _snapshot_entity_names(snapshot)
-    if has_recognized_edit and len(names) == 1:
-        return names[0]
-
-    match = re.match(r"^\s*([A-ZÇĞİÖŞÜ][\wÇĞİÖŞÜçğıöşü-]*)", message)
-    return match.group(1) if match else None
+    for token, canonical in _COLORS.items():
+        match = re.search(rf"(?<!\w){re.escape(token)}(?!\w)", folded)
+        if match:
+            matches.append((match.start(), match.end(), canonical))
+    if not matches:
+        return None
+    start, end, canonical = min(matches, key=lambda item: (item[0], -item[1]))
+    if not _contains_token(folded, _COLOR_TARGETS):
+        return None
+    if _is_negated(folded, start, end):
+        return None
+    return canonical
 
 
-def _quoted_text(message):
-    match = re.search(
-        r'"([^"\n]+)"|“([^”\n]+)”|\'([^\'\n]+)\'|«([^»\n]+)»',
-        message,
+def _quoted_match(message):
+    return _QUOTED_RE.search(message)
+
+
+def _detect_phone(message, folded):
+    """Return the phone patch of an explicit phone edit, or ``None``."""
+    if not _contains_token(folded, _PHONE_TOKENS):
+        return None
+
+    phone = {}
+    open_match = _PHONE_OPEN_RE.search(folded)
+    if open_match and not _is_negated(folded, open_match.start(), open_match.end()):
+        phone["state"] = "on"
+
+    screen = {}
+    quoted = _quoted_match(message)
+    text = None
+    if quoted is not None and not _is_negated(message, quoted.start(), quoted.end()):
+        text = next((group.strip() for group in quoted.groups() if group), None)
+    if text is None:
+        text_match = re.search(
+            r"ekranda\s+(.+?)\s+(?:yazıyor|yaziyor|yazar)\b",
+            message,
+            flags=re.IGNORECASE,
+        )
+        if text_match and not _is_negated(
+            message, text_match.start(), text_match.end()
+        ):
+            text = text_match.group(1).strip()
+
+    message_match = _find_token(folded, _MESSAGE_TOKENS)
+    message_ok = bool(message_match) and not _is_negated(
+        folded, message_match.start(), message_match.end()
     )
+    if text or message_ok:
+        screen["app"] = "messages"
+    if text:
+        screen["text"] = text
+
+    if screen.get("app"):
+        anne_match = re.search(r"(?<!\w)anne", folded)
+        if anne_match and not _is_negated(
+            folded, anne_match.start(), anne_match.end()
+        ):
+            screen["from"] = "Anne"
+
+    if screen:
+        phone["screen"] = screen
+    return phone or None
+
+
+def _match_snapshot_name(folded, snapshot):
+    """Find the canonical name that the message mentions exactly.
+
+    Names match as whole words (allowing Turkish possessive suffixes), so a
+    shorter name is never selected for a longer, different one.
+    """
+    best = None
+    for index, name in enumerate(_snapshot_entity_names(snapshot)):
+        pattern = (
+            rf"(?<!\w){re.escape(name.casefold())}"
+            rf"{_NAME_SUFFIX_PATTERN}(?!\w)"
+        )
+        match = re.search(pattern, folded)
+        if not match:
+            continue
+        candidate = (match.start(), -len(name), index, name)
+        if best is None or candidate < best:
+            best = candidate
+    return best[3] if best else None
+
+
+def _starts_with_name(message):
+    match = re.match(rf"^\s*({_NAME_TOKEN_RE})", message)
     if not match:
         return None
-    return next((group.strip() for group in match.groups() if group), None)
+    token = match.group(1)
+    folded = token.casefold()
+    # Stop words are matched by prefix so inflected forms ("Mesajı") are not
+    # mistaken for character names either.
+    if folded in _NAME_STOP_WORDS:
+        return None
+    if any(folded.startswith(stop) for stop in _NAME_PREFIX_STOP_WORDS):
+        return None
+    return token
+
+
+def _fallback_name(message, folded, snapshot, has_recognized_edit):
+    """Resolve the entity a fallback edit applies to.
+
+    Returns ``(name, explicit_context)``.  ``explicit_context`` is true only
+    when the message itself introduced the character ("Karakter Arda"), which
+    is the single case where an entity may be created without an edit.
+    """
+    context_match = _CHARACTER_CONTEXT_RE.search(message)
+    if context_match:
+        return context_match.group(1), True
+
+    snapshot_name = _match_snapshot_name(folded, snapshot)
+    if snapshot_name:
+        return snapshot_name, False
+
+    # A lone existing entity is the deterministic target of a context-free
+    # edit, but only when the sentence does not name somebody else.
+    names = _snapshot_entity_names(snapshot)
+    if has_recognized_edit and len(names) == 1 and not _starts_with_name(message):
+        return names[0], False
+
+    return _starts_with_name(message), False
 
 
 def build_fallback_plan(message, snapshot, shot):
@@ -575,62 +956,21 @@ def build_fallback_plan(message, snapshot, shot):
         raise ValueError("snapshot must be an object")
 
     folded = message.casefold()
-    color_matches = []
-    for token, canonical in _COLORS.items():
-        match = re.search(
-            rf"(?<!\w){re.escape(token.casefold())}(?!\w)", folded
-        )
-        if match:
-            color_matches.append((match.start(), canonical))
-    color = min(color_matches)[1] if color_matches else None
-
-    phone_context = any(token in folded for token in ("telefon", "phone"))
-    phone_open = phone_context and any(
-        token in folded
-        for token in (
-            "aç",
-            "ac ",
-            "açık",
-            "acik",
-            "açıyor",
-            "aciyor",
-            "open",
-            "turn on",
-            "is on",
-        )
-    )
-    screen_text = _quoted_text(message) if phone_context else None
-    if phone_context and screen_text is None:
-        text_match = re.search(
-            r"ekranda\s+(.+?)\s+(?:yazıyor|yaziyor|yazar)\b",
-            message,
-            flags=re.IGNORECASE,
-        )
-        if text_match:
-            screen_text = text_match.group(1).strip()
-
-    screen = {}
-    if screen_text or "mesaj" in folded or "message" in folded:
-        screen["app"] = "messages"
-    if "anne" in folded:
-        screen["from"] = "Anne"
-    if screen_text:
-        screen["text"] = screen_text
-
     patch = {}
+
+    color = _detect_color(folded)
     if color:
         patch["appearance"] = {"outfit": {"tshirt": color}}
-    if phone_open or screen:
-        phone = {}
-        if phone_open:
-            phone["state"] = "on"
-        if screen:
-            phone["screen"] = screen
+
+    phone = _detect_phone(message, folded)
+    if phone:
         patch["props"] = {"phone_01": phone}
 
-    name = _fallback_name(message, snapshot, bool(patch))
+    name, explicit_context = _fallback_name(message, folded, snapshot, bool(patch))
     entities = []
-    if name:
+    # Without a recognized edit the fallback must not invent a world change;
+    # only an explicit "Karakter <name>" may introduce an entity.
+    if name and (patch or explicit_context):
         entities.append(
             {"name": name, "kind": "character", "state_patch": patch}
         )
@@ -698,12 +1038,38 @@ def _asset_from_reference(reference, *, project, entity, user):
 
 
 def _validate_patch_assets(patch, *, project, entity, user):
-    model = patch.get("model", {})
-    _asset_from_reference(
-        model.get("primary_asset_id"), project=project, entity=entity, user=user
-    )
-    for reference in model.get("source_assets", []):
-        _asset_from_reference(reference, project=project, entity=entity, user=user)
+    """Validate every asset reference the state schema accepts.
+
+    ``model``, ``props`` and ``render`` may all carry asset ids, so each one
+    has to pass the same UUID/project/entity/owner checks before any state is
+    written.
+    """
+    model = patch.get("model") or {}
+    if isinstance(model, dict):
+        _asset_from_reference(
+            model.get("primary_asset_id"), project=project, entity=entity, user=user
+        )
+        for reference in model.get("source_assets") or []:
+            _asset_from_reference(reference, project=project, entity=entity, user=user)
+
+    props = patch.get("props") or {}
+    if isinstance(props, dict):
+        for prop in props.values():
+            if isinstance(prop, dict):
+                _asset_from_reference(
+                    prop.get("asset_id"), project=project, entity=entity, user=user
+                )
+
+    render = patch.get("render") or {}
+    if isinstance(render, dict):
+        material = render.get("material") or {}
+        if isinstance(material, dict):
+            _asset_from_reference(
+                material.get("texture_asset_id"),
+                project=project,
+                entity=entity,
+                user=user,
+            )
 
 
 def _upsert_entity_node(scene, entity, *, project, user):
@@ -760,9 +1126,64 @@ def _upsert_entity_node(scene, entity, *, project, user):
 def _scene_bindings(scene):
     return list(
         SceneBinding.objects.filter(scene=scene)
-        .select_related("node", "world_entity")
+        .select_related("node", "node__asset", "node__asset__scene", "world_entity")
         .order_by("created_at", "id")
     )
+
+
+def _validate_scene_bindings(scene, bindings, *, project, user):
+    """Reject scene graphs that disagree with the canonical world.
+
+    Every binding used by the shot must point at a node of the same scene and
+    an entity of the same project, the node identity must agree with the
+    binding, and any node asset must be an owned asset of that same entity.
+    """
+    for binding in bindings:
+        node = binding.node
+        entity = binding.world_entity
+        if node is None or entity is None:
+            raise ValueError("scene binding is missing its node or world entity")
+        if node.scene_id != scene.id or entity.project_id != project.id:
+            raise ValueError("scene contains a cross-project or cross-scene binding")
+
+        components = node.components if isinstance(node.components, dict) else {}
+        identity = components.get("identity")
+        if not isinstance(identity, dict):
+            raise ValueError("scene binding node has no canonical identity")
+        if identity.get("stable_id") != str(entity.id):
+            raise ValueError("scene binding node stable_id does not match its world entity")
+        if identity.get("world_entity_id") != str(entity.id):
+            raise ValueError(
+                "scene binding node world_entity_id does not match its world entity"
+            )
+
+        if binding.world_asset_id:
+            bound_asset = _asset_from_reference(
+                str(binding.world_asset_id),
+                project=project,
+                entity=entity,
+                user=user,
+            )
+            if bound_asset.world_entity_id != binding.world_entity_id:
+                raise ValueError("scene binding asset belongs to a different entity")
+
+        if node.asset_id:
+            scene_asset = node.asset
+            if scene_asset is None:
+                raise ValueError("scene binding node asset no longer exists")
+            if scene_asset.user_id != user.id:
+                raise ValueError("scene node asset is not owned by the project user")
+            if scene_asset.scene is not None and scene_asset.scene.user_id != user.id:
+                raise ValueError("scene node asset library is not owned by the project user")
+            linked = WorldAsset.objects.filter(
+                project=project,
+                world_entity=entity,
+                scene_asset=scene_asset,
+            ).exists()
+            if not linked:
+                raise ValueError(
+                    "scene node asset is not linked to the bound world entity"
+                )
 
 
 def _resolve_timeline_target(target, bindings):
@@ -789,7 +1210,7 @@ def _resolve_timeline_target(target, bindings):
     identity = (node.components or {}).get("identity", {})
     if identity.get("stable_id") != str(entity.id):
         raise ValueError("timeline target stable_id does not match its world entity")
-    if identity.get("world_entity_id", str(entity.id)) != str(entity.id):
+    if identity.get("world_entity_id") != str(entity.id):
         raise ValueError("timeline target world_entity_id does not match its binding")
     return binding
 
@@ -835,6 +1256,42 @@ def _apply_timeline_actions(scene, actions, bindings):
     return timeline, continuity_ids
 
 
+def _carry_over_entity_ids(project, shot, current_ids):
+    """Keep the entities earlier shots established in the continuity context.
+
+    Editing one character must not drop the other characters a previous shot
+    introduced, so the ids carried by the earlier shots' continuity snapshots
+    are merged with the ids this plan touches.  The helper keeps the hard
+    bounds (at most ``MAX_ENTITY_SNAPSHOTS`` entities and five recent shots).
+    """
+    ids = [entity_id for entity_id in current_ids if entity_id]
+    if shot is None:
+        return ids
+
+    prior_shots = (
+        FilmShot.objects.filter(project=project)
+        .filter(
+            Q(sequence__order__lt=shot.sequence.order)
+            | Q(sequence_id=shot.sequence_id, order__lt=shot.order)
+        )
+        .order_by("-sequence__order", "-order", "-created_at", "-id")[:MAX_RECENT_SHOTS]
+    )
+    for prior in prior_shots:
+        snapshot = prior.continuity_snapshot
+        if not isinstance(snapshot, dict):
+            continue
+        entities = snapshot.get("entities")
+        if not isinstance(entities, list):
+            continue
+        for entity in entities:
+            if not isinstance(entity, dict):
+                continue
+            entity_id = entity.get("id")
+            if isinstance(entity_id, str) and entity_id and entity_id not in ids:
+                ids.append(entity_id)
+    return ids
+
+
 def apply_plan(plan, *, project, shot, user):
     """Validate and atomically apply a structured plan to one owned shot."""
     clean = validate_plan(plan)
@@ -851,6 +1308,12 @@ def apply_plan(plan, *, project, shot, user):
         )
         _ownership_and_scene_read_only(project, shot, user)
         scene = _ownership_and_scene(project, shot, user, clean["scene_updates"])
+
+        # The whole scene graph has to agree with the canonical world before
+        # anything is written, not only the bindings a plan happens to touch.
+        _validate_scene_bindings(
+            scene, _scene_bindings(scene), project=project, user=user
+        )
 
         settings_data = dict(scene.settings or {})
         if not isinstance(scene.settings, dict):
@@ -921,18 +1384,7 @@ def apply_plan(plan, *, project, shot, user):
                 updated_entity_ids.append(entity_id)
 
         bindings = _scene_bindings(scene)
-        for binding in bindings:
-            if binding.node.scene_id != scene.id or binding.world_entity.project_id != project.id:
-                raise ValueError("scene contains a cross-project or cross-scene binding")
-            if binding.world_asset_id:
-                bound_asset = _asset_from_reference(
-                    str(binding.world_asset_id),
-                    project=project,
-                    entity=binding.world_entity,
-                    user=user,
-                )
-                if bound_asset.world_entity_id != binding.world_entity_id:
-                    raise ValueError("scene binding asset belongs to a different entity")
+        _validate_scene_bindings(scene, bindings, project=project, user=user)
         timeline, action_entity_ids = _apply_timeline_actions(
             scene, clean["timeline_actions"], bindings
         )
@@ -942,6 +1394,7 @@ def apply_plan(plan, *, project, shot, user):
             for entity_id in action_entity_ids
             if entity_id not in updated_entity_ids
         ]
+        continuity_ids = _carry_over_entity_ids(project, shot, continuity_ids)
         continuity = build_continuity_snapshot(
             project,
             shot=shot,
