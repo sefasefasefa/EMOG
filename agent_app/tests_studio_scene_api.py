@@ -37,6 +37,66 @@ class StudioSceneApiTests(TestCase):
         self.assertIn("jobs-list", body)
         self.assertEqual(resp.get("X-Frame-Options"), "SAMEORIGIN")
 
+    def test_studio_page_has_film_tab(self):
+        self._auth(self.user)
+        resp = self.client.get("/studio/")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.content.decode("utf-8")
+        self.assertIn('data-tab="film"', body)
+        self.assertIn('data-studio-tab="film"', body)
+        self.assertIn('aria-controls="studio-tab-film"', body)
+        self.assertIn('id="film-edit-input"', body)
+        self.assertIn('<label for="film-chat-input"', body)
+        self.assertIn('<textarea id="film-chat-input"', body)
+        self.assertIn('placeholder="Örn. Karakter Arda', body)
+        self.assertIn('id="film-send"', body)
+        for element_id in (
+            "studio-tab-film",
+            "film-project",
+            "film-sequence",
+            "film-shot",
+            "film-shot-status",
+            "film-viewer-host",
+            "film-play",
+            "film-pause",
+            "film-scrub",
+            "film-entities",
+            "film-assets",
+            "film-continuity",
+            "film-state-patch",
+            "film-save-state",
+            "film-asset-file",
+            "film-asset-entity",
+            "film-upload-asset",
+            "film-convert-asset",
+            "film-conversion-status",
+            "film-status",
+            "film-notes",
+        ):
+            with self.subTest(element_id=element_id):
+                self.assertIn(f'id="{element_id}"', body)
+        for endpoint_hook in (
+            "/api/film/projects/",
+            "/api/film/entities/",
+            "/api/film/sequences/",
+            "/describe/",
+            "/edit/",
+            "/analyze/",
+            "/convert/",
+            "/api/3d-jobs/",
+            "state_patch",
+            "source: 'manual'",
+            "event.shiftKey",
+            "event.ctrlKey",
+        ):
+            with self.subTest(endpoint_hook=endpoint_hook):
+                self.assertIn(endpoint_hook, body)
+        self.assertRegex(body, r"try\s*\{\s*initViewer\(\);\s*\}\s*catch")
+        self.assertIn("WebGL unavailable; Film API controls remain available.", body)
+        film_script = body.split("// ===== Film world", 1)[1].split("// ===== Studio tabs", 1)[0]
+        self.assertNotIn(".innerHTML =", film_script)
+        self.assertNotIn(".insertAdjacentHTML", film_script)
+
     def test_scenes_requires_auth(self):
         resp = self.client.get("/api/scenes/")
         self.assertEqual(resp.status_code, 401)
