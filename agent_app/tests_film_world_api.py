@@ -1152,6 +1152,35 @@ class FilmDescribeEditApiTests(TransactionTestCase):
         self.assertEqual(resp.json()["code"], "invalid_plan")
         self.assertEqual(self._mutation_state(), baseline)
 
+    def test_response_encoding_failure_rolls_back_all_state(self):
+        """A failure while encoding the response must undo every write."""
+        baseline = self._mutation_state()
+
+        def unserializable_shot(shot):
+            return {"id": str(shot.id), "broken": object()}
+
+        with mock.patch.object(
+            film_views, "_serialize_shot", side_effect=unserializable_shot
+        ):
+            with self.assertRaises(TypeError):
+                self._post("describe", {"message": "Arda mavi tişört giyiyor"})
+
+        self.assertEqual(self._mutation_state(), baseline)
+        self.assertEqual(WorldEntityStateRevision.objects.count(), 0)
+        self.assertEqual(SceneNode.objects.count(), 0)
+        self.shot.refresh_from_db()
+        self.assertEqual(self.shot.prompt, "original prompt")
+        self.assertEqual(self.shot.summary, "original summary")
+        self.assertEqual(self.shot.status, "draft")
+        self.assertEqual(self.shot.continuity_snapshot, {"original": True})
+        self.entity.refresh_from_db()
+        self.assertEqual(self.entity.state, {"identity": {"name": "Arda"}})
+        self.scene.refresh_from_db()
+        self.assertEqual(self.scene.name, "Original scene")
+        self.assertEqual(
+            self.scene.settings["timeline"], {"fps": 24, "duration": 4}
+        )
+
     def test_malformed_request_fields_return_400_before_planning(self):
         asset = WorldAsset.objects.create(project=self.project, kind="3d_model")
         valid_id = str(asset.id)
@@ -1191,6 +1220,7 @@ class FilmDescribeEditApiTests(TransactionTestCase):
                     resp = self._post("describe", payload)
                     self.assertEqual(resp.status_code, 400, resp.content)
                     self.assertFalse(resp.json()["ok"])
+                    self.assertEqual(resp.json()["code"], "invalid_request")
                     self.assertEqual(self._mutation_state(), baseline)
             malformed = self.client.post(
                 f"/api/film/shots/{self.shot.id}/describe/",
@@ -1202,6 +1232,42 @@ class FilmDescribeEditApiTests(TransactionTestCase):
             self.assertEqual(non_object.status_code, 400, non_object.content)
         planner.assert_not_called()
         self.assertEqual(self._mutation_state(), baseline)
+
+    def test_malformed_json_body_returns_400_invalid_request_without_mutation(self):
+        baseline = self._mutation_state()
+        url = f"/api/film/shots/{self.shot.id}/describe/"
+
+        with mock.patch.object(
+            film_views, "build_plan_or_fallback", create=True
+        ) as planner:
+            malformed = self.client.post(
+                url, data="{not-json", content_type="application/json"
+            )
+            self.assertEqual(malformed.status_code, 400, malformed.content)
+            self.assertFalse(malformed.json()["ok"])
+            self.assertEqual(malformed.json()["code"], "invalid_request")
+
+            non_object = self.client.post(
+                url,
+                data=json.dumps(["not", "an", "object"]),
+                content_type="application/json",
+            )
+            self.assertEqual(non_object.status_code, 400, non_object.content)
+            self.assertFalse(non_object.json()["ok"])
+            self.assertEqual(non_object.json()["code"], "invalid_request")
+
+        planner.assert_not_called()
+        self.assertEqual(self._mutation_state(), baseline)
+
+    def test_unrelated_endpoints_keep_invalid_json_error_code(self):
+        malformed = self.client.post(
+            "/api/film/projects/",
+            data="{not-json",
+            content_type="application/json",
+        )
+        self.assertEqual(malformed.status_code, 400, malformed.content)
+        self.assertFalse(malformed.json()["ok"])
+        self.assertEqual(malformed.json()["code"], "invalid_json")
 
     def test_valid_attachment_reference_forms_are_accepted(self):
         asset = WorldAsset.objects.create(
@@ -1222,6 +1288,91 @@ class FilmDescribeEditApiTests(TransactionTestCase):
                     resp.json()["updated_entity_ids"], [str(self.entity.id)]
                 )
         self.assertEqual(WorldAsset.objects.count(), 1)
+
+    def test_configured_planner_receives_normalized_attachment_ids(self):
+        first = WorldAsset.objects.create(project=self.project, kind="3d_model")
+        second = WorldAsset.objects.create(project=self.project, kind="3d_model")
+        captured = {}
+
+        def planner(**kwargs):
+            captured.update(kwargs)
+            return self._empty_plan()
+
+        with override_settings(FILM_PLANNER=planner):
+            resp = self._post(
+                "describe",
+                {
+                    "message": "Arda kırmızı tişört giyiyor",
+                    "attachments": [
+                        {"asset_id": str(second.id)},
+                        str(first.id).upper(),
+                    ],
+                },
+            )
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(
+            captured.get("attachment_asset_ids"), [str(second.id), str(first.id)]
+        )
+        self.assertTrue(
+            all(
+                isinstance(value, str)
+                for value in captured.get("attachment_asset_ids", [])
+            )
+        )
+        self.assertEqual(captured.get("message"), "Arda kırmızı tişört giyiyor")
+
+    def test_configured_planner_output_is_strictly_validated(self):
+        asset = WorldAsset.objects.create(project=self.project, kind="3d_model")
+        captured = {}
+
+        def planner(**kwargs):
+            captured.update(kwargs)
+            return "make Arda taller"
+
+        baseline = self._mutation_state()
+        with override_settings(FILM_PLANNER=planner):
+            resp = self._post(
+                "describe",
+                {
+                    "message": "Arda kırmızı tişört giyiyor",
+                    "attachments": [str(asset.id)],
+                },
+            )
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json()["code"], "invalid_plan")
+        self.assertEqual(captured.get("attachment_asset_ids"), [str(asset.id)])
+        self.assertEqual(self._mutation_state(), baseline)
+
+    def test_invalid_attachments_are_never_forwarded_to_planner(self):
+        asset = WorldAsset.objects.create(project=self.project, kind="3d_model")
+        captured = []
+
+        def planner(**kwargs):
+            captured.append(kwargs)
+            return self._empty_plan()
+
+        baseline = self._mutation_state()
+        payloads = (
+            {"message": "Arda", "attachments": [{"url": "https://evil.test/a.glb"}]},
+            {
+                "message": "Arda",
+                "attachments": [{"asset_id": str(asset.id), "path": "C:/secret"}],
+            },
+            {"message": "Arda", "attachments": ["https://example.com/a.glb"]},
+            {"message": "Arda", "attachments": [{"asset_id": str(asset.id), "x": 1}]},
+        )
+
+        with override_settings(FILM_PLANNER=planner):
+            for payload in payloads:
+                with self.subTest(payload=payload):
+                    resp = self._post("describe", payload)
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json()["code"], "invalid_request")
+
+        self.assertEqual(captured, [])
+        self.assertEqual(self._mutation_state(), baseline)
 
     def test_foreign_cross_project_and_missing_attachments_are_404(self):
         owned = WorldAsset.objects.create(project=self.project, kind="3d_model")

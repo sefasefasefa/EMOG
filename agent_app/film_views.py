@@ -79,11 +79,12 @@ def _parse_json_body(request):
     return data
 
 
-def _read_json(request):
+def _read_json(request, *, error_code="invalid_json"):
+    """Parse a JSON object body, answering with ``error_code`` on failure."""
     try:
         return _parse_json_body(request), None
     except ValueError as exc:
-        return None, _json_error(str(exc), status=400, code="invalid_json")
+        return None, _json_error(str(exc), status=400, code=error_code)
 
 
 def _require_user(request):
@@ -133,7 +134,12 @@ def _shot_for_user(shot_id, user):
 
 
 def _validate_describe_edit_payload(data, project):
-    """Validate a describe/edit request without mutating the world."""
+    """Validate a describe/edit request without mutating the world.
+
+    Returns the normalized message and the canonical ids of the validated
+    attachments, in request order.  Only same-project ``WorldAsset`` ids are
+    accepted; URLs, file paths and unvalidated objects are rejected.
+    """
     raw_message = data.get("message")
     if not isinstance(raw_message, str):
         raise ValueError("message must be a string")
@@ -153,6 +159,7 @@ def _validate_describe_edit_payload(data, project):
             f"attachments must contain at most {FILM_ATTACHMENT_LIMIT} items"
         )
 
+    attachment_asset_ids = []
     for attachment in attachments:
         if isinstance(attachment, str):
             asset_reference = attachment
@@ -176,7 +183,8 @@ def _validate_describe_edit_payload(data, project):
             id=asset_id,
             project=project,
         )
-    return message
+        attachment_asset_ids.append(str(asset_id))
+    return message, attachment_asset_ids
 
 
 def _world_asset_for_user(asset_id, user):
@@ -854,11 +862,13 @@ def _describe_edit_shot_api(request, shot_id, source):
         return err
     shot = _shot_for_user(shot_id, user)
 
-    data, err = _read_json(request)
+    data, err = _read_json(request, error_code="invalid_request")
     if err:
         return err
     try:
-        message = _validate_describe_edit_payload(data, shot.project)
+        message, attachment_asset_ids = _validate_describe_edit_payload(
+            data, shot.project
+        )
     except ValueError as exc:
         return _json_error(str(exc), status=400, code="invalid_request")
 
@@ -873,6 +883,7 @@ def _describe_edit_shot_api(request, shot_id, source):
             snapshot=snapshot,
             shot=shot,
             user=user,
+            attachment_asset_ids=attachment_asset_ids,
         )
     except Exception as exc:
         logger.warning("Film planner failed: %s", exc)
@@ -885,8 +896,11 @@ def _describe_edit_shot_api(request, shot_id, source):
         return _json_error("Planner output is invalid", status=400, code="invalid_plan")
 
     try:
-        # The outer transaction keeps the applied world state, shot metadata,
-        # and serialized response in one atomic unit.
+        # The outer transaction keeps the applied world state, shot metadata
+        # and the encoded response in one atomic unit.  The response is built
+        # inside the block because ``JsonResponse`` encodes eagerly: an
+        # encoding failure must roll the world changes back instead of
+        # committing them behind a 500.
         with transaction.atomic():
             result = apply_plan(
                 plan,
@@ -898,11 +912,12 @@ def _describe_edit_shot_api(request, shot_id, source):
             )
             shot.refresh_from_db()
             payload = {"ok": True, "shot": _serialize_shot(shot), **result}
+            response = JsonResponse(payload)
     except ValueError as exc:
         logger.info("Film plan could not be applied: %s", exc)
         return _json_error("Planner output is invalid", status=400, code="invalid_plan")
 
-    return JsonResponse(payload)
+    return response
 
 
 @require_http_methods(["POST"])

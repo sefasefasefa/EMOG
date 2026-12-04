@@ -6,6 +6,7 @@ transaction so a rejected plan cannot leave a partially edited scene behind.
 """
 
 import copy
+import inspect
 import math
 import re
 from uuid import UUID
@@ -958,22 +959,84 @@ def build_fallback_plan(message, snapshot, shot):
     )
 
 
-def build_plan_or_fallback(*, message, snapshot, shot, user):
+def _normalize_attachment_asset_ids(attachment_asset_ids):
+    """Validate and canonicalize WorldAsset ids handed to a planner.
+
+    Only plain UUID strings are accepted, so a planner can never receive an
+    arbitrary URL, a file path or an unvalidated request object.
+    """
+    if attachment_asset_ids is None:
+        return None
+    if not isinstance(attachment_asset_ids, (list, tuple)):
+        raise ValueError("attachment_asset_ids must be a list of WorldAsset ids")
+    normalized = []
+    for value in attachment_asset_ids:
+        if not isinstance(value, str):
+            raise ValueError(
+                "attachment_asset_ids must contain WorldAsset id strings"
+            )
+        try:
+            normalized.append(str(UUID(value)))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "attachment_asset_ids must contain valid WorldAsset UUIDs"
+            ) from exc
+    return normalized
+
+
+def _planner_accepts_keyword(planner, keyword):
+    """Report whether a configured planner can receive ``keyword``."""
+    try:
+        parameters = inspect.signature(planner).parameters
+    except (TypeError, ValueError):
+        return False
+    parameter = parameters.get(keyword)
+    if parameter is not None:
+        return parameter.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(
+        item.kind is inspect.Parameter.VAR_KEYWORD
+        for item in parameters.values()
+    )
+
+
+def build_plan_or_fallback(
+    *, message, snapshot, shot, user, attachment_asset_ids=None
+):
     """Build a validated plan, using the deterministic offline fallback.
+
+    ``attachment_asset_ids`` carries the canonical ids of the attachments the
+    caller already validated (owner and project scoped).  The deterministic
+    fallback may ignore them.  A configured ``FILM_PLANNER`` receives them
+    only when its signature accepts the keyword, so planners written before
+    this option keep working unchanged.
 
     ``FILM_PLANNER`` may point to a callable planner for deployments that
     provide one.  Its output is never trusted directly: the same strict
     validator used by the offline path is applied before it can reach the
     world write path.
     """
+    normalized_ids = _normalize_attachment_asset_ids(attachment_asset_ids)
     planner = getattr(settings, "FILM_PLANNER", None)
     if planner is None:
         return build_fallback_plan(message, snapshot, shot)
 
     if not callable(planner):
         raise ValueError("FILM_PLANNER must be callable")
+    planner_kwargs = {
+        "message": message,
+        "snapshot": snapshot,
+        "shot": shot,
+        "user": user,
+    }
+    if normalized_ids is not None and _planner_accepts_keyword(
+        planner, "attachment_asset_ids"
+    ):
+        planner_kwargs["attachment_asset_ids"] = normalized_ids
     try:
-        plan = planner(message=message, snapshot=snapshot, shot=shot, user=user)
+        plan = planner(**planner_kwargs)
     except ValueError:
         raise
     except Exception as exc:

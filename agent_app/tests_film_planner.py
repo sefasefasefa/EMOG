@@ -542,6 +542,75 @@ class FilmPlannerValidationTests(SimpleTestCase):
                         )
 
 
+    def test_build_plan_or_fallback_forwards_normalized_attachment_ids(self):
+        from agent_app.film_planner import build_plan_or_fallback
+
+        captured = {}
+
+        def planner(**kwargs):
+            captured.update(kwargs)
+            return empty_plan()
+
+        asset_id = "3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+        with override_settings(FILM_PLANNER=planner):
+            result = build_plan_or_fallback(
+                message="Arda",
+                snapshot={"entities": []},
+                shot=None,
+                user=None,
+                attachment_asset_ids=[asset_id.upper()],
+            )
+
+        self.assertEqual(result, empty_plan())
+        self.assertEqual(captured.get("attachment_asset_ids"), [asset_id])
+
+    def test_build_plan_or_fallback_keeps_legacy_planners_working(self):
+        from agent_app.film_planner import build_plan_or_fallback
+
+        seen = {}
+
+        def legacy_planner(message, snapshot, shot, user):
+            seen["message"] = message
+            return empty_plan()
+
+        with override_settings(FILM_PLANNER=legacy_planner):
+            result = build_plan_or_fallback(
+                message="Arda",
+                snapshot={"entities": []},
+                shot=None,
+                user=None,
+                attachment_asset_ids=["3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"],
+            )
+
+        self.assertEqual(result, empty_plan())
+        self.assertEqual(seen["message"], "Arda")
+
+    def test_build_plan_or_fallback_rejects_unvalidated_attachment_ids(self):
+        from agent_app.film_planner import build_plan_or_fallback
+
+        def planner(**kwargs):  # pragma: no cover - must never be reached
+            raise AssertionError("planner must not be called")
+
+        invalid_values = (
+            "not-a-list",
+            [7],
+            [{"asset_id": "3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"}],
+            ["https://example.com/a.glb"],
+            ["not-a-uuid"],
+        )
+        for invalid in invalid_values:
+            with self.subTest(invalid=invalid):
+                with override_settings(FILM_PLANNER=planner):
+                    with self.assertRaises(ValueError):
+                        build_plan_or_fallback(
+                            message="Arda",
+                            snapshot={"entities": []},
+                            shot=None,
+                            user=None,
+                            attachment_asset_ids=invalid,
+                        )
+
+
 class FilmPlannerApplyTests(TestCase):
     def setUp(self):
         self.user = User.objects.create(email="planner@example.com", username="planner")
