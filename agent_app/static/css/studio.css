@@ -760,6 +760,43 @@
   box-shadow: 0 0 0 3px var(--accent-bg);
 }
 .film-selector-row select:disabled { opacity: .55; cursor: not-allowed; }
+.film-create-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  gap: 8px 10px;
+  align-items: end;
+  margin-top: 2px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-strong);
+}
+.film-create-field { min-width: 0; }
+.film-create-field > label {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--fg-subtle);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+}
+.film-create-field input {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 11px;
+}
+.film-create-field input::placeholder { color: var(--fg-subtle); }
+.film-create-field input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-bg);
+}
+.film-create-row .btn { white-space: nowrap; }
 .film-shot-readout { min-width: 92px; padding-bottom: 2px; }
 .film-status-pill {
   display: inline-block;
@@ -936,6 +973,8 @@
 @media (max-width: 1180px) {
   .film-project-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .film-shot-readout { align-self: center; }
+  .film-create-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .film-create-row .btn { width: 100%; }
   .film-workspace { grid-template-columns: minmax(0, 1fr) 292px; }
   .film-stage { grid-column: 1 / -1; grid-row: 1; }
   .film-library { grid-column: 1; grid-row: 2; }
@@ -973,6 +1012,8 @@
   .media-card { padding: 14px; }
   .media-row { grid-template-columns: minmax(0, 1fr); }
   .film-project-bar { grid-template-columns: minmax(0, 1fr); padding: 11px; }
+  .film-create-row { grid-template-columns: minmax(0, 1fr); }
+  .film-create-row .btn { width: 100%; }
   .film-selector-row { flex-wrap: wrap; }
   .film-selector-row select { flex-basis: 100%; }
   .film-selector-row .btn { width: 100%; }

@@ -1,4 +1,5 @@
-﻿import tempfile
+﻿import re
+import tempfile
 from pathlib import Path
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -96,6 +97,85 @@ class StudioSceneApiTests(TestCase):
         film_script = body.split("// ===== Film world", 1)[1].split("// ===== Studio tabs", 1)[0]
         self.assertNotIn(".innerHTML =", film_script)
         self.assertNotIn(".insertAdjacentHTML", film_script)
+
+    def test_studio_film_tab_has_accessible_creation_and_keyboard_controls(self):
+        self._auth(self.user)
+        resp = self.client.get("/studio/")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.content.decode("utf-8")
+        for field_id in ("film-project-name", "film-sequence-name", "film-shot-name"):
+            with self.subTest(field_id=field_id):
+                self.assertIn(f'id="{field_id}"', body)
+                self.assertIn(f'for="{field_id}"', body)
+        self.assertIn('id="film-key-hint"', body)
+        self.assertIn('aria-describedby="film-key-hint"', body)
+        self.assertIn("aria-busy", body)
+        self.assertIn("event.key === 'ArrowRight'", body)
+        self.assertIn("event.key === 'ArrowLeft'", body)
+        self.assertIn("filmState.continuity", body)
+        # The shared timeline renderer calls into the Film console, so the
+        # Film state object has to exist before that renderer is declared.
+        self.assertLess(
+            body.index("const filmState"), body.index("function renderTimelineUI")
+        )
+        film_script = body.split("// ===== Film world", 1)[1].split("</script>", 1)[0]
+        # The Film console uses inline labelled fields instead of blocking
+        # browser dialogs.
+        self.assertNotIn("prompt(", film_script)
+
+    def test_studio_film_composer_reports_inline_validation_errors(self):
+        """The composer must show its own validation error, not a native bubble.
+
+        The native ``required`` constraint blocks the ``submit`` event, so the
+        explicit empty-message branch in ``submitFilmComposer`` would never run
+        and the inline status would keep a stale message.  The form therefore
+        opts out of native validation and validates in JavaScript instead.
+        """
+        self._auth(self.user)
+        resp = self.client.get("/studio/")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.content.decode("utf-8")
+        match = re.search(r'<form[^>]*id="film-edit-input"[^>]*>', body)
+        self.assertIsNotNone(match)
+        self.assertIn("novalidate", match.group(0))
+        self.assertIn("Sahne betimlemesi veya düzenleme talimatı gerekli.", body)
+
+    def test_studio_viewer_controls_survive_a_failed_webgl_init(self):
+        """3D-only viewer buttons must not throw when WebGL is unavailable.
+
+        The Film tab mounts the shared viewer, so its toolbar is visible in
+        the Film workspace.  ``initViewer()`` can fail (no WebGL context); the
+        viewer controls then have to be guarded and disabled instead of
+        raising uncaught ``TypeError``s.
+        """
+        self._auth(self.user)
+        resp = self.client.get("/studio/")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.content.decode("utf-8")
+        self.assertIn("function disableViewerControls", body)
+        for guard in (
+            "if (!camera || !controls) return;",
+            "if (!grid) return;",
+        ):
+            with self.subTest(guard=guard):
+                self.assertIn(guard, body)
+        # The guard has to be wired to the WebGL failure path.
+        self.assertRegex(
+            body,
+            r"catch\s*\(viewerError\)\s*\{[^}]*disableViewerControls\(\)",
+        )
+
+    def test_studio_tab_initialization_is_idempotent(self):
+        """Re-initialising the tabs must not duplicate listeners."""
+        self._auth(self.user)
+        resp = self.client.get("/studio/")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.content.decode("utf-8")
+        self.assertIn("_studioTabsInitialized", body)
+        self.assertRegex(
+            body,
+            r"function initStudioTabs\(\)\s*\{\s*if \(_studioTabsInitialized\) return;",
+        )
 
     def test_scenes_requires_auth(self):
         resp = self.client.get("/api/scenes/")
