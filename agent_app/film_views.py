@@ -20,7 +20,12 @@ from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_http_methods
 
 from . import scene_generation
-from .film_world import apply_world_entity_patch, ensure_world_entity
+from .film_planner import apply_plan, build_plan_or_fallback, validate_plan
+from .film_world import (
+    apply_world_entity_patch,
+    build_continuity_snapshot,
+    ensure_world_entity,
+)
 from .media_validation import (
     InvalidMediaError,
     SCENE_ASSET_ALLOWED_EXTENSIONS,
@@ -51,6 +56,8 @@ FILM_LIBRARY_SCENE_NAME = "Film Asset Library"
 ANALYSIS_TEXT_LIMIT = 2000
 ANALYSIS_TAG_LIMIT = 120
 PROMPT_TEXT_LIMIT = 2000
+FILM_MESSAGE_TEXT_LIMIT = 2000
+FILM_ATTACHMENT_LIMIT = 20
 
 
 def _json_error(message, status=400, **extra):
@@ -123,6 +130,53 @@ def _shot_for_user(shot_id, user):
         id=_uuid_or_404(shot_id, "Invalid shot id"),
         project__user=user,
     )
+
+
+def _validate_describe_edit_payload(data, project):
+    """Validate a describe/edit request without mutating the world."""
+    raw_message = data.get("message")
+    if not isinstance(raw_message, str):
+        raise ValueError("message must be a string")
+    if len(raw_message) > FILM_MESSAGE_TEXT_LIMIT:
+        raise ValueError(
+            f"message must be at most {FILM_MESSAGE_TEXT_LIMIT} characters"
+        )
+    message = raw_message.strip()
+    if not message:
+        raise ValueError("message must not be empty")
+
+    attachments = data.get("attachments", [])
+    if not isinstance(attachments, list):
+        raise ValueError("attachments must be a list")
+    if len(attachments) > FILM_ATTACHMENT_LIMIT:
+        raise ValueError(
+            f"attachments must contain at most {FILM_ATTACHMENT_LIMIT} items"
+        )
+
+    for attachment in attachments:
+        if isinstance(attachment, str):
+            asset_reference = attachment
+        elif isinstance(attachment, dict) and set(attachment) == {"asset_id"}:
+            asset_reference = attachment.get("asset_id")
+            if not isinstance(asset_reference, str):
+                raise ValueError("attachment asset_id must be a string")
+        else:
+            raise ValueError(
+                "attachments must contain WorldAsset ids or {asset_id: ...} objects"
+            )
+        try:
+            asset_id = UUID(asset_reference)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "attachments must contain valid WorldAsset UUID references"
+            ) from exc
+        # A valid but unavailable/foreign asset is intentionally hidden as 404.
+        get_object_or_404(
+            WorldAsset,
+            id=asset_id,
+            project=project,
+        )
+    return message
 
 
 def _world_asset_for_user(asset_id, user):
@@ -791,6 +845,74 @@ def film_shots_api(request, sequence_id):
     return JsonResponse(
         {"ok": True, "shot": _serialize_shot(shot)}, status=201
     )
+
+
+def _describe_edit_shot_api(request, shot_id, source):
+    """Plan and atomically apply one describe/edit request to an owned shot."""
+    user, err = _require_user(request)
+    if err:
+        return err
+    shot = _shot_for_user(shot_id, user)
+
+    data, err = _read_json(request)
+    if err:
+        return err
+    try:
+        message = _validate_describe_edit_payload(data, shot.project)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400, code="invalid_request")
+
+    snapshot = build_continuity_snapshot(
+        shot.project,
+        shot=shot,
+        last_n_shots=5,
+    )
+    try:
+        plan = build_plan_or_fallback(
+            message=message,
+            snapshot=snapshot,
+            shot=shot,
+            user=user,
+        )
+    except Exception as exc:
+        logger.warning("Film planner failed: %s", exc)
+        return _json_error("Planner output is invalid", status=400, code="invalid_plan")
+
+    try:
+        plan = validate_plan(plan)
+    except (TypeError, ValueError) as exc:
+        logger.info("Film plan validation failed: %s", exc)
+        return _json_error("Planner output is invalid", status=400, code="invalid_plan")
+
+    try:
+        # The outer transaction keeps the applied world state, shot metadata,
+        # and serialized response in one atomic unit.
+        with transaction.atomic():
+            result = apply_plan(
+                plan,
+                project=shot.project,
+                shot=shot,
+                user=user,
+                source=source,
+                message=message,
+            )
+            shot.refresh_from_db()
+            payload = {"ok": True, "shot": _serialize_shot(shot), **result}
+    except ValueError as exc:
+        logger.info("Film plan could not be applied: %s", exc)
+        return _json_error("Planner output is invalid", status=400, code="invalid_plan")
+
+    return JsonResponse(payload)
+
+
+@require_http_methods(["POST"])
+def film_shot_describe_api(request, shot_id):
+    return _describe_edit_shot_api(request, shot_id, source="prompt")
+
+
+@require_http_methods(["POST"])
+def film_shot_edit_api(request, shot_id):
+    return _describe_edit_shot_api(request, shot_id, source="edit")
 
 
 def _parse_bool_flag(value, field, default=True):

@@ -3,7 +3,7 @@ import copy
 import math
 from unittest import mock
 
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from agent_app.film_world import (
     MAX_ENTITY_SNAPSHOTS,
@@ -479,6 +479,67 @@ class FilmPlannerValidationTests(SimpleTestCase):
             plan["entities"],
             [{"name": "Arda", "kind": "character", "state_patch": {}}],
         )
+
+    @override_settings(FILM_PLANNER=None)
+    def test_build_plan_or_fallback_defaults_to_deterministic_offline_plan(self):
+        from agent_app.film_planner import build_plan_or_fallback
+
+        first = build_plan_or_fallback(
+            message="Karakter Arda",
+            snapshot={"entities": []},
+            shot=None,
+            user=None,
+        )
+        second = build_plan_or_fallback(
+            message="Karakter Arda",
+            snapshot={"entities": []},
+            shot=None,
+            user=None,
+        )
+
+        expected = {
+            "entities": [
+                {"name": "Arda", "kind": "character", "state_patch": {}}
+            ],
+            "scene_updates": {},
+            "timeline_actions": [],
+            "notes": [],
+        }
+        self.assertEqual(first, expected)
+        self.assertEqual(second, expected)
+
+    def test_build_plan_or_fallback_validates_configured_planner_output(self):
+        from agent_app.film_planner import build_plan_or_fallback
+
+        def valid_planner(**kwargs):
+            return empty_plan()
+
+        def free_form_planner(**kwargs):
+            return "make Arda taller"
+
+        def failing_planner(**kwargs):
+            raise RuntimeError("planner unavailable")
+
+        with override_settings(FILM_PLANNER=valid_planner):
+            self.assertEqual(
+                build_plan_or_fallback(
+                    message="Arda",
+                    snapshot={"entities": []},
+                    shot=None,
+                    user=None,
+                ),
+                empty_plan(),
+            )
+        for configured in (free_form_planner, failing_planner, "not-callable"):
+            with self.subTest(configured=configured):
+                with override_settings(FILM_PLANNER=configured):
+                    with self.assertRaises(ValueError):
+                        build_plan_or_fallback(
+                            message="Arda",
+                            snapshot={"entities": []},
+                            shot=None,
+                            user=None,
+                        )
 
 
 class FilmPlannerApplyTests(TestCase):

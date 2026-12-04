@@ -9,7 +9,7 @@ from unittest import mock
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, TransactionTestCase, override_settings
 
-from agent_app import tokens
+from agent_app import film_views, film_world, tokens
 from agent_app.models import (
     FilmProject,
     FilmSequence,
@@ -888,6 +888,415 @@ class FilmWorldApiTests(TransactionTestCase):
         entity = WorldEntity.objects.get(id=entity_id)
         self.assertEqual(entity.state["appearance"]["hair"], "dark")
         self.assertFalse(entity.revisions.exists())
+
+
+class FilmDescribeEditApiTests(TransactionTestCase):
+    """Describe/edit requests must produce validated, playable shot updates."""
+
+    def setUp(self):
+        self.user = User.objects.create(
+            email="film-director@example.com", username="film-director"
+        )
+        self.other = User.objects.create(
+            email="film-director-other@example.com",
+            username="film-director-other",
+        )
+        self.project = FilmProject.objects.create(user=self.user, title="Film")
+        self.sequence = FilmSequence.objects.create(
+            project=self.project, name="Sequence", order=1
+        )
+        self.scene = Scene.objects.create(
+            user=self.user,
+            name="Original scene",
+            settings={
+                "timeline": {"fps": 24, "duration": 4},
+                "camera": {"position": [4, 3, 5], "fov": 45},
+            },
+        )
+        self.entity = WorldEntity.objects.create(
+            project=self.project,
+            canonical_name="Arda",
+            kind="character",
+            state={"identity": {"name": "Arda"}},
+        )
+        self.shot = FilmShot.objects.create(
+            project=self.project,
+            sequence=self.sequence,
+            scene=self.scene,
+            order=1,
+            title="Shot 1",
+            prompt="original prompt",
+            summary="original summary",
+            status="draft",
+            continuity_snapshot={"original": True},
+        )
+        self.client.defaults["HTTP_HOST"] = "testserver"
+        self._auth()
+
+    def _auth(self, user=None):
+        self.client.cookies["emog_at"] = tokens.create_access_token(
+            user or self.user
+        )
+
+    def _post(self, action, payload, shot=None):
+        shot = shot or self.shot
+        return self.client.post(
+            f"/api/film/shots/{shot.id}/{action}/",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+
+    @staticmethod
+    def _empty_plan():
+        return {
+            "entities": [],
+            "scene_updates": {},
+            "timeline_actions": [],
+            "notes": [],
+        }
+
+    def _mutation_state(self):
+        return {
+            "shots": list(
+                FilmShot.objects.order_by("id").values(
+                    "id",
+                    "scene_id",
+                    "prompt",
+                    "summary",
+                    "status",
+                    "continuity_snapshot",
+                    "updated_at",
+                )
+            ),
+            "entities": list(
+                WorldEntity.objects.order_by("id").values(
+                    "id", "canonical_name", "state", "components", "updated_at"
+                )
+            ),
+            "scenes": list(
+                Scene.objects.order_by("id").values(
+                    "id", "name", "settings", "updated_at"
+                )
+            ),
+            "revisions": WorldEntityStateRevision.objects.count(),
+            "nodes": SceneNode.objects.count(),
+            "bindings": SceneBinding.objects.count(),
+            "assets": WorldAsset.objects.count(),
+        }
+
+    def test_describe_returns_playable_payload_and_updates_shot(self):
+        message = 'Arda telefonu açıyor, ekranda anneden "Neredesin?" mesajı var'
+
+        resp = self._post("describe", {"message": message})
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        body = resp.json()
+        self.assertEqual(
+            set(body),
+            {
+                "ok",
+                "shot",
+                "scene",
+                "timeline",
+                "camera",
+                "continuity",
+                "updated_entity_ids",
+                "notes",
+            },
+        )
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["updated_entity_ids"], [str(self.entity.id)])
+        self.assertEqual(body["shot"]["id"], str(self.shot.id))
+        self.assertEqual(body["shot"]["scene_id"], body["scene"]["id"])
+        self.assertEqual(body["shot"]["prompt"], message)
+        self.assertEqual(body["shot"]["summary"], message)
+        self.assertEqual(body["shot"]["status"], "ready")
+        self.assertEqual(body["shot"]["continuity_snapshot"], body["continuity"])
+        self.assertEqual(body["scene"]["settings"]["timeline"], body["timeline"])
+        self.assertEqual(body["scene"]["settings"]["camera"], body["camera"])
+        self.assertIn("tracks", body["timeline"])
+        self.assertLessEqual(len(body["continuity"]["recent_shots"]), 5)
+        self.assertEqual(len(body["scene"]["nodes"]), 1)
+        node = body["scene"]["nodes"][0]
+        self.assertEqual(node["components"]["identity"]["stable_id"], str(self.entity.id))
+        self.assertEqual(
+            node["components"]["props"]["phone_01"]["screen"]["text"],
+            "Neredesin?",
+        )
+
+        self.shot.refresh_from_db()
+        self.assertEqual(self.shot.prompt, message)
+        self.assertEqual(self.shot.summary, message)
+        self.assertEqual(self.shot.status, "ready")
+        self.assertEqual(self.shot.continuity_snapshot, body["continuity"])
+        self.assertEqual(str(self.shot.scene_id), body["scene"]["id"])
+        revision = self.entity.revisions.get(shot=self.shot)
+        self.assertEqual(revision.source, "prompt")
+
+    def test_edit_reuses_entity_and_records_distinct_source_label(self):
+        describe = self._post(
+            "describe", {"message": "Arda kırmızı tişört giyiyor"}
+        )
+        self.assertEqual(describe.status_code, 200, describe.content)
+        second_scene = Scene.objects.create(user=self.user, name="Second scene")
+        second_shot = FilmShot.objects.create(
+            project=self.project,
+            sequence=self.sequence,
+            scene=second_scene,
+            order=2,
+            title="Shot 2",
+        )
+        message = 'Arda telefonu açıyor, ekranda anneden "Neredesin?" mesajı var'
+
+        edited = self._post("edit", {"message": message}, shot=second_shot)
+
+        self.assertEqual(edited.status_code, 200, edited.content)
+        self.assertEqual(WorldEntity.objects.count(), 1)
+        self.assertEqual(edited.json()["updated_entity_ids"], [str(self.entity.id)])
+        self.assertEqual(self.entity.revisions.count(), 2)
+        self.assertEqual(
+            self.entity.revisions.get(shot=self.shot).source, "prompt"
+        )
+        self.assertEqual(
+            self.entity.revisions.get(shot=second_shot).source, "edit"
+        )
+        self.entity.refresh_from_db()
+        self.assertEqual(
+            self.entity.state["appearance"]["outfit"]["tshirt"], "red"
+        )
+        self.assertEqual(
+            self.entity.state["props"]["phone_01"]["screen"]["from"], "Anne"
+        )
+        second_shot.refresh_from_db()
+        self.assertEqual(second_shot.prompt, message)
+        self.assertEqual(second_shot.summary, message)
+        self.assertEqual(second_shot.status, "ready")
+        binding = SceneBinding.objects.get(scene=second_scene)
+        self.assertEqual(binding.world_entity_id, self.entity.id)
+        self.assertEqual(
+            binding.node.components["identity"]["stable_id"], str(self.entity.id)
+        )
+
+    def test_invalid_free_form_and_failed_planners_never_mutate(self):
+        baseline = self._mutation_state()
+        cases = (
+            ("invalid-schema", {**self._empty_plan(), "entities": "bad"}, None),
+            ("free-form", "make Arda taller", None),
+            ("planner-error", None, RuntimeError("planner unavailable")),
+        )
+
+        for name, plan, error in cases:
+            with self.subTest(case=name):
+                patch_kwargs = {"side_effect": error} if error else {"return_value": plan}
+                with mock.patch.object(
+                    film_views,
+                    "build_plan_or_fallback",
+                    create=True,
+                    **patch_kwargs,
+                ), mock.patch.object(
+                    film_views, "apply_plan", create=True
+                ) as apply_mock:
+                    resp = self._post("edit", {"message": "Arda mavi tişört giyiyor"})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertFalse(resp.json()["ok"])
+                self.assertEqual(resp.json()["code"], "invalid_plan")
+                apply_mock.assert_not_called()
+                self.assertEqual(self._mutation_state(), baseline)
+
+    def test_valid_plan_application_failure_rolls_back_everything(self):
+        plan = {
+            "entities": [
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "state_patch": {"appearance": {"outfit": {"tshirt": "blue"}}},
+                }
+            ],
+            "scene_updates": {"name": "Must roll back"},
+            "timeline_actions": [
+                {"time": 0, "action": "wave", "target": "Nobody", "params": {}}
+            ],
+            "notes": [],
+        }
+        baseline = self._mutation_state()
+
+        with mock.patch.object(
+            film_views, "build_plan_or_fallback", create=True, return_value=plan
+        ):
+            resp = self._post("describe", {"message": "Arda mavi tişört giyiyor"})
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json()["code"], "invalid_plan")
+        self.assertEqual(self._mutation_state(), baseline)
+
+    def test_failed_application_rolls_back_partial_shot_metadata(self):
+        baseline = self._mutation_state()
+
+        def fail_after_partial_metadata(plan, **kwargs):
+            shot = kwargs["shot"]
+            shot.prompt = "partial prompt"
+            shot.summary = "partial summary"
+            shot.status = "ready"
+            shot.save(update_fields=["prompt", "summary", "status", "updated_at"])
+            raise ValueError("forced application failure")
+
+        with mock.patch.object(
+            film_views,
+            "apply_plan",
+            create=True,
+            side_effect=fail_after_partial_metadata,
+        ):
+            resp = self._post("describe", {"message": "Arda mavi tişört giyiyor"})
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json()["code"], "invalid_plan")
+        self.assertEqual(self._mutation_state(), baseline)
+
+    def test_malformed_request_fields_return_400_before_planning(self):
+        asset = WorldAsset.objects.create(project=self.project, kind="3d_model")
+        valid_id = str(asset.id)
+        payloads = (
+            {},
+            {"message": None},
+            {"message": False},
+            {"message": 7},
+            {"message": []},
+            {"message": ""},
+            {"message": "   "},
+            {"message": "x" * 2001},
+            {"message": "Arda", "attachments": None},
+            {"message": "Arda", "attachments": {}},
+            {"message": "Arda", "attachments": valid_id},
+            {"message": "Arda", "attachments": [None]},
+            {"message": "Arda", "attachments": [7]},
+            {"message": "Arda", "attachments": [[]]},
+            {"message": "Arda", "attachments": ["not-a-uuid"]},
+            {"message": "Arda", "attachments": ["https://example.com/a.glb"]},
+            {"message": "Arda", "attachments": ["../secret.glb"]},
+            {"message": "Arda", "attachments": [{}]},
+            {"message": "Arda", "attachments": [{"asset_id": 7}]},
+            {
+                "message": "Arda",
+                "attachments": [{"asset_id": valid_id, "url": "https://evil.test"}],
+            },
+            {"message": "Arda", "attachments": [valid_id] * 21},
+        )
+        baseline = self._mutation_state()
+
+        with mock.patch.object(
+            film_views, "build_plan_or_fallback", create=True
+        ) as planner:
+            for payload in payloads:
+                with self.subTest(payload=payload):
+                    resp = self._post("describe", payload)
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertFalse(resp.json()["ok"])
+                    self.assertEqual(self._mutation_state(), baseline)
+            malformed = self.client.post(
+                f"/api/film/shots/{self.shot.id}/describe/",
+                data="{not-json",
+                content_type="application/json",
+            )
+            self.assertEqual(malformed.status_code, 400, malformed.content)
+            non_object = self._post("describe", ["not", "an", "object"])
+            self.assertEqual(non_object.status_code, 400, non_object.content)
+        planner.assert_not_called()
+        self.assertEqual(self._mutation_state(), baseline)
+
+    def test_valid_attachment_reference_forms_are_accepted(self):
+        asset = WorldAsset.objects.create(
+            project=self.project, world_entity=self.entity, kind="3d_model"
+        )
+
+        for reference in (str(asset.id), {"asset_id": str(asset.id)}):
+            with self.subTest(reference=reference):
+                resp = self._post(
+                    "describe",
+                    {
+                        "message": "Arda kırmızı tişört giyiyor",
+                        "attachments": [reference],
+                    },
+                )
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(
+                    resp.json()["updated_entity_ids"], [str(self.entity.id)]
+                )
+        self.assertEqual(WorldAsset.objects.count(), 1)
+
+    def test_foreign_cross_project_and_missing_attachments_are_404(self):
+        owned = WorldAsset.objects.create(project=self.project, kind="3d_model")
+        valid = self._post(
+            "describe",
+            {"message": "Arda kırmızı tişört giyiyor", "attachments": [str(owned.id)]},
+        )
+        self.assertEqual(valid.status_code, 200, valid.content)
+        foreign_project = FilmProject.objects.create(user=self.other, title="Foreign")
+        foreign = WorldAsset.objects.create(project=foreign_project, kind="3d_model")
+        other_project = FilmProject.objects.create(user=self.user, title="Other")
+        cross_project = WorldAsset.objects.create(project=other_project, kind="3d_model")
+        missing_id = "00000000-0000-0000-0000-000000000000"
+        baseline = self._mutation_state()
+
+        for asset_id in (str(foreign.id), str(cross_project.id), missing_id):
+            with self.subTest(asset_id=asset_id):
+                resp = self._post(
+                    "edit",
+                    {"message": "Arda mavi tişört giyiyor", "attachments": [asset_id]},
+                )
+                self.assertEqual(resp.status_code, 404, resp.content)
+                self.assertEqual(self._mutation_state(), baseline)
+
+    def test_auth_owner_scope_and_malformed_shot_ids(self):
+        self.client.cookies.clear()
+        unauthenticated = self._post("describe", {"message": "Arda"})
+        self.assertEqual(unauthenticated.status_code, 401)
+
+        self._auth(self.user)
+        owned = self._post("describe", {"message": "Arda kırmızı tişört giyiyor"})
+        self.assertEqual(owned.status_code, 200, owned.content)
+
+        self._auth(self.other)
+        foreign = self._post("edit", {"message": "Arda mavi tişört giyiyor"})
+        self.assertEqual(foreign.status_code, 404)
+        malformed = self.client.post(
+            "/api/film/shots/not-a-uuid/describe/",
+            data=json.dumps({"message": "Arda"}),
+            content_type="application/json",
+        )
+        self.assertEqual(malformed.status_code, 404)
+
+    def test_pipeline_uses_last_five_shot_snapshot(self):
+        self.shot.order = 7
+        self.shot.save(update_fields=["order"])
+        for order in range(1, 7):
+            FilmShot.objects.create(
+                project=self.project,
+                sequence=self.sequence,
+                order=order,
+                title=f"Prior {order}",
+            )
+        message = "x" * 2000
+
+        with mock.patch.object(
+            film_views,
+            "build_continuity_snapshot",
+            create=True,
+            wraps=film_world.build_continuity_snapshot,
+        ) as snapshot_mock:
+            with mock.patch.object(
+                film_views,
+                "build_plan_or_fallback",
+                create=True,
+                return_value=self._empty_plan(),
+            ) as planner:
+                resp = self._post("describe", {"message": message})
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(snapshot_mock.call_args.kwargs["last_n_shots"], 5)
+        snapshot = planner.call_args.kwargs["snapshot"]
+        self.assertEqual(snapshot["last_n_shots"], 5)
+        self.assertEqual(len(snapshot["recent_shots"]), 5)
+        self.assertEqual(planner.call_args.kwargs["message"], message)
 
 
 class FilmAssetApiTests(TransactionTestCase):

@@ -10,6 +10,7 @@ import math
 import re
 from uuid import UUID
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
 
@@ -29,6 +30,7 @@ from .models import (
     SceneNode,
     WorldAsset,
     WorldEntity,
+    WorldEntityStateRevision,
 )
 
 
@@ -956,6 +958,29 @@ def build_fallback_plan(message, snapshot, shot):
     )
 
 
+def build_plan_or_fallback(*, message, snapshot, shot, user):
+    """Build a validated plan, using the deterministic offline fallback.
+
+    ``FILM_PLANNER`` may point to a callable planner for deployments that
+    provide one.  Its output is never trusted directly: the same strict
+    validator used by the offline path is applied before it can reach the
+    world write path.
+    """
+    planner = getattr(settings, "FILM_PLANNER", None)
+    if planner is None:
+        return build_fallback_plan(message, snapshot, shot)
+
+    if not callable(planner):
+        raise ValueError("FILM_PLANNER must be callable")
+    try:
+        plan = planner(message=message, snapshot=snapshot, shot=shot, user=user)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("film planner failed") from exc
+    return validate_plan(plan)
+
+
 def _ownership_and_scene(project, shot, user, scene_updates):
     if getattr(project, "user_id", None) != getattr(user, "id", None):
         raise ValueError("user does not own the film project")
@@ -1264,9 +1289,18 @@ def _carry_over_entity_ids(project, shot, current_ids):
     return ids
 
 
-def apply_plan(plan, *, project, shot, user):
+def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
     """Validate and atomically apply a structured plan to one owned shot."""
     clean = validate_plan(plan)
+    allowed_sources = {
+        choice[0] for choice in WorldEntityStateRevision.SOURCE_CHOICES
+    }
+    if source not in allowed_sources:
+        raise ValueError(f"unsupported revision source: {source!r}")
+    if message is not None:
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError("shot message must be a non-empty string")
+        message = message.strip()
     # Cheap ownership checks happen before opening the write transaction.  The
     # same invariants are checked again on locked rows below.
     _ownership_and_scene_read_only(project, shot, user)
@@ -1335,7 +1369,7 @@ def apply_plan(plan, *, project, shot, user):
                     },
                     "identity_lock": locks,
                 },
-                source="prompt",
+                source=source,
             )
             if not created and entity.kind != spec["kind"]:
                 raise ValueError("plan kind does not match the canonical world entity")
@@ -1345,7 +1379,7 @@ def apply_plan(plan, *, project, shot, user):
             apply_world_entity_patch(
                 entity,
                 spec["state_patch"],
-                source="prompt",
+                source=source,
                 shot=shot,
                 actor_user=user,
             )
@@ -1375,7 +1409,13 @@ def apply_plan(plan, *, project, shot, user):
         )
         shot.continuity_snapshot = continuity
         shot.scene = scene
-        shot.save(update_fields=["scene", "continuity_snapshot", "updated_at"])
+        update_fields = ["scene", "continuity_snapshot", "updated_at"]
+        if message is not None:
+            shot.prompt = message
+            shot.summary = message
+            shot.status = "ready"
+            update_fields.extend(["prompt", "summary", "status"])
+        shot.save(update_fields=update_fields)
 
         from .scene_views import _serialize_scene
 
