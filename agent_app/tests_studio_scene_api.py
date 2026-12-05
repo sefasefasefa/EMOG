@@ -1,9 +1,13 @@
-﻿import re
+﻿import json
+import re
+import shutil
+import subprocess
 import tempfile
+import unittest
 from pathlib import Path
 
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from agent_app import tokens
 from agent_app.models import (
@@ -15,6 +19,9 @@ from agent_app.models import (
     SceneGenerationJob,
     User,
 )
+
+# The Studio template is the source of truth for the Film console JavaScript.
+STUDIO_TEMPLATE = Path(__file__).resolve().parent / "templates" / "agent_app" / "studio.html"
 
 
 class StudioSceneApiTests(TestCase):
@@ -555,3 +562,769 @@ class StudioSceneApiTests(TestCase):
         )
         self.assertEqual(resp.status_code, 200, resp.content)
 
+
+
+# ---------------------------------------------------------------------------
+# Fix Round 1 - Studio Film console selection guards
+# ---------------------------------------------------------------------------
+# The harness below extracts the real ``state`` / ``filmState`` objects, the
+# real shared ``selectScene()`` and the real Film script block out of the
+# Studio template, wraps them in a tiny DOM/API stub and executes one named
+# scenario against them.  A scenario fails when its guard is removed, so the
+# committed assertions really protect the fix.
+FILM_BEHAVIOUR_HARNESS = r'''// Behavioural harness for the Studio Film console.
+//
+// It loads the real template, extracts the real `state` / `filmState`
+// objects, the real shared `selectScene()` and the real Film script block,
+// wraps them in a tiny DOM/API stub and executes one named scenario.
+//
+// Usage: node film_harness.mjs <studio.html> <scenario>
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const templatePath = process.argv[2];
+const scenarioName = process.argv[3];
+const raw = fs.readFileSync(templatePath, 'utf8');
+
+function extractConstObject(source, name) {
+  const marker = `const ${name} = {`;
+  const start = source.indexOf(marker);
+  if (start < 0) throw new Error(`missing ${name}`);
+  let i = start + marker.length - 1;
+  let depth = 0;
+  for (; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) { i++; break; } }
+  }
+  return source.slice(start, i);
+}
+
+function extractFunction(source, signature) {
+  const start = source.indexOf(signature);
+  if (start < 0) throw new Error(`missing ${signature}`);
+  const brace = source.indexOf('{', start);
+  let i = brace;
+  let depth = 0;
+  for (; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) { i++; break; } }
+  }
+  return source.slice(start, i);
+}
+
+const stateSrc = extractConstObject(raw, 'state');
+const filmStateSrc = extractConstObject(raw, 'filmState');
+const selectSceneSrc = extractFunction(raw, 'async function selectScene(');
+const filmMarkerIndex = raw.indexOf('// ===== Film world');
+if (filmMarkerIndex < 0) throw new Error('missing Film script block');
+const filmStart = raw.indexOf('\n', filmMarkerIndex) + 1;
+const filmEnd = raw.indexOf('// ===== Studio tabs', filmStart);
+if (filmEnd < 0) throw new Error('missing Studio tabs marker');
+const filmBlock = raw.slice(filmStart, filmEnd);
+
+const harness = `
+${stateSrc}
+${filmStateSrc}
+
+class StubClassList {
+  constructor() { this.names = new Set(); }
+  add(...n) { n.forEach(x => this.names.add(x)); }
+  remove(...n) { n.forEach(x => this.names.delete(x)); }
+  contains(n) { return this.names.has(n); }
+  toggle(n, force) {
+    if (force === undefined) { if (this.names.has(n)) this.names.delete(n); else this.names.add(n); }
+    else if (force) this.names.add(n); else this.names.delete(n);
+  }
+}
+
+class StubNode {
+  constructor(tag = 'div') {
+    this.tagName = String(tag).toUpperCase();
+    this.childNodes = [];
+    this.parentNode = null;
+    this._text = '';
+    this.attributes = {};
+    this.dataset = {};
+    this.className = '';
+    this.classList = new StubClassList();
+    this.style = {};
+    this.innerHTML = '';
+    this.disabled = false;
+    this.value = '';
+    this.files = [];
+    this.max = '';
+    this.step = '';
+    this.listeners = new Map();
+    this.isFragment = false;
+  }
+  get textContent() {
+    if (this.childNodes.length) return this.childNodes.map(c => c.textContent).join('');
+    return this._text;
+  }
+  set textContent(value) { this.childNodes = []; this._text = value == null ? '' : String(value); }
+  get children() { return this.childNodes; }
+  setAttribute(name, value) { this.attributes[name] = String(value); if (name === 'class') this.className = String(value); }
+  getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  append(...nodes) { for (const node of nodes) this.appendChild(node); }
+  appendChild(node) {
+    if (!node) return node;
+    if (node.isFragment) { for (const child of node.childNodes.splice(0)) this.appendChild(child); return node; }
+    node.parentNode = this;
+    this.childNodes.push(node);
+    return node;
+  }
+  replaceChildren(...nodes) { this.childNodes = []; this._text = ''; this.append(...nodes); }
+  addEventListener(type, handler) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(handler);
+  }
+  removeEventListener(type, handler) {
+    const list = this.listeners.get(type) || [];
+    const index = list.indexOf(handler);
+    if (index >= 0) list.splice(index, 1);
+  }
+  dispatch(type, event = {}) {
+    const payload = Object.assign({ type, target: this, preventDefault() {} }, event);
+    for (const handler of (this.listeners.get(type) || []).slice()) handler(payload);
+  }
+  focus() { this.focused = true; }
+  requestSubmit() { this.dispatch('submit'); }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+  get firstChild() { return this.childNodes[0] || null; }
+}
+
+const elements = new Map();
+const documentStub = {
+  getElementById(id) {
+    if (!elements.has(id)) elements.set(id, new StubNode('div'));
+    return elements.get(id);
+  },
+  createElement(tag) { return new StubNode(tag); },
+  createTextNode(text) { const node = new StubNode('#text'); node._text = String(text); return node; },
+  createDocumentFragment() { const node = new StubNode('#fragment'); node.isFragment = true; return node; },
+  cookie: '',
+  addEventListener() {},
+};
+
+const windowStub = {
+  addEventListener() {},
+  removeEventListener() {},
+  location: { search: '', origin: 'http://127.0.0.1' },
+};
+
+const document = documentStub;
+const window = windowStub;
+
+const apiCalls = [];
+let apiHandler = null;
+async function api(url, opts = {}) {
+  apiCalls.push({ url, method: String(opts.method || 'GET').toUpperCase(), body: opts.body });
+  if (!apiHandler) throw new Error('no api handler configured for ' + url);
+  return apiHandler(url, opts);
+}
+function getCookie() { return ''; }
+function setStatus() {}
+function stopTimelinePlayback() {}
+function clearCurrentRoot() {}
+function renderSceneMeta() {}
+function renderSceneList() {}
+function renderTimelineUI() { filmRenderTimelineUI(); }
+async function loadAssetsForScene() {}
+async function loadTimeline() {}
+async function previewTimelineAt() {}
+let camera = null;
+let controls = null;
+const _providerInfo = {};
+const el = (id) => documentStub.getElementById(id);
+
+function deferred() {
+  let resolve = null;
+  let reject = null;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+function tick() { return new Promise(resolve => setTimeout(resolve, 0)); }
+function assert(condition, message) {
+  if (!condition) throw new Error('ASSERTION FAILED: ' + message);
+}
+function text(id) { return String(filmEl(id).textContent || ''); }
+function renderedTitles(id) {
+  return filmEl(id).children.map(node => (node.children[0] ? node.children[0].textContent : node.textContent));
+}
+`;
+
+const scenarios = `
+${filmBlock}
+
+const scenarioName = ${JSON.stringify(scenarioName)};
+
+const scenarios = {
+  async finding1_composer_response_is_bound_to_captured_shot() {
+    const shotA = { id: 'shot-a', order: 1, title: 'Shot A', scene_id: 'scene-a', prompt: '' };
+    const shotB = { id: 'shot-b', order: 2, title: 'Shot B', scene_id: 'scene-b', prompt: '' };
+    filmState.active = true;
+    filmState.project = { id: 'project-1', title: 'Film One' };
+    filmState.shots = [shotA, shotB];
+    filmState.shot = shotA;
+    state.filmProjectId = 'project-1';
+    state.filmShotId = 'shot-a';
+    const pending = deferred();
+    apiHandler = (url) => {
+      if (url === '/api/scenes/scene-b/') return { scene: { id: 'scene-b', name: 'Scene B', nodes: [], assets: [] } };
+      if (url.includes('/api/film/shots/shot-a/describe/')) return pending.promise;
+      throw new Error('unexpected api call: ' + url);
+    };
+    filmEl('film-chat-input').value = 'describe this';
+    const composer = submitFilmComposer({ preventDefault() {} });
+    await tick();
+    const describeCall = apiCalls.find(call => call.url.includes('/describe/'));
+    assert(describeCall, 'the composer must issue a describe request');
+    assert(describeCall.url === '/api/film/shots/shot-a/describe/', 'the composer request must use the captured shot id, got ' + describeCall.url);
+    const selection = selectFilmShot('shot-b');
+    await tick();
+    pending.resolve({
+      shot: { ...shotA, prompt: 'updated' },
+      scene: { id: 'scene-a', name: 'Scene A', nodes: [], assets: [] },
+      timeline: { fps: 30, duration: 4, tracks: [], keyframes: [] },
+      notes: ['stale note'],
+    });
+    await Promise.all([composer, selection]);
+    assert(filmState.shot && filmState.shot.id === 'shot-b', 'a late composer response must not replace the active shot');
+    assert(state.selectedId !== 'scene-a', 'a late composer response must not load its own scene');
+    assert(!state.currentScene || state.currentScene.id !== 'scene-a', 'a late composer response must not replace the loaded scene');
+    assert(filmEl('film-chat-input').value === 'describe this', 'a late composer response must not clear the composer input');
+    assert(!text('film-notes').includes('stale note'), 'a late composer response must not write director notes');
+    assert(!text('film-status').includes('oluşturuldu'), 'a late composer response must not report success');
+    return { describe_url: describeCall.url, active_shot: filmState.shot.id };
+  },
+
+  async finding1_upload_response_is_bound_to_captured_project() {
+    filmState.active = true;
+    filmState.projects = [{ id: 'project-1', title: 'One' }, { id: 'project-2', title: 'Two' }];
+    filmState.project = filmState.projects[0];
+    state.filmProjectId = 'project-1';
+    const pending = deferred();
+    apiHandler = (url, opts) => {
+      if (url === '/api/film/projects/project-1/assets/' && opts.method === 'POST') return pending.promise;
+      if (url === '/api/film/projects/project-2/entities/') return { entities: [] };
+      if (url === '/api/film/projects/project-2/sequences/') return { sequences: [] };
+      if (url === '/api/film/projects/project-2/assets/') return { ok: true, assets: [] };
+      throw new Error('unexpected api call: ' + url);
+    };
+    filmEl('film-asset-file').files = [{ name: 'ref.png' }];
+    const upload = uploadFilmAsset({ preventDefault() {} });
+    await tick();
+    const switchPromise = selectFilmProject('project-2');
+    await tick();
+    pending.resolve({ asset: { id: 'asset-1', project_id: 'project-1', name: 'ref.png', kind: '2d_image', status: 'ready' } });
+    await Promise.all([upload, switchPromise]);
+    assert(filmState.project && filmState.project.id === 'project-2', 'the active project must stay project-2');
+    assert(!filmState.projectAssets.some(asset => asset.id === 'asset-1'), 'a late upload response must not be cached under the newly selected project');
+    assert(filmState.selectedAssetKey !== 'asset-1', 'a late upload response must not select an asset of the previous project');
+    assert(!apiCalls.some(call => call.url.includes('/api/film/assets/asset-1/analyze/')), 'a late upload response must not continue with the previous project asset');
+    assert(!text('film-asset-status').includes('Yükleme tamamlandı'), 'a late upload response must not report the upload as finished for the current project');
+    return { assets: filmState.projectAssets.map(asset => asset.id) };
+  },
+
+  async finding2_empty_shot_option_clears_viewer() {
+    filmState.active = true;
+    filmState.project = { id: 'project-1', title: 'Film One' };
+    filmState.sequences = [{ id: 'seq-1', name: 'Seq 1', order: 1 }];
+    filmState.sequence = filmState.sequences[0];
+    filmState.shots = [{ id: 'shot-1', title: 'Shot 1', order: 1, scene_id: 'scene-1' }];
+    filmState.shot = filmState.shots[0];
+    state.filmProjectId = 'project-1';
+    state.filmSequenceId = 'seq-1';
+    state.filmShotId = 'shot-1';
+    state.selectedId = 'scene-1';
+    state.currentScene = { id: 'scene-1', name: 'Scene 1', nodes: [], assets: [] };
+    filmEl('film-shot').value = 'shot-1';
+    initFilmSection();
+    const select = filmEl('film-shot');
+    select.value = '';
+    select.dispatch('change', { target: select });
+    assert(filmState.shot === null, 'the empty shot option must clear the active shot');
+    assert(filmState.continuity === null, 'the empty shot option must clear continuity');
+    assert(state.selectedId === null, 'the empty shot option must clear the shared viewer selection');
+    assert(state.currentScene === null, 'the empty shot option must clear the shared viewer scene');
+    assert(filmEl('film-play').disabled === true, 'playback must be disabled when no shot is selected');
+    assert(filmEl('film-chat-input').disabled === true, 'the composer must be disabled when no shot is selected');
+    return { selected_id: state.selectedId };
+  },
+
+  async finding2_empty_project_option_clears_entities_and_viewer() {
+    filmState.active = true;
+    filmState.project = { id: 'project-1', title: 'Film One' };
+    filmState.sequences = [{ id: 'seq-1', name: 'Seq 1', order: 1 }];
+    filmState.sequence = filmState.sequences[0];
+    filmState.shots = [{ id: 'shot-1', title: 'Shot 1', order: 1, scene_id: 'scene-1' }];
+    filmState.shot = filmState.shots[0];
+    filmState.entities = [{ id: 'ent-1', canonical_name: 'Arda', kind: 'character', state: {} }];
+    filmState.selectedEntityId = 'ent-1';
+    state.filmProjectId = 'project-1';
+    state.filmSequenceId = 'seq-1';
+    state.filmShotId = 'shot-1';
+    state.selectedId = 'scene-1';
+    state.currentScene = { id: 'scene-1', name: 'Scene 1', nodes: [], assets: [] };
+    filmEl('film-asset-entity').value = 'ent-1';
+    initFilmSection();
+    const select = filmEl('film-project');
+    select.value = '';
+    select.dispatch('change', { target: select });
+    assert(filmState.project === null, 'the empty project option must clear the active project');
+    assert(filmState.sequence === null, 'the empty project option must clear the active sequence');
+    assert(filmState.shot === null, 'the empty project option must clear the active shot');
+    assert(filmState.entities.length === 0, 'the empty project option must clear the entity list');
+    assert(filmState.selectedEntityId === null, 'the empty project option must clear the entity selection');
+    assert(filmEl('film-asset-entity').value === '', 'the empty project option must clear the asset binding select');
+    assert(state.selectedId === null, 'the empty project option must clear the shared viewer selection');
+    assert(state.currentScene === null, 'the empty project option must clear the shared viewer scene');
+    assert(filmEl('film-play').disabled === true, 'playback must be disabled when no project is selected');
+    return { entities: filmState.entities.length };
+  },
+
+  async finding2_playback_requires_the_selected_shot_scene() {
+    filmState.active = true;
+    filmState.project = { id: 'project-1', title: 'Film One' };
+    filmState.shot = { id: 'shot-1', title: 'Shot 1', order: 1, scene_id: 'scene-1' };
+    state.filmShotId = 'shot-1';
+    state.selectedId = 'scene-other';
+    filmUpdateComposer();
+    assert(filmEl('film-play').disabled === true, 'playback must stay disabled while another scene is loaded');
+    assert(filmEl('film-scrub').disabled === true, 'the scrubber must stay disabled while another scene is loaded');
+    state.selectedId = 'scene-1';
+    filmUpdateComposer();
+    assert(filmEl('film-play').disabled === false, 'playback must be enabled for the selected shot scene');
+    return { selected_id: state.selectedId };
+  },
+
+  async finding3_inspector_response_is_gated_on_the_captured_entity() {
+    const entityA = { id: 'ent-a', canonical_name: 'Arda', kind: 'character', state: { model: {} } };
+    const entityB = { id: 'ent-b', canonical_name: 'Phone', kind: 'prop', state: { model: {} } };
+    filmState.active = true;
+    filmState.project = { id: 'project-1', title: 'Film One' };
+    filmState.entities = [entityA, entityB];
+    filmState.selectedEntityId = 'ent-a';
+    const pending = deferred();
+    apiHandler = (url, opts) => {
+      if (url === '/api/film/entities/ent-a/' && opts.method === 'PATCH') return pending.promise;
+      if (url.includes('/revisions/')) return { revisions: [] };
+      throw new Error('unexpected api call: ' + url);
+    };
+    filmEl('film-state-patch').value = '{"name":"Arda"}';
+    const save = saveFilmEntityState({ preventDefault() {} });
+    await tick();
+    const selection = selectFilmEntity('ent-b');
+    filmEl('film-state-patch').value = '{"name":"Phone"}';
+    await selection;
+    pending.resolve({
+      entity: { ...entityA, state: { model: { representation: '3d' } } },
+      revision: { id: 'rev-1', patch: { name: 'Arda' }, created_at: '2026-01-01' },
+    });
+    await save;
+    assert(filmState.selectedEntityId === 'ent-b', 'entity B must stay selected');
+    assert(filmEl('film-state-patch').value === '{"name":"Phone"}', 'a late inspector response must not overwrite the current entity editor');
+    assert(!text('film-inspector-status').includes('Canonical state kaydedildi'), 'a late inspector response must not report a successful save');
+    assert(!text('film-revision').includes('Kaydedildi'), 'a late inspector response must not write the revision line');
+    return { patch: filmEl('film-state-patch').value, status: text('film-inspector-status') };
+  },
+
+  async finding4_asset_library_is_server_backed_and_scoped_to_the_shot() {
+    filmState.active = true;
+    filmState.projects = [{ id: 'project-1', title: 'Film One' }];
+    const asset = {
+      id: 'asset-1', project_id: 'project-1', name: 'ref.png', kind: '2d_image',
+      source: 'upload', status: 'ready', analysis: {}, world_entity_id: null, scene_asset_id: null,
+    };
+    apiHandler = (url) => {
+      if (url === '/api/film/projects/project-1/entities/') return { entities: [] };
+      if (url === '/api/film/projects/project-1/sequences/') return { sequences: [] };
+      if (url === '/api/film/projects/project-1/assets/') return { ok: true, assets: [asset] };
+      throw new Error('unexpected api call: ' + url);
+    };
+    await selectFilmProject('project-1');
+    const assetCalls = apiCalls.filter(call => call.url === '/api/film/projects/project-1/assets/' && call.method === 'GET');
+    assert(assetCalls.length === 1, 'the project asset library must be fetched from the server on project selection');
+    assert(filmState.projectAssets.length === 1 && filmState.projectAssets[0].id === 'asset-1', 'the project asset mirror must contain the server asset');
+    assert(renderedTitles('film-assets').includes('ref.png'), 'the Film library must render the server asset');
+    filmState.shot = { id: 'shot-1', title: 'Shot 1', order: 1, scene_id: 'scene-1' };
+    state.currentScene = { id: 'other-scene', assets: [{ id: 'sa-1', name: '3D Tab Asset', file_type: 'gltf' }] };
+    assert(!filmAssets().map(item => item.name).includes('3D Tab Asset'), 'assets from an unrelated 3D scene must not enter the Film library');
+    state.currentScene = { id: 'scene-1', assets: [{ id: 'sa-2', name: 'Shot Scene Asset', file_type: 'gltf' }] };
+    assert(filmAssets().map(item => item.name).includes('Shot Scene Asset'), 'assets of the selected shot scene must be listed');
+    return { asset_calls: assetCalls.length, assets: filmState.projectAssets.map(item => item.id) };
+  },
+
+  async finding5_project_switch_clears_entity_and_inspector_state() {
+    filmState.active = true;
+    filmState.projects = [{ id: 'project-1', title: 'Film One' }, { id: 'project-2', title: 'Film Two' }];
+    filmState.project = filmState.projects[0];
+    filmState.entities = [{ id: 'ent-1', canonical_name: 'Arda', kind: 'character', state: {} }];
+    filmState.selectedEntityId = 'ent-1';
+    filmEl('film-asset-entity').value = 'ent-1';
+    filmEl('film-state-patch').value = '{"x":1}';
+    const pending = deferred();
+    apiHandler = () => pending.promise;
+    const promise = selectFilmProject('project-2');
+    assert(filmState.entities.length === 0, 'the previous project entities must be cleared when the project selection starts');
+    assert(filmState.selectedEntityId === null, 'the previous entity selection must be cleared when the project selection starts');
+    assert(filmEl('film-asset-entity').value === '', 'the asset binding select must be cleared when the project selection starts');
+    assert(filmEl('film-entities').children.length === 1 && filmEl('film-entities').children[0].tagName === 'P', 'the entity list must be re-rendered empty');
+    assert(filmEl('film-state-patch').disabled === true, 'the inspector editor must be disabled when the entity list is cleared');
+    pending.reject(new Error('network down'));
+    await promise;
+    assert(filmState.entities.length === 0, 'the error path must keep the entity list cleared');
+    assert(filmState.selectedEntityId === null, 'the error path must keep the entity selection cleared');
+    assert(filmEl('film-asset-entity').value === '', 'the error path must keep the asset binding select cleared');
+    assert(filmEl('film-state-patch').disabled === true, 'the error path must keep the inspector editor disabled');
+    return { entities: filmState.entities.length };
+  },
+};
+
+async function main() {
+  const scenario = scenarios[scenarioName];
+  if (!scenario) throw new Error('unknown scenario: ' + scenarioName);
+  const details = await scenario();
+  console.log(JSON.stringify({ ok: true, scenario: scenarioName, details: details || null }));
+}
+
+main().catch((error) => {
+  console.log(JSON.stringify({ ok: false, scenario: scenarioName, error: String((error && error.stack) || error) }));
+  process.exitCode = 1;
+});
+`;
+
+const moduleSource = harness + scenarios;
+const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'film-harness-'));
+const file = path.join(outDir, 'film-console.mjs');
+fs.writeFileSync(file, moduleSource, 'utf8');
+try {
+  const stdout = execFileSync(process.execPath, [file], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  process.stdout.write(stdout);
+} catch (error) {
+  if (error.stdout) process.stdout.write(error.stdout);
+  if (error.stderr) process.stderr.write(error.stderr);
+  process.exitCode = error.status || 1;
+} finally {
+  fs.rmSync(outDir, { recursive: true, force: true });
+}
+'''
+
+
+def _film_script(source: str) -> str:
+    """Return the Film console script block of the Studio template."""
+    marker = "// ===== Film world"
+    start = source.find(marker)
+    assert start >= 0, "the Studio template has no Film console script block"
+    end = source.find("// ===== Studio tabs", start)
+    assert end >= 0, "the Studio template has no Studio tabs marker"
+    return source[start:end]
+
+
+def _js_function(source: str, signature: str) -> str:
+    """Return the source of one JavaScript function declaration."""
+    start = source.find(signature)
+    assert start >= 0, f"JavaScript function not found: {signature}"
+    brace = source.find("{", start)
+    depth = 0
+    index = brace
+    while index < len(source):
+        char = source[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:index + 1]
+        index += 1
+    raise AssertionError(f"unbalanced JavaScript function: {signature}")
+
+
+class StudioFilmConsoleGuardTests(SimpleTestCase):
+    """Structural guards for the five Fix Round 1 findings.
+
+    The behavioural coverage in ``StudioFilmConsoleBehaviourTests`` proves the
+    same guards at runtime; these assertions keep the guards covered even on a
+    machine without a Node runtime.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.source = STUDIO_TEMPLATE.read_text(encoding="utf-8")
+        cls.film = _film_script(cls.source)
+
+    # -- Important 1 ----------------------------------------------------
+    def test_finding1_pending_operations_are_bound_to_the_captured_identity(self):
+        composer = _js_function(self.film, "async function submitFilmComposer(")
+        # The composer captures the identity it acts on before the request.
+        self.assertIn("const shotId = shot.id;", composer)
+        self.assertIn("const projectId = filmState.project?.id || null;", composer)
+        self.assertIn("const shotRequest = filmState.shotRequest;", composer)
+        self.assertIn("const request = ++filmState.composerRequest;", composer)
+        # ... and re-validates it after every await before touching shared state.
+        self.assertIn("filmState.shot?.id === shotId", composer)
+        self.assertIn("state.filmShotId === shotId", composer)
+        self.assertIn("shotRequest === filmState.shotRequest", composer)
+        self.assertIn("request === filmState.composerRequest", composer)
+        self.assertIn("if (!guard()) return;", composer)
+        self.assertGreaterEqual(composer.count("!guard()"), 3)
+        self.assertIn("if (!applied || !guard()) return;", composer)
+        # The request URL uses the captured shot id, never the live selection.
+        for name in ("async function filmDescribe(", "async function filmEdit("):
+            with self.subTest(function=name):
+                source = _js_function(self.film, name)
+                self.assertIn("encodeURIComponent(shotId)", source)
+                self.assertNotIn("state.filmShotId", source)
+        # The shared viewer loader accepts a generation guard.
+        select_scene = _js_function(self.source, "async function selectScene(")
+        self.assertIn("guard=null", select_scene)
+        self.assertIn("if (typeof guard === 'function' && !guard(id)) return null;", select_scene)
+        # Uploads and conversions are bound to the captured project / asset.
+        upload = _js_function(self.film, "async function uploadFilmAsset(")
+        self.assertIn("const projectId = filmState.project.id;", upload)
+        self.assertIn("const request = ++filmState.uploadRequest;", upload)
+        self.assertIn(
+            "if (request !== filmState.uploadRequest || filmState.project?.id !== projectId) return;",
+            upload,
+        )
+        convert = _js_function(self.film, "async function convertFilmAsset(")
+        self.assertIn("const assetId = asset.id;", convert)
+        self.assertIn("const request = ++filmState.convertRequest;", convert)
+        self.assertIn(
+            "if (request !== filmState.convertRequest || filmState.project?.id !== projectId) return;",
+            convert,
+        )
+
+    # -- Important 2 ----------------------------------------------------
+    def test_finding2_empty_selectors_clear_the_film_and_viewer_state(self):
+        composer = _js_function(self.film, "function filmUpdateComposer(")
+        # Playback needs an active shot whose scene is the loaded scene.
+        self.assertIn("shot.scene_id === state.selectedId", composer)
+        for name in (
+            "function filmClearProjectSelection(",
+            "function filmClearSequenceSelection(",
+            "function filmClearShotSelection(",
+        ):
+            with self.subTest(function=name):
+                source = _js_function(self.film, name)
+                self.assertIn("filmClearViewerState();", source)
+                self.assertIn("filmInvalidateComposer();", source)
+        clear_viewer = _js_function(self.film, "function filmClearViewerState(")
+        self.assertIn("state.selectedId = null;", clear_viewer)
+        self.assertIn("state.currentScene = null;", clear_viewer)
+        self.assertIn("state.timeline = {", clear_viewer)
+        self.assertIn("clearCurrentRoot();", clear_viewer)
+        init = _js_function(self.film, "function initFilmSection(")
+        self.assertIn("else filmClearProjectSelection();", init)
+        self.assertIn("else filmClearSequenceSelection();", init)
+        self.assertIn("else filmClearShotSelection();", init)
+        # The no-sequence / no-shot branches clear the shared viewer as well.
+        for name in ("async function selectFilmProject(", "async function selectFilmSequence("):
+            with self.subTest(function=name):
+                source = _js_function(self.film, name)
+                self.assertIn("filmClearViewerState();", source)
+
+    # -- Important 3 ----------------------------------------------------
+    def test_finding3_inspector_responses_are_gated_on_the_captured_entity(self):
+        save = _js_function(self.film, "async function saveFilmEntityState(")
+        self.assertIn("const entityId = entity.id;", save)
+        self.assertIn("const request = ++filmState.inspectorRequest;", save)
+        self.assertIn("filmState.selectedEntityId !== entityId", save)
+        self.assertIn("request !== filmState.inspectorRequest", save)
+        # The stale response must not reach the shared inspector widgets.
+        stale_branch = save.split("filmState.selectedEntityId !== entityId", 1)[1]
+        self.assertIn("return;", stale_branch.split("filmEl('film-state-patch')", 1)[0])
+        select = _js_function(self.film, "async function selectFilmEntity(")
+        self.assertIn("filmState.inspectorRequest++;", select)
+
+    # -- Important 4 ----------------------------------------------------
+    def test_finding4_asset_library_is_server_backed_and_scoped_to_the_shot(self):
+        project = _js_function(self.film, "async function selectFilmProject(")
+        self.assertIn(
+            "filmApi('/api/film/projects/' + encodeURIComponent(id) + '/assets/')",
+            project,
+        )
+        self.assertIn("filmState.projectAssets = [];", project)
+        assets = _js_function(self.film, "function filmAssets(")
+        # Scene assets are limited to the selected shot's scene.
+        self.assertIn("state.currentScene?.id === shotSceneId", assets)
+        self.assertNotIn("state.currentScene?.assets", assets)
+        self.assertIn("shotScene?.assets || []", assets)
+        # The in-memory cache is only a mirror of the server response.
+        cache = _js_function(self.film, "function filmCacheAsset(")
+        self.assertIn("projectId=filmState.project?.id", cache)
+        self.assertIn("if (projectId === filmState.project?.id)", cache)
+
+    # -- Important 5 ----------------------------------------------------
+    def test_finding5_project_switch_clears_entity_and_inspector_state(self):
+        project = _js_function(self.film, "async function selectFilmProject(")
+        reset_at = project.find("filmResetEntitySelection();")
+        self.assertGreaterEqual(reset_at, 0)
+        # The reset has to happen before the first await of the selection.
+        self.assertLess(reset_at, project.find("await "))
+        reset = _js_function(self.film, "function filmResetEntitySelection(")
+        self.assertIn("filmState.entities = [];", reset)
+        self.assertIn("filmState.selectedEntityId = null;", reset)
+        self.assertIn("film-asset-entity", reset)
+        self.assertIn("filmRenderEntities();", reset)
+        self.assertIn("filmRenderEntityInspector();", reset)
+        # The error path keeps the cleared state.
+        error_branch = project.split("catch (error)", 1)[1]
+        self.assertIn("filmResetEntitySelection();", error_branch)
+
+    # -- optional polish ------------------------------------------------
+    def test_optional_polish_conversion_status_and_create_guards_are_wired(self):
+        self.assertIn("function filmResetConversionStatus(", self.film)
+        for name in (
+            "async function selectFilmProject(",
+            "async function selectFilmSequence(",
+            "async function selectFilmShot(",
+            "function filmClearProjectSelection(",
+            "function filmClearSequenceSelection(",
+            "function filmClearShotSelection(",
+        ):
+            with self.subTest(function=name):
+                self.assertIn("filmResetConversionStatus();", _js_function(self.film, name))
+        actions = _js_function(self.film, "function filmUpdateCreateActions(")
+        self.assertIn("filmState.createProjectPending", actions)
+        self.assertIn("filmState.createSequencePending", actions)
+        self.assertIn("filmState.createShotPending", actions)
+        for name in (
+            "async function createFilmProject(",
+            "async function createFilmSequence(",
+            "async function createFilmShot(",
+        ):
+            with self.subTest(function=name):
+                source = _js_function(self.film, name)
+                self.assertIn("filmState.create", source)
+                self.assertIn("filmUpdateCreateActions();", source)
+
+
+@unittest.skipUnless(
+    shutil.which("node"),
+    "node is required for the Studio Film console behavioural harness",
+)
+class StudioFilmConsoleBehaviourTests(SimpleTestCase):
+    """Runtime coverage for the five Fix Round 1 findings.
+
+    Every scenario drives the real Film console JavaScript out of the Studio
+    template and asserts the observable behaviour, so removing a guard turns
+    the corresponding test red.  The structural guards in
+    ``StudioFilmConsoleGuardTests`` cover the same findings when no Node
+    runtime is available.
+    """
+
+    SCENARIOS = {
+        # Important 1 - pending operations stay bound to their selection.
+        "finding1_composer_response_is_bound_to_captured_shot": (
+            "test_finding1_composer_response_is_bound_to_captured_shot"
+        ),
+        "finding1_upload_response_is_bound_to_captured_project": (
+            "test_finding1_upload_response_is_bound_to_captured_project"
+        ),
+        # Important 2 - empty selectors and empty branches clear the state.
+        "finding2_empty_shot_option_clears_viewer": (
+            "test_finding2_empty_shot_option_clears_viewer"
+        ),
+        "finding2_empty_project_option_clears_entities_and_viewer": (
+            "test_finding2_empty_project_option_clears_entities_and_viewer"
+        ),
+        "finding2_playback_requires_the_selected_shot_scene": (
+            "test_finding2_playback_requires_the_selected_shot_scene"
+        ),
+        # Important 3 - inspector responses are gated on the captured entity.
+        "finding3_inspector_response_is_gated_on_the_captured_entity": (
+            "test_finding3_inspector_response_is_gated_on_the_captured_entity"
+        ),
+        # Important 4 - the asset library is server backed and shot scoped.
+        "finding4_asset_library_is_server_backed_and_scoped_to_the_shot": (
+            "test_finding4_asset_library_is_server_backed_and_scoped_to_the_shot"
+        ),
+        # Important 5 - a project switch clears entity and inspector state.
+        "finding5_project_switch_clears_entity_and_inspector_state": (
+            "test_finding5_project_switch_clears_entity_and_inspector_state"
+        ),
+    }
+
+    def _run_scenario(self, scenario: str) -> dict:
+        node = shutil.which("node")
+        if node is None:  # pragma: no cover - guarded by skipUnless
+            self.fail(
+                "node is required for the Studio Film console behavioural harness"
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "film_harness.mjs"
+            harness.write_text(FILM_BEHAVIOUR_HARNESS, encoding="utf-8")
+            result = subprocess.run(
+                [node, str(harness), str(STUDIO_TEMPLATE), scenario],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"Film console scenario {scenario!r} failed:\n"
+            f"{result.stdout}\n{result.stderr}",
+        )
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertTrue(payload.get("ok"), payload)
+        self.assertEqual(payload.get("scenario"), scenario)
+        return payload.get("details") or {}
+
+    def test_finding1_composer_response_is_bound_to_captured_shot(self):
+        details = self._run_scenario("finding1_composer_response_is_bound_to_captured_shot")
+        self.assertEqual(details.get("describe_url"), "/api/film/shots/shot-a/describe/")
+        self.assertEqual(details.get("active_shot"), "shot-b")
+
+    def test_finding1_upload_response_is_bound_to_captured_project(self):
+        details = self._run_scenario("finding1_upload_response_is_bound_to_captured_project")
+        self.assertEqual(details.get("assets"), [])
+
+    def test_finding2_empty_shot_option_clears_viewer(self):
+        details = self._run_scenario("finding2_empty_shot_option_clears_viewer")
+        self.assertIsNone(details.get("selected_id"))
+
+    def test_finding2_empty_project_option_clears_entities_and_viewer(self):
+        details = self._run_scenario(
+            "finding2_empty_project_option_clears_entities_and_viewer"
+        )
+        self.assertEqual(details.get("entities"), 0)
+
+    def test_finding2_playback_requires_the_selected_shot_scene(self):
+        details = self._run_scenario("finding2_playback_requires_the_selected_shot_scene")
+        self.assertEqual(details.get("selected_id"), "scene-1")
+
+    def test_finding3_inspector_response_is_gated_on_the_captured_entity(self):
+        details = self._run_scenario(
+            "finding3_inspector_response_is_gated_on_the_captured_entity"
+        )
+        self.assertEqual(details.get("patch"), '{"name":"Phone"}')
+        self.assertNotIn("Canonical state kaydedildi", details.get("status", ""))
+
+    def test_finding4_asset_library_is_server_backed_and_scoped_to_the_shot(self):
+        details = self._run_scenario(
+            "finding4_asset_library_is_server_backed_and_scoped_to_the_shot"
+        )
+        self.assertEqual(details.get("asset_calls"), 1)
+        self.assertEqual(details.get("assets"), ["asset-1"])
+
+    def test_finding5_project_switch_clears_entity_and_inspector_state(self):
+        details = self._run_scenario(
+            "finding5_project_switch_clears_entity_and_inspector_state"
+        )
+        self.assertEqual(details.get("entities"), 0)
+
+    def test_every_finding_has_a_committed_behavioural_scenario(self):
+        """Each Important finding owns at least one committed scenario."""
+        self.assertEqual(len(self.SCENARIOS), 8)
+        for scenario, test_name in self.SCENARIOS.items():
+            with self.subTest(scenario=scenario):
+                self.assertTrue(hasattr(self, test_name), test_name)

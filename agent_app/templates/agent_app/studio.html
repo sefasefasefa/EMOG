@@ -659,15 +659,24 @@ const filmState = {
   entities: [],
   selectedEntityId: null,
   assetsByProject: {},
+  projectAssets: [],
   selectedAssetKey: null,
   projectRequest: 0,
   sequenceRequest: 0,
   shotRequest: 0,
   entityRequest: 0,
+  assetsRequest: 0,
+  composerRequest: 0,
+  inspectorRequest: 0,
+  uploadRequest: 0,
+  convertRequest: 0,
   composerPending: false,
   inspectorPending: false,
   uploadPending: false,
   conversionPending: false,
+  createProjectPending: false,
+  createSequencePending: false,
+  createShotPending: false,
   conversionJobId: null,
   conversionAssetId: null,
   conversionPollTimer: null,
@@ -1563,12 +1572,16 @@ async function instantiateSelectedClass() {
 // compatibility alias used nowhere else now
 async function instantiateClass(classId, className) { state.selectedClassId = classId; await instantiateSelectedClass(); }
 
-async function selectScene(id, silent=false) {
+async function selectScene(id, silent=false, guard=null) {
   stopTimelinePlayback();
   state.tlPreviewActive = false;
   state.selectedId = id;
   renderSceneList();
   const data = await api(`/api/scenes/${id}/`);
+  // The Film console passes a generation guard so a late scene response can
+  // never overwrite the scene that belongs to the currently selected shot.
+  // Without a guard the behaviour is unchanged for the 3D tab.
+  if (typeof guard === 'function' && !guard(id)) return null;
   state.currentScene = data.scene;
   if (state.selectedNodeId && !(state.currentScene.nodes||[]).find(n=>n.id===state.selectedNodeId)) state.selectedNodeId = null;
   renderSceneMeta(state.currentScene);
@@ -1576,6 +1589,7 @@ async function selectScene(id, silent=false) {
   await loadTimeline();
   renderTimelineUI();
   if (!silent) setStatus(`Sahne seÃ§ildi: ${state.currentScene.name}`);
+  return data.scene;
 }
 
 
@@ -1742,19 +1756,31 @@ function filmAssetCache(projectId=filmState.project?.id) {
   if (!filmState.assetsByProject[projectId]) filmState.assetsByProject[projectId] = {};
   return filmState.assetsByProject[projectId];
 }
-function filmCacheAsset(asset, sceneAsset=null) {
-  if (!asset?.id || !filmState.project?.id) return null;
-  const cache = filmAssetCache();
+function filmCacheAsset(asset, sceneAsset=null, projectId=filmState.project?.id) {
+  if (!asset?.id || !projectId) return null;
+  const cache = filmAssetCache(projectId);
   const previous = cache[asset.id] || {};
   const merged = { ...previous, ...asset, _key: asset.id };
   if (sceneAsset) merged.sceneAsset = sceneAsset;
   cache[asset.id] = merged;
+  // The project asset list is a transient mirror of what the server returned;
+  // it is never a source of truth on its own.
+  if (projectId === filmState.project?.id) {
+    const index = filmState.projectAssets.findIndex(item => item.id === asset.id);
+    if (index >= 0) filmState.projectAssets[index] = merged;
+    else filmState.projectAssets = [merged, ...filmState.projectAssets];
+  }
   return merged;
 }
+function filmShotSceneId() { return filmState.shot?.scene_id || null; }
 function filmAssets() {
-  const worldAssets = Object.values(filmAssetCache());
+  const worldAssets = filmState.projectAssets;
   const knownSceneIds = new Set(worldAssets.map(asset => asset.scene_asset_id || asset.sceneAsset?.id).filter(Boolean));
-  const sceneAssets = (state.currentScene?.assets || []).filter(asset => !knownSceneIds.has(asset.id)).map(asset => ({
+  // Scene assets are only surfaced for the scene that belongs to the selected
+  // Film shot.  The 3D tab's arbitrary `state.currentScene` is never merged in.
+  const shotSceneId = filmShotSceneId();
+  const shotScene = shotSceneId && state.currentScene?.id === shotSceneId ? state.currentScene : null;
+  const sceneAssets = (shotScene?.assets || []).filter(asset => !knownSceneIds.has(asset.id)).map(asset => ({
     id: null,
     _key: 'scene:' + asset.id,
     scene_asset_id: asset.id,
@@ -1765,6 +1791,29 @@ function filmAssets() {
     world_entity_id: null,
   }));
   return [...worldAssets, ...sceneAssets];
+}
+function filmResetConversionStatus() {
+  filmStatus('film-conversion-status', '');
+}
+function filmInvalidateComposer() {
+  // Any composer request that is still in flight belongs to the previous
+  // selection and must not be applied any more.
+  filmState.composerRequest++;
+  filmState.composerPending = false;
+}
+function filmClearViewerState() {
+  stopTimelinePlayback();
+  clearTimeout(filmState.scrubTimer);
+  clearCurrentRoot();
+  state.selectedId = null;
+  state.currentScene = null;
+  state.selectedNodeId = null;
+  state.timeline = { fps: 30, duration: 10, tracks: [], keyframes: [] };
+  state.tlTime = 0;
+  state.tlPreviewActive = false;
+  if (filmEl('tl-json')) filmEl('tl-json').value = JSON.stringify(state.timeline, null, 2);
+  renderSceneMeta(null);
+  renderTimelineUI();
 }
 function filmSelectedAsset() { return filmAssets().find(asset => asset._key === filmState.selectedAssetKey) || null; }
 function filmFormatTime(value) {
@@ -1781,16 +1830,18 @@ function filmUpdateComposer() {
   const form = filmEl('film-edit-input');
   if (form) form.setAttribute('aria-busy', filmState.composerPending ? 'true' : 'false');
   filmSetText('film-composer-mode', !shot ? 'Önce shot seçin' : shot.prompt ? 'EDIT / canonical state' : 'DESCRIBE / initial scene');
-  const canPlay = filmState.active && !!state.selectedId;
+  // Playback is only honest when an active Film shot points at the scene that
+  // is currently loaded in the shared viewer.
+  const canPlay = filmState.active && !!shot && !!shot.scene_id && shot.scene_id === state.selectedId;
   ['film-play', 'film-pause', 'film-step', 'film-scrub'].forEach(id => { if (filmEl(id)) filmEl(id).disabled = !canPlay; });
 }
 function filmUpdateCreateActions() {
   const newProject = filmEl('film-new-project');
   const newSequence = filmEl('film-new-sequence');
   const newShot = filmEl('film-new-shot');
-  if (newProject) newProject.disabled = false;
-  if (newSequence) newSequence.disabled = !filmState.project;
-  if (newShot) newShot.disabled = !filmState.sequence;
+  if (newProject) newProject.disabled = filmState.createProjectPending;
+  if (newSequence) newSequence.disabled = filmState.createSequencePending || !filmState.project;
+  if (newShot) newShot.disabled = filmState.createShotPending || !filmState.sequence;
 }
 function filmRenderTimelineUI() {
   const timeline = state.timeline || { fps: 30, duration: 10 };
@@ -1835,7 +1886,15 @@ async function loadFilmProjects() {
       filmState.sequences = [];
       filmState.shots = [];
       filmState.shot = null;
-      filmState.entities = [];
+      filmState.selectedEntityId = null;
+      filmState.projectAssets = [];
+      filmState.continuity = null;
+      state.filmProjectId = null;
+      state.filmSequenceId = null;
+      state.filmShotId = null;
+      filmResetEntitySelection();
+      filmClearViewerState();
+      filmResetConversionStatus();
       filmFillSelect(filmEl('film-sequence'), [], 'Sekans yok', item => item.name);
       filmFillSelect(filmEl('film-shot'), [], 'Shot yok', item => item.title);
       filmEmpty('film-entities', 'Önce bir film projesi oluşturun; canonical varlıklar burada görünür.');
@@ -1853,6 +1912,101 @@ async function loadFilmProjects() {
   }
 }
 
+function filmResetEntitySelection() {
+  filmState.entities = [];
+  filmState.selectedEntityId = null;
+  filmState.entityRequest++;
+  filmState.inspectorRequest++;
+  const select = filmEl('film-asset-entity');
+  if (select) {
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = 'Bağlantısız';
+    select.replaceChildren(empty);
+    select.value = '';
+  }
+  filmRenderEntities();
+  filmRenderEntityInspector();
+}
+
+function filmClearProjectSelection() {
+  filmState.projectRequest++;
+  filmState.sequenceRequest++;
+  filmState.shotRequest++;
+  filmInvalidateComposer();
+  filmState.inspectorRequest++;
+  filmState.uploadRequest++;
+  filmState.convertRequest++;
+  filmState.assetsRequest++;
+  stopTimelinePlayback();
+  stopFilmConversionPolling(true);
+  clearTimeout(filmState.scrubTimer);
+  filmState.project = null;
+  filmState.sequence = null;
+  filmState.shot = null;
+  filmState.sequences = [];
+  filmState.shots = [];
+  filmState.selectedAssetKey = null;
+  filmState.projectAssets = [];
+  filmState.continuity = null;
+  state.filmProjectId = null;
+  state.filmSequenceId = null;
+  state.filmShotId = null;
+  filmFillSelect(filmEl('film-sequence'), [], 'Sekans yok', item => item.name);
+  filmFillSelect(filmEl('film-shot'), [], 'Shot yok', item => item.title);
+  if (filmEl('film-sequence')) filmEl('film-sequence').disabled = true;
+  if (filmEl('film-shot')) filmEl('film-shot').disabled = true;
+  filmResetEntitySelection();
+  filmClearViewerState();
+  filmResetConversionStatus();
+  filmRenderAssets();
+  filmUpdateCreateActions();
+  filmRenderShot();
+  filmStatus('film-status', 'Proje seçilmedi.');
+}
+
+function filmClearSequenceSelection() {
+  filmState.sequenceRequest++;
+  filmState.shotRequest++;
+  filmInvalidateComposer();
+  stopTimelinePlayback();
+  stopFilmConversionPolling(true);
+  clearTimeout(filmState.scrubTimer);
+  filmState.sequence = null;
+  filmState.shot = null;
+  filmState.shots = [];
+  filmState.selectedAssetKey = null;
+  filmState.continuity = null;
+  state.filmSequenceId = null;
+  state.filmShotId = null;
+  filmFillSelect(filmEl('film-shot'), [], 'Shot yok', item => item.title);
+  if (filmEl('film-shot')) filmEl('film-shot').disabled = true;
+  filmClearViewerState();
+  filmResetConversionStatus();
+  filmRenderAssets();
+  filmUpdateCreateActions();
+  filmRenderShot();
+  filmStatus('film-status', 'Sekans seçilmedi.');
+}
+
+function filmClearShotSelection() {
+  filmState.shotRequest++;
+  filmInvalidateComposer();
+  stopTimelinePlayback();
+  stopFilmConversionPolling(true);
+  clearTimeout(filmState.scrubTimer);
+  filmState.shot = null;
+  filmState.selectedAssetKey = null;
+  filmState.continuity = null;
+  state.filmShotId = null;
+  filmClearViewerState();
+  filmResetConversionStatus();
+  filmRenderAssets();
+  filmRenderContinuity();
+  filmRenderShot();
+  filmStatus('film-status', 'Shot seçilmedi.');
+}
+
 async function selectFilmProject(id) {
   const project = filmState.projects.find(item => item.id === id);
   if (!project) return;
@@ -1860,49 +2014,73 @@ async function selectFilmProject(id) {
   stopTimelinePlayback();
   stopFilmConversionPolling(true);
   clearTimeout(filmState.scrubTimer);
+  // Every pending operation that was bound to the previous project is stale
+  // from this point on.
+  filmState.sequenceRequest++;
+  filmState.shotRequest++;
+  filmInvalidateComposer();
+  filmState.inspectorRequest++;
+  filmState.uploadRequest++;
+  filmState.convertRequest++;
+  filmState.assetsRequest++;
   filmState.project = project;
   filmState.sequence = null;
   filmState.shot = null;
   filmState.sequences = [];
   filmState.shots = [];
-  filmState.selectedEntityId = null;
   filmState.selectedAssetKey = null;
+  filmState.projectAssets = [];
   filmState.continuity = null;
   state.filmProjectId = id;
   state.filmSequenceId = null;
   state.filmShotId = null;
+  // The previous project's entities must not stay visible or actionable while
+  // the new project loads (or after a failed load).
+  filmResetEntitySelection();
+  filmClearViewerState();
+  filmResetConversionStatus();
   filmRenderShot();
+  filmRenderAssets();
+  filmUpdateCreateActions();
   filmStatus('film-status', 'Proje dünyası yükleniyor…', 'pending');
   try {
-    const [entityData, sequenceData] = await Promise.all([
+    const [entityData, sequenceData, assetData] = await Promise.all([
       filmApi('/api/film/projects/' + encodeURIComponent(id) + '/entities/'),
       filmApi('/api/film/projects/' + encodeURIComponent(id) + '/sequences/'),
+      filmApi('/api/film/projects/' + encodeURIComponent(id) + '/assets/'),
     ]);
-    if (request !== filmState.projectRequest) return;
+    if (request !== filmState.projectRequest || filmState.project?.id !== id) return;
     filmState.entities = Array.isArray(entityData.entities) ? entityData.entities : [];
     filmState.sequences = Array.isArray(sequenceData.sequences) ? sequenceData.sequences : [];
+    filmState.projectAssets = [];
+    for (const asset of (Array.isArray(assetData.assets) ? assetData.assets : [])) filmCacheAsset(asset, null, id);
     filmRenderEntities();
     filmRenderAssets();
     filmFillSelect(filmEl('film-sequence'), filmState.sequences, 'Sekans seçin', sequence => (sequence.order || 0) + ' · ' + (sequence.name || 'Sekans'));
     const sequence = filmState.sequences.find(item => item.id === project.active_sequence_id) || filmState.sequences[0] || null;
     if (filmEl('film-sequence')) filmEl('film-sequence').value = sequence?.id || '';
     filmUpdateCreateActions();
-    filmEl('film-upload-asset').disabled = false;
-    filmEl('film-sequence').disabled = !filmState.sequences.length;
+    if (filmEl('film-upload-asset')) filmEl('film-upload-asset').disabled = false;
+    if (filmEl('film-sequence')) filmEl('film-sequence').disabled = !filmState.sequences.length;
     if (sequence) await selectFilmSequence(sequence.id);
     else {
       filmState.sequence = null;
       filmState.shots = [];
       filmState.shot = null;
       filmFillSelect(filmEl('film-shot'), [], 'Shot yok', shot => shot.title || 'Shot');
-      filmEl('film-shot').disabled = true;
-      filmEl('film-new-shot').disabled = true;
+      if (filmEl('film-shot')) filmEl('film-shot').disabled = true;
+      if (filmEl('film-new-shot')) filmEl('film-new-shot').disabled = true;
+      filmClearViewerState();
       filmRenderShot();
       filmRenderContinuity();
       filmStatus('film-status', 'Bu proje için bir sekans oluşturun.');
     }
   } catch (error) {
-    if (request === filmState.projectRequest) filmStatus('film-status', 'Proje yüklenemedi: ' + filmError(error), 'error');
+    if (request === filmState.projectRequest) {
+      filmResetEntitySelection();
+      filmRenderAssets();
+      filmStatus('film-status', 'Proje yüklenemedi: ' + filmError(error), 'error');
+    }
   }
 }
 
@@ -1912,6 +2090,11 @@ async function selectFilmSequence(id) {
   const request = ++filmState.sequenceRequest;
   stopTimelinePlayback();
   stopFilmConversionPolling(true);
+  clearTimeout(filmState.scrubTimer);
+  // The previous sequence's shot (and any composer request bound to it) is
+  // stale from this point on.
+  filmState.shotRequest++;
+  filmInvalidateComposer();
   filmState.sequence = sequence;
   filmState.shot = null;
   filmState.shots = [];
@@ -1921,7 +2104,10 @@ async function selectFilmSequence(id) {
   state.filmShotId = null;
   if (filmEl('film-sequence')) filmEl('film-sequence').value = id;
   filmFillSelect(filmEl('film-shot'), [], 'Shotlar yükleniyor…', shot => shot.title || 'Shot');
+  filmClearViewerState();
+  filmResetConversionStatus();
   filmRenderShot();
+  filmRenderAssets();
   try {
     const data = await filmApi('/api/film/sequences/' + encodeURIComponent(id) + '/shots/');
     if (request !== filmState.sequenceRequest) return;
@@ -1929,10 +2115,11 @@ async function selectFilmSequence(id) {
     filmFillSelect(filmEl('film-shot'), filmState.shots, 'Shot seçin', shot => (shot.order || 0) + ' · ' + (shot.title || 'Shot'));
     const shot = filmState.shots[0] || null;
     if (filmEl('film-shot')) filmEl('film-shot').value = shot?.id || '';
-    filmEl('film-shot').disabled = !filmState.shots.length;
+    if (filmEl('film-shot')) filmEl('film-shot').disabled = !filmState.shots.length;
     filmUpdateCreateActions();
     if (shot) await selectFilmShot(shot.id);
     else {
+      filmClearViewerState();
       filmRenderShot();
       filmStatus('film-status', 'Bu sekans için bir shot oluşturun.');
     }
@@ -1952,6 +2139,14 @@ function filmApplyCamera(cameraData) {
   controls.update();
 }
 
+async function filmRestoreActiveShotScene() {
+  const activeShot = filmState.shot;
+  const activeRequest = filmState.shotRequest;
+  if (!activeShot || !activeShot.scene_id) { filmClearViewerState(); return; }
+  if (state.selectedId === activeShot.scene_id && state.currentScene?.id === activeShot.scene_id) return;
+  await selectScene(activeShot.scene_id, true, () => filmState.shotRequest === activeRequest);
+}
+
 async function selectFilmShot(id) {
   const shot = filmState.shots.find(item => item.id === id);
   if (!shot) return;
@@ -1959,6 +2154,8 @@ async function selectFilmShot(id) {
   stopTimelinePlayback();
   stopFilmConversionPolling(true);
   clearTimeout(filmState.scrubTimer);
+  // A composer request that was started for the previous shot is stale now.
+  filmInvalidateComposer();
   filmState.shot = shot;
   filmState.selectedAssetKey = null;
   filmState.continuity = shot.continuity_snapshot || null;
@@ -1969,23 +2166,25 @@ async function selectFilmShot(id) {
   filmRenderShot();
   filmRenderAssets();
   filmRenderContinuity();
+  filmResetConversionStatus();
   try {
     if (shot.scene_id) {
-      await selectScene(shot.scene_id, true);
-      if (request !== filmState.shotRequest) return;
+      // `selectScene` mutates the shared viewer, so it is guarded with the
+      // captured shot generation: a late response can no longer replace the
+      // scene that belongs to the currently selected shot.
+      const loaded = await selectScene(shot.scene_id, true, () => request === filmState.shotRequest);
+      if (request !== filmState.shotRequest) {
+        await filmRestoreActiveShotScene();
+        return;
+      }
+      if (!loaded) return;
       filmApplyCamera(state.currentScene?.settings?.camera);
       setStatus('Film shotı hazır: ' + (shot.title || 'Shot ' + shot.order));
     } else {
-      clearCurrentRoot();
-      state.currentScene = null;
-      state.selectedId = null;
-      state.timeline = { fps: 30, duration: 10, tracks: [], keyframes: [] };
-      state.tlTime = 0;
-      renderSceneMeta(null);
-      if (filmEl('tl-json')) filmEl('tl-json').value = JSON.stringify(state.timeline, null, 2);
-      renderTimelineUI();
+      filmClearViewerState();
       setStatus('Boş film shotı. Sahneyi betimleyerek başlayın.');
     }
+    if (request !== filmState.shotRequest) return;
     filmStatus('film-status', shot.scene_id ? 'Shot hazır; doğal dille düzenleyebilir veya timelineı oynatabilirsiniz.' : 'İlk sahneyi betimleyin. Enter ile gönderin, Shift+Enter ile satır ekleyin.');
   } catch (error) {
     if (request === filmState.shotRequest) filmStatus('film-status', 'Shot sahnesi yüklenemedi: ' + filmError(error), 'error');
@@ -2004,6 +2203,9 @@ async function createFilmProject() {
     input?.focus();
     return;
   }
+  if (filmState.createProjectPending) return;
+  filmState.createProjectPending = true;
+  filmUpdateCreateActions();
   try {
     const data = await filmApi('/api/film/projects/', { method: 'POST', body: { title, status: 'draft' } });
     filmState.projects.unshift(data.project);
@@ -2012,6 +2214,7 @@ async function createFilmProject() {
     if (input) input.value = '';
     await selectFilmProject(data.project.id);
   } catch (error) { filmStatus('film-status', 'Proje oluşturulamadı: ' + filmError(error), 'error'); }
+  finally { filmState.createProjectPending = false; filmUpdateCreateActions(); }
 }
 async function createFilmSequence() {
   const input = filmEl('film-sequence-name');
@@ -2026,14 +2229,20 @@ async function createFilmSequence() {
     input?.focus();
     return;
   }
+  if (filmState.createSequencePending) return;
+  const projectId = filmState.project.id;
+  filmState.createSequencePending = true;
+  filmUpdateCreateActions();
   try {
-    const data = await filmApi('/api/film/projects/' + encodeURIComponent(filmState.project.id) + '/sequences/', { method: 'POST', body: { name: title } });
+    const data = await filmApi('/api/film/projects/' + encodeURIComponent(projectId) + '/sequences/', { method: 'POST', body: { name: title } });
+    if (filmState.project?.id !== projectId) return;
     filmState.sequences.push(data.sequence);
     filmFillSelect(filmEl('film-sequence'), filmState.sequences, 'Sekans seçin', sequence => (sequence.order || 0) + ' · ' + (sequence.name || 'Sekans'));
-    filmEl('film-sequence').disabled = false;
+    if (filmEl('film-sequence')) filmEl('film-sequence').disabled = false;
     if (input) input.value = '';
     await selectFilmSequence(data.sequence.id);
   } catch (error) { filmStatus('film-status', 'Sekans oluşturulamadı: ' + filmError(error), 'error'); }
+  finally { filmState.createSequencePending = false; filmUpdateCreateActions(); }
 }
 async function createFilmShot() {
   const input = filmEl('film-shot-name');
@@ -2048,14 +2257,20 @@ async function createFilmShot() {
     input?.focus();
     return;
   }
+  if (filmState.createShotPending) return;
+  const sequenceId = filmState.sequence.id;
+  filmState.createShotPending = true;
+  filmUpdateCreateActions();
   try {
-    const data = await filmApi('/api/film/sequences/' + encodeURIComponent(filmState.sequence.id) + '/shots/', { method: 'POST', body: { title } });
+    const data = await filmApi('/api/film/sequences/' + encodeURIComponent(sequenceId) + '/shots/', { method: 'POST', body: { title } });
+    if (filmState.sequence?.id !== sequenceId) return;
     filmState.shots.push(data.shot);
     filmFillSelect(filmEl('film-shot'), filmState.shots, 'Shot seçin', shot => (shot.order || 0) + ' · ' + (shot.title || 'Shot'));
-    filmEl('film-shot').disabled = false;
+    if (filmEl('film-shot')) filmEl('film-shot').disabled = false;
     if (input) input.value = '';
     await selectFilmShot(data.shot.id);
   } catch (error) { filmStatus('film-status', 'Shot oluşturulamadı: ' + filmError(error), 'error'); }
+  finally { filmState.createShotPending = false; filmUpdateCreateActions(); }
 }
 
 function filmRenderEntities() {
@@ -2113,6 +2328,9 @@ function filmRenderEntityInspector() {
 async function selectFilmEntity(id, resetPatch=true) {
   if (!filmState.entities.some(entity => entity.id === id)) return;
   const request = ++filmState.entityRequest;
+  // Selecting another entity invalidates a pending inspector save so that its
+  // response can never be written into this entity's editor.
+  filmState.inspectorRequest++;
   filmState.selectedEntityId = id;
   if (resetPatch && filmEl('film-state-patch')) filmEl('film-state-patch').value = '{}';
   filmStatus('film-inspector-status', '');
@@ -2121,17 +2339,18 @@ async function selectFilmEntity(id, resetPatch=true) {
   filmRenderEntityInspector();
   try {
     const data = await filmApi('/api/film/entities/' + encodeURIComponent(id) + '/revisions/?limit=1');
-    if (request !== filmState.entityRequest) return;
+    if (request !== filmState.entityRequest || filmState.selectedEntityId !== id) return;
     const revision = (data.revisions || [])[0];
     filmSetText('film-revision', revision ? 'Son revision: ' + revision.source + ' · ' + revision.id + ' · ' + (revision.created_at || '') : 'Henüz state revision yok.');
   } catch (error) {
-    if (request === filmState.entityRequest) filmSetText('film-revision', 'Revision geçmişi alınamadı: ' + filmError(error));
+    if (request === filmState.entityRequest && filmState.selectedEntityId === id) filmSetText('film-revision', 'Revision geçmişi alınamadı: ' + filmError(error));
   }
 }
 async function saveFilmEntityState(event) {
   event.preventDefault();
   const entity = filmSelectedEntity();
   if (!entity || filmState.inspectorPending) return;
+  const entityId = entity.id;
   let patch;
   try {
     patch = JSON.parse(filmEl('film-state-patch').value || '{}');
@@ -2141,22 +2360,33 @@ async function saveFilmEntityState(event) {
     filmEl('film-state-patch').focus();
     return;
   }
+  const request = ++filmState.inspectorRequest;
   filmState.inspectorPending = true;
   filmRenderEntityInspector();
   filmStatus('film-inspector-status', 'Manuel state patch sunucuda doğrulanıyor…', 'pending');
   try {
     const body = { state_patch: patch, source: 'manual' };
     if (filmState.shot?.id) body.shot_id = filmState.shot.id;
-    const data = await filmApi('/api/film/entities/' + encodeURIComponent(entity.id) + '/', { method: 'PATCH', body });
-    const index = filmState.entities.findIndex(item => item.id === entity.id);
+    const data = await filmApi('/api/film/entities/' + encodeURIComponent(entityId) + '/', { method: 'PATCH', body });
+    const index = filmState.entities.findIndex(item => item.id === entityId);
     if (index >= 0) filmState.entities[index] = data.entity;
+    // The response belongs to the entity that was patched.  When another
+    // entity is selected by now, the response must not be written into the
+    // shared inspector that currently shows the other entity.
+    if (request !== filmState.inspectorRequest || filmState.selectedEntityId !== entityId) {
+      filmRenderEntities();
+      filmStatus('film-inspector-status', 'Kayıt tamamlandı ancak seçim değişti; sonuç yeni varlığın editörüne yazılmadı.');
+      return;
+    }
     filmEl('film-state-patch').value = JSON.stringify(data.revision?.patch || {}, null, 2);
     filmSetText('film-revision', 'Kaydedildi: manual · ' + (data.revision?.id || '') + ' · ' + (data.revision?.created_at || ''));
     filmStatus('film-inspector-status', 'Canonical state kaydedildi; identity kilitleri ve revision doğrulandı.', 'success');
     filmRenderEntities();
     filmRenderEntityInspector();
   } catch (error) {
-    filmStatus('film-inspector-status', 'Manuel kayıt reddedildi: ' + filmError(error), 'error');
+    if (request === filmState.inspectorRequest && filmState.selectedEntityId === entityId) {
+      filmStatus('film-inspector-status', 'Manuel kayıt reddedildi: ' + filmError(error), 'error');
+    }
   } finally {
     filmState.inspectorPending = false;
     filmRenderEntityInspector();
@@ -2324,35 +2554,46 @@ async function uploadFilmAsset(event) {
   form.append('name', file.name);
   const entityId = filmEl('film-asset-entity')?.value || '';
   if (entityId) form.append('entity_id', entityId);
+  // The upload is bound to the project it was started from; a response that
+  // arrives after a project switch is discarded instead of being cached under
+  // the newly selected project.
+  const projectId = filmState.project.id;
+  const request = ++filmState.uploadRequest;
   filmState.uploadPending = true;
-  filmEl('film-upload-asset').disabled = true;
+  if (filmEl('film-upload-asset')) filmEl('film-upload-asset').disabled = true;
   filmStatus('film-asset-status', 'Asset yükleniyor ve canonical library kaydı oluşturuluyor…', 'pending');
   let uploaded;
   try {
-    const data = await filmApi('/api/film/projects/' + encodeURIComponent(filmState.project.id) + '/assets/', { method: 'POST', body: form });
-    uploaded = filmCacheAsset(data.asset, data.scene_asset);
-    input.value = '';
+    const data = await filmApi('/api/film/projects/' + encodeURIComponent(projectId) + '/assets/', { method: 'POST', body: form });
+    if (request !== filmState.uploadRequest || filmState.project?.id !== projectId) return;
+    uploaded = filmCacheAsset(data.asset, data.scene_asset, projectId);
+    if (input) input.value = '';
     filmState.selectedAssetKey = uploaded.id;
     filmRenderAssets();
     filmStatus('film-asset-status', 'Yükleme tamamlandı; yerel dosya/tür analizi çalışıyor…', 'pending');
   } catch (error) {
     filmState.uploadPending = false;
-    filmEl('film-upload-asset').disabled = false;
-    filmStatus('film-asset-status', 'Asset yüklenemedi: ' + filmError(error), 'error');
+    if (filmEl('film-upload-asset')) filmEl('film-upload-asset').disabled = false;
+    if (request === filmState.uploadRequest && filmState.project?.id === projectId) {
+      filmStatus('film-asset-status', 'Asset yüklenemedi: ' + filmError(error), 'error');
+    }
     return;
   }
   try {
     const analysis = await filmApi('/api/film/assets/' + encodeURIComponent(uploaded.id) + '/analyze/', { method: 'POST', body: { analysis: {} } });
-    filmCacheAsset(analysis.asset);
+    if (request !== filmState.uploadRequest || filmState.project?.id !== projectId) return;
+    filmCacheAsset(analysis.asset, null, projectId);
     filmState.selectedAssetKey = analysis.asset.id;
     filmStatus('film-asset-status', 'Asset yüklendi ve yerel analiz tamamlandı. Composer mesajına eklemek için seçili bırakabilirsiniz.', 'success');
     selectFilmAsset(analysis.asset.id);
   } catch (error) {
-    filmStatus('film-asset-status', 'Asset yüklendi ancak analiz tamamlanamadı: ' + filmError(error), 'error');
-    selectFilmAsset(uploaded.id);
+    if (request === filmState.uploadRequest && filmState.project?.id === projectId) {
+      filmStatus('film-asset-status', 'Asset yüklendi ancak analiz tamamlanamadı: ' + filmError(error), 'error');
+      selectFilmAsset(uploaded.id);
+    }
   } finally {
     filmState.uploadPending = false;
-    filmEl('film-upload-asset').disabled = !filmState.project;
+    if (filmEl('film-upload-asset')) filmEl('film-upload-asset').disabled = !filmState.project;
     filmRenderAssets();
   }
 }
@@ -2371,9 +2612,12 @@ function filmRenderConversionJob(job) {
     filmStatus('film-conversion-status', '2D → 3D job ' + status + ' · %' + (job.progress || 0) + ' · ' + (job.provider || 'provider yok') + ' · ' + job.id, 'pending');
   }
 }
-async function refreshFilmEntities(preferredId=null) {
+async function refreshFilmEntities(preferredId=null, guard=null) {
   if (!filmState.project) return;
-  const data = await filmApi('/api/film/projects/' + encodeURIComponent(filmState.project.id) + '/entities/');
+  const projectId = filmState.project.id;
+  const data = await filmApi('/api/film/projects/' + encodeURIComponent(projectId) + '/entities/');
+  if (typeof guard === 'function' && !guard()) return;
+  if (filmState.project?.id !== projectId) return;
   filmState.entities = Array.isArray(data.entities) ? data.entities : [];
   if (preferredId && filmState.entities.some(entity => entity.id === preferredId)) filmState.selectedEntityId = preferredId;
   if (filmState.selectedEntityId && !filmState.entities.some(entity => entity.id === filmState.selectedEntityId)) filmState.selectedEntityId = null;
@@ -2384,7 +2628,9 @@ async function refreshFilmEntities(preferredId=null) {
 async function finishFilmConversionJob(job) {
   const status = String(job.status || '').toLowerCase();
   if (!['completed', 'failed', 'error', 'cancelled'].includes(status)) return;
-  const source = Object.values(filmAssetCache()).find(asset => asset.id === filmState.conversionAssetId || asset.transform_job_id === job.id);
+  const projectId = filmState.project?.id || null;
+  const shotSceneId = filmState.shot?.scene_id || null;
+  const source = Object.values(filmAssetCache(projectId)).find(asset => asset.id === filmState.conversionAssetId || asset.transform_job_id === job.id);
   if (source) {
     source.status = status === 'completed' ? 'ready' : status === 'failed' ? 'failed' : source.status;
     source.transform_job_id = job.id;
@@ -2393,7 +2639,7 @@ async function finishFilmConversionJob(job) {
   if (status === 'completed' && source && job.result?.derived_asset_id) {
     filmCacheAsset({
       id: job.result.derived_asset_id,
-      project_id: filmState.project?.id,
+      project_id: projectId,
       world_entity_id: source.world_entity_id,
       scene_asset_id: job.output_asset_id,
       name: source.name,
@@ -2403,14 +2649,14 @@ async function finishFilmConversionJob(job) {
       analysis: { detected_kind: '3d_model', conversion: { job_id: job.id, source_asset_id: source.id, status } },
       derived_from: [{ asset_id: source.id, job_id: job.id, relation: 'converted_from' }],
       transform_job_id: null,
-    });
+    }, null, projectId);
   }
   filmRenderAssets();
   if (filmState.conversionHandledJobId === job.id) return;
   filmState.conversionHandledJobId = job.id;
   try {
-    await refreshFilmEntities(source?.world_entity_id || null);
-    if (status === 'completed' && filmState.shot?.scene_id) await selectScene(filmState.shot.scene_id, true);
+    await refreshFilmEntities(source?.world_entity_id || null, () => filmState.project?.id === projectId);
+    if (status === 'completed' && shotSceneId) await selectScene(shotSceneId, true, () => filmState.shot?.scene_id === shotSceneId);
   } catch (error) {
     filmStatus('film-conversion-status', 'Job tamamlandı ancak canonical görünüm yenilenemedi: ' + filmError(error), 'error');
   }
@@ -2430,6 +2676,7 @@ function stopFilmConversionPolling(reset=false) {
 function startFilmConversionPolling(jobId, assetId, immediate=false) {
   if (!jobId || !assetId) return;
   stopFilmConversionPolling(false);
+  const projectId = filmState.project?.id || null;
   filmState.conversionJobId = jobId;
   filmState.conversionAssetId = assetId;
   filmState.conversionPollFailures = 0;
@@ -2437,9 +2684,11 @@ function startFilmConversionPolling(jobId, assetId, immediate=false) {
   const tick = async () => {
     filmState.conversionPollTimer = null;
     if (!filmState.active || token !== filmState.conversionPollToken || filmState.conversionJobId !== jobId || filmState.conversionAssetId !== assetId) return;
+    if (filmState.project?.id !== projectId) return;
     try {
       const data = await filmApi('/api/3d-jobs/' + encodeURIComponent(jobId) + '/');
       if (token !== filmState.conversionPollToken || filmState.conversionAssetId !== assetId) return;
+      if (filmState.project?.id !== projectId) return;
       const job = data.job;
       filmState.conversionPollFailures = 0;
       filmRenderConversionJob(job);
@@ -2461,6 +2710,10 @@ function startFilmConversionPolling(jobId, assetId, immediate=false) {
 async function convertFilmAsset() {
   const asset = filmSelectedAsset();
   if (!asset?.id || asset.kind !== '2d_image' || filmState.conversionPending) return;
+  // The conversion is bound to the asset (and project) it was started from.
+  const assetId = asset.id;
+  const projectId = filmState.project?.id || null;
+  const request = ++filmState.convertRequest;
   filmState.conversionPending = true;
   stopFilmConversionPolling(true);
   filmState.conversionHandledJobId = null;
@@ -2470,8 +2723,9 @@ async function convertFilmAsset() {
   try {
     const body = { target: '3d_model', mode: 'image_to_3d', run: true, background: true };
     if (provider) body.provider = provider;
-    const data = await filmApi('/api/film/assets/' + encodeURIComponent(asset.id) + '/convert/', { method: 'POST', body });
-    filmCacheAsset(data.asset);
+    const data = await filmApi('/api/film/assets/' + encodeURIComponent(assetId) + '/convert/', { method: 'POST', body });
+    if (request !== filmState.convertRequest || filmState.project?.id !== projectId) return;
+    filmCacheAsset(data.asset, null, projectId);
     filmState.selectedAssetKey = data.asset.id;
     filmState.conversionJobId = data.job.id;
     filmState.conversionAssetId = data.asset.id;
@@ -2480,28 +2734,28 @@ async function convertFilmAsset() {
     if (['completed', 'failed', 'error', 'cancelled'].includes(status)) await finishFilmConversionJob(data.job);
     else startFilmConversionPolling(data.job.id, data.asset.id, false);
   } catch (error) {
-    filmStatus('film-conversion-status', '2D → 3D dönüşüm başlatılamadı: ' + filmError(error), 'error');
+    if (request === filmState.convertRequest) filmStatus('film-conversion-status', '2D → 3D dönüşüm başlatılamadı: ' + filmError(error), 'error');
   } finally {
     filmState.conversionPending = false;
     filmRenderAssets();
   }
 }
 
-function filmMessagePayload(message) {
+function filmMessagePayload(message, assetId=null) {
   const body = { message };
-  const asset = filmSelectedAsset();
-  if (asset?.id) body.attachments = [{ asset_id: asset.id }];
+  if (assetId) body.attachments = [{ asset_id: assetId }];
   return body;
 }
-async function filmDescribe(message) {
-  return filmApi('/api/film/shots/' + encodeURIComponent(state.filmShotId) + '/describe/', { method: 'POST', body: filmMessagePayload(message) });
+async function filmDescribe(message, shotId, assetId=null) {
+  return filmApi('/api/film/shots/' + encodeURIComponent(shotId) + '/describe/', { method: 'POST', body: filmMessagePayload(message, assetId) });
 }
-async function filmEdit(message) {
-  return filmApi('/api/film/shots/' + encodeURIComponent(state.filmShotId) + '/edit/', { method: 'POST', body: filmMessagePayload(message) });
+async function filmEdit(message, shotId, assetId=null) {
+  return filmApi('/api/film/shots/' + encodeURIComponent(shotId) + '/edit/', { method: 'POST', body: filmMessagePayload(message, assetId) });
 }
-async function applyFilmPlayableResponse(data) {
+async function applyFilmPlayableResponse(data, guard=null) {
   const scene = data.scene;
   if (!scene?.id) throw new Error('Describe/edit yanıtında oynatılabilir scene yok.');
+  if (typeof guard === 'function' && !guard()) return false;
   stopTimelinePlayback();
   state.selectedId = scene.id;
   state.currentScene = scene;
@@ -2511,12 +2765,15 @@ async function applyFilmPlayableResponse(data) {
   renderSceneList();
   renderSceneMeta(scene);
   await loadAssetsForScene(scene);
+  if (typeof guard === 'function' && !guard()) { await filmRestoreActiveShotScene(); return false; }
   state.timeline = data.timeline || scene.settings?.timeline || { fps: 30, duration: 10, tracks: [], keyframes: [] };
   state.tlTime = 0;
   if (filmEl('tl-json')) filmEl('tl-json').value = JSON.stringify(state.timeline, null, 2);
   filmApplyCamera(data.camera);
   renderTimelineUI();
   await previewTimelineAt(0, false);
+  if (typeof guard === 'function' && !guard()) { await filmRestoreActiveShotScene(); return false; }
+  return true;
 }
 function filmRenderNotes(notes) {
   const clean = Array.isArray(notes) ? notes.map(note => String(note)).filter(Boolean) : [];
@@ -2528,19 +2785,38 @@ async function submitFilmComposer(event) {
   const textarea = filmEl('film-chat-input');
   const message = (textarea.value || '').trim();
   if (!message) { filmStatus('film-status', 'Sahne betimlemesi veya düzenleme talimatı gerekli.', 'error'); textarea.focus(); return; }
-  const useEdit = !!filmState.shot.prompt;
+  const shot = filmState.shot;
+  // Every identity the request depends on is captured before the await, so a
+  // late response can only be discarded - never applied to the selection the
+  // user made in the meantime.
+  const shotId = shot.id;
+  const projectId = filmState.project?.id || null;
+  const shotRequest = filmState.shotRequest;
+  const assetId = filmSelectedAsset()?.id || null;
+  const useEdit = !!shot.prompt;
+  const request = ++filmState.composerRequest;
+  const guard = () => request === filmState.composerRequest
+    && shotRequest === filmState.shotRequest
+    && filmState.shot?.id === shotId
+    && state.filmShotId === shotId
+    && (!projectId || filmState.project?.id === projectId);
   filmState.composerPending = true;
   filmUpdateComposer();
   filmRenderNotes([]);
   filmStatus('film-status', useEdit ? 'Edit planı uygulanıyor; canonical state, scene ve timeline güncelleniyor…' : 'İlk sahne planlanıyor; canonical world ve oynatılabilir shot oluşturuluyor…', 'pending');
   try {
-    const data = useEdit ? await filmEdit(message) : await filmDescribe(message);
-    filmState.shot = data.shot;
-    filmState.continuity = data.continuity || data.shot?.continuity_snapshot || null;
-    const shotIndex = filmState.shots.findIndex(shot => shot.id === data.shot.id);
-    if (shotIndex >= 0) filmState.shots[shotIndex] = data.shot;
-    await applyFilmPlayableResponse(data);
-    await refreshFilmEntities((data.updated_entity_ids || [])[0] || null);
+    const data = useEdit ? await filmEdit(message, shotId, assetId) : await filmDescribe(message, shotId, assetId);
+    if (!guard()) return;
+    if (data.shot && data.shot.id === shotId) {
+      filmState.shot = data.shot;
+      filmState.continuity = data.continuity || data.shot.continuity_snapshot || null;
+      const shotIndex = filmState.shots.findIndex(item => item.id === shotId);
+      if (shotIndex >= 0) filmState.shots[shotIndex] = data.shot;
+    }
+    const applied = await applyFilmPlayableResponse(data, guard);
+    if (!applied || !guard()) return;
+    await refreshFilmEntities((data.updated_entity_ids || [])[0] || null, guard);
+    if (!guard()) return;
     filmRenderShot();
     filmRenderAssets();
     filmRenderContinuity();
@@ -2548,18 +2824,18 @@ async function submitFilmComposer(event) {
     textarea.value = '';
     filmStatus('film-status', (useEdit ? 'Shot düzenlendi' : 'Sahne oluşturuldu') + '; scene, timeline, camera ve continuity canlı API yanıtından güncellendi.', 'success');
   } catch (error) {
-    filmStatus('film-status', 'Director isteği uygulanamadı: ' + filmError(error), 'error');
+    if (request === filmState.composerRequest) filmStatus('film-status', 'Director isteği uygulanamadı: ' + filmError(error), 'error');
   } finally {
-    filmState.composerPending = false;
+    if (request === filmState.composerRequest) filmState.composerPending = false;
     filmUpdateComposer();
   }
 }
 function initFilmSection() {
   if (filmState.initialized) return;
   filmState.initialized = true;
-  filmEl('film-project').addEventListener('change', event => { if (event.target.value) selectFilmProject(event.target.value); });
-  filmEl('film-sequence').addEventListener('change', event => { if (event.target.value) selectFilmSequence(event.target.value); });
-  filmEl('film-shot').addEventListener('change', event => { if (event.target.value) selectFilmShot(event.target.value); });
+  filmEl('film-project').addEventListener('change', event => { if (event.target.value) selectFilmProject(event.target.value); else filmClearProjectSelection(); });
+  filmEl('film-sequence').addEventListener('change', event => { if (event.target.value) selectFilmSequence(event.target.value); else filmClearSequenceSelection(); });
+  filmEl('film-shot').addEventListener('change', event => { if (event.target.value) selectFilmShot(event.target.value); else filmClearShotSelection(); });
   filmEl('film-new-project').addEventListener('click', createFilmProject);
   filmEl('film-new-sequence').addEventListener('click', createFilmSequence);
   filmEl('film-new-shot').addEventListener('click', createFilmShot);

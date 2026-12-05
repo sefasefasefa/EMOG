@@ -1025,13 +1025,32 @@ def _validate_analysis_payload(payload):
     return clean
 
 
-@require_http_methods(["POST"])
+@require_http_methods(["GET", "POST"])
 def film_project_assets_api(request, project_id):
-    """Ingest an uploaded 2D/3D asset into a project library."""
+    """List a project library or ingest an uploaded 2D/3D asset.
+
+    ``GET`` returns the project's ``WorldAsset`` rows (newest first) so the
+    Studio Film console can rebuild its asset library from the server after a
+    reload.  ``POST`` ingests a new upload.  Both verbs are ownership scoped
+    through ``_project_for_user``: a foreign or unknown project id is a 404
+    and never leaks another user's assets.
+    """
     user, err = _require_user(request)
     if err:
         return err
     project = _project_for_user(project_id, user)
+
+    if request.method == "GET":
+        assets = (
+            WorldAsset.objects.filter(project=project)
+            .order_by("-created_at", "-id")
+        )
+        return JsonResponse(
+            {
+                "ok": True,
+                "assets": [_serialize_world_asset(asset) for asset in assets],
+            }
+        )
 
     upload = request.FILES.get("file") or request.FILES.get("asset")
     if not upload:
