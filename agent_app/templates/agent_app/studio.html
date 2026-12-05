@@ -631,6 +631,7 @@ const state = {
   classes: [],
   selectedClassId: null,
   timeline: { fps: 30, duration: 10, tracks: [], keyframes: [] },
+  timelineSceneId: null,
   tlTime: 0,
   tlPlaying: false,
   tlTimer: null,
@@ -872,7 +873,9 @@ function resetViewerToSceneTransforms() {
   }
 }
 
-async function loadAssetsForScene(sceneData) {
+async function loadAssetsForScene(sceneData, guard=null) {
+  const sceneId = sceneData?.id || null;
+  if (typeof guard === 'function' && !guard(sceneId)) return false;
   clearCurrentRoot();
   state.assetObjectMap = {};
   const group = new THREE.Group();
@@ -883,7 +886,7 @@ async function loadAssetsForScene(sceneData) {
   const assets = (sceneData.assets || []).filter(a => a.file_type === 'gltf' && a.url);
   if (!assets.length) {
     setStatus('Sahne yÃ¼klendi (glTF varlÄ±k yok). Bir glTF/glb yÃ¼kleyin.');
-    return;
+    return true;
   }
 
   const loader = new GLTFLoader();
@@ -891,6 +894,8 @@ async function loadAssetsForScene(sceneData) {
   for (const asset of assets) {
     try {
       const gltf = await loader.loadAsync(asset.url);
+      // A stale loader must not add its objects to the newer scene's map.
+      if (typeof guard === 'function' && !guard(sceneId)) return false;
       const root = gltf.scene || gltf.scenes?.[0];
       if (root) {
         root.userData.assetId = asset.id;
@@ -910,12 +915,14 @@ async function loadAssetsForScene(sceneData) {
       console.warn('GLTF load failed', asset, e);
     }
   }
+  if (typeof guard === 'function' && !guard(sceneId)) return false;
   if (loaded > 0) {
     frameObject(group);
     setStatus(`Sahne yÃ¼klendi: ${loaded} glTF varlÄ±k gÃ¶rÃ¼ntÃ¼leniyor.`);
   } else {
     setStatus('glTF varlÄ±klarÄ± yÃ¼klenemedi (dosya eriÅŸimi/CORS/format kontrol edin).');
   }
+  return true;
 }
 
 // ===== UI/data =====
@@ -1060,16 +1067,24 @@ function renderTimelineUI() {
   filmRenderTimelineUI();
 }
 
-async function loadTimeline() {
-  if (!state.selectedId) return;
+async function loadTimeline(sceneId=state.selectedId, guard=null) {
+  if (!sceneId) return false;
   try {
-    const data = await api(`/api/scenes/${state.selectedId}/timeline/`);
+    // The scene id is captured by the caller, never re-read after the await.
+    const data = await api(`/api/scenes/${sceneId}/timeline/`);
+    if (typeof guard === 'function' && !guard(sceneId)) return false;
     state.timeline = data.timeline || {fps:30,duration:10,tracks:[],keyframes:[]};
+    state.timelineSceneId = sceneId;
     el('tl-json').value = JSON.stringify(state.timeline, null, 2);
     state.tlTime = Math.min(state.tlTime || 0, Number(state.timeline.duration || 10));
     renderTimelineUI();
     el('tl-status').textContent = 'Timeline yÃ¼klendi.';
-  } catch (e) { el('tl-status').textContent = 'Timeline yÃ¼klenemedi: ' + e.message; }
+    return true;
+  } catch (e) {
+    if (typeof guard === 'function' && !guard(sceneId)) return false;
+    el('tl-status').textContent = 'Timeline yÃ¼klenemedi: ' + e.message;
+    return false;
+  }
 }
 
 async function saveTimeline() {
@@ -1082,6 +1097,7 @@ async function saveTimeline() {
       body: JSON.stringify({ timeline })
     });
     state.timeline = data.timeline || timeline;
+    state.timelineSceneId = state.selectedId;
     el('tl-json').value = JSON.stringify(state.timeline, null, 2);
     renderTimelineUI();
     el('tl-status').textContent = 'Timeline kaydedildi.';
@@ -1099,6 +1115,7 @@ async function captureKeyframe() {
   timeline.keyframes.push(kf);
   timeline.keyframes.sort((a,b)=>Number(a.time||0)-Number(b.time||0));
   state.timeline = timeline;
+  state.timelineSceneId = state.selectedId;
   el('tl-json').value = JSON.stringify(timeline, null, 2);
   await saveTimeline();
   setStatus('Keyframe yakalandÄ± (timeline kaydedildi).');
@@ -1585,8 +1602,10 @@ async function selectScene(id, silent=false, guard=null) {
   state.currentScene = data.scene;
   if (state.selectedNodeId && !(state.currentScene.nodes||[]).find(n=>n.id===state.selectedNodeId)) state.selectedNodeId = null;
   renderSceneMeta(state.currentScene);
-  await loadAssetsForScene(state.currentScene);
-  await loadTimeline();
+  await loadAssetsForScene(state.currentScene, guard);
+  if (typeof guard === 'function' && !guard(id)) return null;
+  await loadTimeline(id, guard);
+  if (typeof guard === 'function' && !guard(id)) return null;
   renderTimelineUI();
   if (!silent) setStatus(`Sahne seÃ§ildi: ${state.currentScene.name}`);
   return data.scene;
@@ -1802,6 +1821,9 @@ function filmInvalidateComposer() {
   filmState.composerPending = false;
 }
 function filmClearViewerState() {
+  // Film-owned state is cleared by the callers even in the background, but
+  // the shared viewer belongs to the 3D tab whenever Film is not active.
+  if (!filmState.active) return;
   stopTimelinePlayback();
   clearTimeout(filmState.scrubTimer);
   clearCurrentRoot();
@@ -1809,6 +1831,7 @@ function filmClearViewerState() {
   state.currentScene = null;
   state.selectedNodeId = null;
   state.timeline = { fps: 30, duration: 10, tracks: [], keyframes: [] };
+  state.timelineSceneId = null;
   state.tlTime = 0;
   state.tlPreviewActive = false;
   if (filmEl('tl-json')) filmEl('tl-json').value = JSON.stringify(state.timeline, null, 2);
@@ -1968,6 +1991,7 @@ function filmClearProjectSelection() {
 function filmClearSequenceSelection() {
   filmState.sequenceRequest++;
   filmState.shotRequest++;
+  filmState.convertRequest++;
   filmInvalidateComposer();
   stopTimelinePlayback();
   stopFilmConversionPolling(true);
@@ -1991,6 +2015,7 @@ function filmClearSequenceSelection() {
 
 function filmClearShotSelection() {
   filmState.shotRequest++;
+  filmState.convertRequest++;
   filmInvalidateComposer();
   stopTimelinePlayback();
   stopFilmConversionPolling(true);
@@ -2094,6 +2119,7 @@ async function selectFilmSequence(id) {
   // The previous sequence's shot (and any composer request bound to it) is
   // stale from this point on.
   filmState.shotRequest++;
+  filmState.convertRequest++;
   filmInvalidateComposer();
   filmState.sequence = sequence;
   filmState.shot = null;
@@ -2143,8 +2169,15 @@ async function filmRestoreActiveShotScene() {
   const activeShot = filmState.shot;
   const activeRequest = filmState.shotRequest;
   if (!activeShot || !activeShot.scene_id) { filmClearViewerState(); return; }
-  if (state.selectedId === activeShot.scene_id && state.currentScene?.id === activeShot.scene_id) return;
-  await selectScene(activeShot.scene_id, true, () => filmState.shotRequest === activeRequest);
+  const guard = () => filmState.shotRequest === activeRequest;
+  if (state.selectedId === activeShot.scene_id && state.currentScene?.id === activeShot.scene_id) {
+    // Matching scene ids are not enough: a late response may have left the
+    // previous scene's timeline in the shared editor.
+    if (state.timelineSceneId === activeShot.scene_id) return;
+    await loadTimeline(activeShot.scene_id, guard);
+    return;
+  }
+  await selectScene(activeShot.scene_id, true, guard);
 }
 
 async function selectFilmShot(id) {
@@ -2154,7 +2187,8 @@ async function selectFilmShot(id) {
   stopTimelinePlayback();
   stopFilmConversionPolling(true);
   clearTimeout(filmState.scrubTimer);
-  // A composer request that was started for the previous shot is stale now.
+  // A composer/conversion request started for the previous shot is stale now.
+  filmState.convertRequest++;
   filmInvalidateComposer();
   filmState.shot = shot;
   filmState.selectedAssetKey = null;
@@ -2710,9 +2744,11 @@ function startFilmConversionPolling(jobId, assetId, immediate=false) {
 async function convertFilmAsset() {
   const asset = filmSelectedAsset();
   if (!asset?.id || asset.kind !== '2d_image' || filmState.conversionPending) return;
-  // The conversion is bound to the asset (and project) it was started from.
+  // The conversion is bound to the full selection it was started from.
   const assetId = asset.id;
   const projectId = filmState.project?.id || null;
+  const sequenceId = filmState.sequence?.id || null;
+  const shotId = filmState.shot?.id || null;
   const request = ++filmState.convertRequest;
   filmState.conversionPending = true;
   stopFilmConversionPolling(true);
@@ -2725,6 +2761,8 @@ async function convertFilmAsset() {
     if (provider) body.provider = provider;
     const data = await filmApi('/api/film/assets/' + encodeURIComponent(assetId) + '/convert/', { method: 'POST', body });
     if (request !== filmState.convertRequest || filmState.project?.id !== projectId) return;
+    if (filmState.sequence?.id !== sequenceId || filmState.shot?.id !== shotId) return;
+    if (state.filmSequenceId !== sequenceId || state.filmShotId !== shotId || data.asset?.id !== assetId) return;
     filmCacheAsset(data.asset, null, projectId);
     filmState.selectedAssetKey = data.asset.id;
     filmState.conversionJobId = data.job.id;
@@ -2734,7 +2772,14 @@ async function convertFilmAsset() {
     if (['completed', 'failed', 'error', 'cancelled'].includes(status)) await finishFilmConversionJob(data.job);
     else startFilmConversionPolling(data.job.id, data.asset.id, false);
   } catch (error) {
-    if (request === filmState.convertRequest) filmStatus('film-conversion-status', '2D → 3D dönüşüm başlatılamadı: ' + filmError(error), 'error');
+    if (request === filmState.convertRequest
+      && filmState.project?.id === projectId
+      && filmState.sequence?.id === sequenceId
+      && filmState.shot?.id === shotId
+      && state.filmSequenceId === sequenceId
+      && state.filmShotId === shotId) {
+      filmStatus('film-conversion-status', '2D → 3D dönüşüm başlatılamadı: ' + filmError(error), 'error');
+    }
   } finally {
     filmState.conversionPending = false;
     filmRenderAssets();
@@ -2764,9 +2809,10 @@ async function applyFilmPlayableResponse(data, guard=null) {
   if (state.selectedNodeId && !(scene.nodes || []).some(node => node.id === state.selectedNodeId)) state.selectedNodeId = null;
   renderSceneList();
   renderSceneMeta(scene);
-  await loadAssetsForScene(scene);
+  await loadAssetsForScene(scene, guard);
   if (typeof guard === 'function' && !guard()) { await filmRestoreActiveShotScene(); return false; }
   state.timeline = data.timeline || scene.settings?.timeline || { fps: 30, duration: 10, tracks: [], keyframes: [] };
+  state.timelineSceneId = scene.id;
   state.tlTime = 0;
   if (filmEl('tl-json')) filmEl('tl-json').value = JSON.stringify(state.timeline, null, 2);
   filmApplyCamera(data.camera);
