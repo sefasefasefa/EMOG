@@ -1,10 +1,14 @@
 import copy
 import json
+import math
 import shutil
 import tempfile
+from datetime import date, datetime, time
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from unittest import mock
+from uuid import UUID
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, TransactionTestCase, override_settings
@@ -962,86 +966,95 @@ class FilmDescribeEditApiTests(TransactionTestCase):
             "notes": [],
         }
 
+    @classmethod
+    def _normalize_mutation_value(cls, value):
+        """Return a stable, comparable representation of a model value."""
+        if isinstance(value, dict):
+            return {
+                str(key): cls._normalize_mutation_value(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [
+                cls._normalize_mutation_value(item)
+                for item in value
+            ]
+        if isinstance(value, UUID):
+            return str(value)
+        if isinstance(value, (datetime, date, time)):
+            return value.isoformat()
+        if isinstance(value, Decimal):
+            return str(value)
+        if isinstance(value, bytes):
+            return value.hex()
+        if isinstance(value, float):
+            if math.isnan(value):
+                return "NaN"
+            if math.isinf(value):
+                return "Infinity" if value > 0 else "-Infinity"
+            return value
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        return str(value)
+
+    @staticmethod
+    def _mutation_snapshot_models():
+        return {
+            "shots": FilmShot,
+            "entities": WorldEntity,
+            "scenes": Scene,
+            "revisions": WorldEntityStateRevision,
+            "nodes": SceneNode,
+            "bindings": SceneBinding,
+            "assets": WorldAsset,
+            "scene_assets": SceneAsset,
+            "jobs": SceneGenerationJob,
+        }
+
+    @classmethod
+    def _snapshot_model_rows(cls, model):
+        field_names = [field.attname for field in model._meta.concrete_fields]
+        rows = model._default_manager.order_by("pk").values(*field_names)
+        return [
+            {
+                field_name: cls._normalize_mutation_value(row[field_name])
+                for field_name in field_names
+            }
+            for row in rows
+        ]
+
     def _mutation_state(self):
         return {
-            "shots": list(
-                FilmShot.objects.order_by("id").values(
-                    "id",
-                    "scene_id",
-                    "prompt",
-                    "summary",
-                    "status",
-                    "continuity_snapshot",
-                    "updated_at",
-                )
-            ),
-            "entities": list(
-                WorldEntity.objects.order_by("id").values(
-                    "id",
-                    "canonical_name",
-                    "state",
-                    "components",
-                    "identity_lock",
-                    "updated_at",
-                )
-            ),
-            "scenes": list(
-                Scene.objects.order_by("id").values(
-                    "id", "name", "settings", "updated_at"
-                )
-            ),
-            "revisions": list(
-                WorldEntityStateRevision.objects.order_by("id").values(
-                    "id",
-                    "world_entity_id",
-                    "scene_id",
-                    "shot_id",
-                    "source",
-                    "patch",
-                    "snapshot",
-                    "actor_user_id",
-                )
-            ),
-            "nodes": list(
-                SceneNode.objects.order_by("id").values(
-                    "id",
-                    "scene_id",
-                    "parent_id",
-                    "asset_id",
-                    "name",
-                    "node_type",
-                    "components",
-                    "sort_order",
-                    "visible",
-                    "updated_at",
-                )
-            ),
-            "bindings": list(
-                SceneBinding.objects.order_by("id").values(
-                    "id",
-                    "scene_id",
-                    "node_id",
-                    "world_entity_id",
-                    "world_asset_id",
-                    "binding_type",
-                    "locked_fields",
-                )
-            ),
-            "assets": list(
-                WorldAsset.objects.order_by("id").values(
-                    "id",
-                    "project_id",
-                    "world_entity_id",
-                    "scene_asset_id",
-                    "kind",
-                    "status",
-                    "analysis",
-                    "derived_from",
-                    "transform_job_id",
-                    "updated_at",
-                )
-            ),
+            snapshot_name: self._snapshot_model_rows(model)
+            for snapshot_name, model in self._mutation_snapshot_models().items()
         }
+
+    def test_mutation_state_detects_previously_unobserved_scene_and_job_mutations(self):
+        baseline = self._mutation_state()
+
+        Scene.objects.filter(pk=self.scene.pk).update(
+            meta={"stray_write": True}
+        )
+        SceneGenerationJob.objects.create(
+            user=self.user,
+            scene=self.scene,
+            provider="procedural",
+            mode="text_to_3d",
+            status="pending",
+        )
+
+        changed = self._mutation_state()
+
+        self.assertNotEqual(changed["scenes"], baseline["scenes"])
+        self.assertNotEqual(changed["jobs"], baseline["jobs"])
+        self.assertEqual(
+            set(changed["scenes"][0]),
+            {field.attname for field in Scene._meta.concrete_fields},
+        )
+        self.assertEqual(
+            set(changed["jobs"][0]),
+            {field.attname for field in SceneGenerationJob._meta.concrete_fields},
+        )
 
     def test_describe_returns_playable_payload_and_updates_shot(self):
         message = 'Arda telefonu açıyor, ekranda anneden "Neredesin?" mesajı var'
@@ -2030,6 +2043,25 @@ class FilmAssetApiTests(TransactionTestCase):
             state={"identity": {"face": "original"}},
         )
         asset = self._uploaded_asset(project, entity=entity)
+        entity.state = {
+            "identity": {"face": "original"},
+            "model": {
+                "primary_asset_id": str(asset["id"]),
+                "representation": "2d",
+                "source_assets": [str(asset["id"])],
+            },
+        }
+        entity.save(update_fields=["state", "updated_at"])
+        entity_state_before = copy.deepcopy(entity.state)
+        entity_state_json_before = json.dumps(
+            entity.state, sort_keys=True, separators=(",", ":")
+        )
+        asset_ids_before = set(WorldAsset.objects.values_list("id", flat=True))
+        revisions_before = list(
+            entity.revisions.order_by("id").values(
+                "id", "source", "patch", "snapshot"
+            )
+        )
 
         resp = self._post(
             f"/api/film/assets/{asset['id']}/convert/", {"target": "3d_model"}
@@ -2045,6 +2077,13 @@ class FilmAssetApiTests(TransactionTestCase):
 
         # No fake 3D output and no derived asset.
         self.assertEqual(WorldAsset.objects.count(), 1)
+        self.assertEqual(
+            set(WorldAsset.objects.values_list("id", flat=True)),
+            asset_ids_before,
+        )
+        self.assertFalse(
+            WorldAsset.objects.exclude(id=asset["id"]).exists()
+        )
         self.assertFalse(SceneAsset.objects.filter(file_type="gltf").exists())
         source = WorldAsset.objects.get(id=asset["id"])
         self.assertEqual(source.status, "failed")
@@ -2053,8 +2092,22 @@ class FilmAssetApiTests(TransactionTestCase):
         self.assertTrue(source.analysis["conversion"].get("not_configured"))
 
         entity.refresh_from_db()
-        self.assertNotIn("model", entity.state)
-        self.assertFalse(entity.revisions.exists())
+        self.assertEqual(entity.state, entity_state_before)
+        self.assertEqual(
+            json.dumps(entity.state, sort_keys=True, separators=(",", ":")),
+            entity_state_json_before,
+        )
+        self.assertEqual(
+            entity.state["model"]["primary_asset_id"], str(asset["id"])
+        )
+        self.assertEqual(
+            list(
+                entity.revisions.order_by("id").values(
+                    "id", "source", "patch", "snapshot"
+                )
+            ),
+            revisions_before,
+        )
 
     def test_convert_with_unconfigured_provider_fails_explicitly(self):
         self._auth()
