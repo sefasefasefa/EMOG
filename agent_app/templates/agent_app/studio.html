@@ -1,6 +1,6 @@
-﻿{% extends "agent_app/base.html" %}
+{% extends "agent_app/base.html" %}
 {% load static %}
-{% block title %}Studio â€” EMOG{% endblock %}
+{% block title %}Studio — EMOG{% endblock %}
 
 {% block head %}
 <link rel="stylesheet" href="{% static 'css/studio.css' %}">
@@ -11,10 +11,10 @@
 
   <header class="studio-topbar">
     <div class="studio-brand">
-      <span class="studio-brand-mark" aria-hidden="true">â—†</span>
+      <span class="studio-brand-mark" aria-hidden="true">◆</span>
       <span class="studio-brand-name">EMOG <span>/ STUDIO</span></span>
     </div>
-    <div class="studio-topbar-meta"><span class="studio-live-dot"></span> PRODUCTION CONSOLE <span class="studio-meta-sep">Â·</span> OTURUM AKTÄ°F</div>
+    <div class="studio-topbar-meta"><span class="studio-live-dot"></span> PRODUCTION CONSOLE <span class="studio-meta-sep">·</span> OTURUM AKTİF</div>
     <div class="studio-tabs" role="tablist" aria-label="Studio sections">
       <button type="button" class="studio-tab-btn active" id="tab-btn-3d" data-studio-tab="3d" role="tab" aria-selected="true" aria-controls="studio-tab-3d">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.6 14 4.8v6.4L8 14.4 2 11.2V4.8L8 1.6Z"/><path d="M2 4.8 8 8l6-3.2M8 8v6.4"/></svg>
@@ -34,9 +34,9 @@
   <div id="studio-tab-3d" class="studio-tab-panel" role="tabpanel" aria-labelledby="tab-btn-3d">
     <div class="studio-page-head">
       <div>
-        <span class="studio-eyebrow">Ã‡alÄ±ÅŸma alanÄ± / 3D</span>
-        <h1>3D Sahne StÃ¼dyosu <span class="studio-tag">MVP</span></h1>
-        <p>Obje/sahne/iskelet veri modeli + glTF gÃ¶rÃ¼ntÃ¼leyici (her yÃ¶nden bakÄ±ÅŸ)</p>
+        <span class="studio-eyebrow">Çalışma alanı / 3D</span>
+        <h1>3D Sahne Stüdyosu <span class="studio-tag">MVP</span></h1>
+        <p>Obje/sahne/iskelet veri modeli + glTF görüntüleyici (her yönden bakış)</p>
       </div>
       <div class="studio-row">
         <button class="btn btn-secondary btn-sm" id="btn-refresh">Yenile</button>
@@ -45,29 +45,29 @@
     </div>
 
     <div class="studio-wrap">
-      <aside class="studio-panel" aria-label="Sahne ve varlÄ±k yÃ¶netimi">
+      <aside class="studio-panel" aria-label="Sahne ve varlık yönetimi">
         <div class="studio-panel-head">
-          <h2>Sahne &amp; VarlÄ±klar</h2>
+          <h2>Sahne &amp; Varlıklar</h2>
           <span class="studio-panel-head-tag">RACK 01</span>
         </div>
         <div class="studio-panel-body">
 
           <section class="studio-block">
             <h3>Sahneler</h3>
-            <ul class="studio-list" id="scene-list"><li class="muted">YÃ¼kleniyor...</li></ul>
+            <ul class="studio-list" id="scene-list"><li class="muted">Yükleniyor...</li></ul>
           </section>
 
           <section class="studio-block">
-            <h3>VarlÄ±k SÄ±nÄ±flarÄ± (Class â†’ 3D â†’ Sahne)</h3>
-            <p class="muted" style="margin:0 0 8px;">SÄ±nÄ±f seÃ§ â†’ dÃ¼zenle/Ã¼ret â†’ 3D render â†’ sahneye yerleÅŸtir. (identity.locked_fields kimlik korumasÄ±)</p>
+            <h3>Varlık Sınıfları (Class → 3D → Sahne)</h3>
+            <p class="muted" style="margin:0 0 8px;">Sınıf seç → düzenle/üret → 3D render → sahneye yerleştir. (identity.locked_fields kimlik koruması)</p>
             <div class="studio-row">
-              <button class="btn btn-secondary btn-sm" id="btn-new-class">Yeni SÄ±nÄ±f</button>
-              <button class="btn btn-primary btn-sm" id="btn-research-new-class">AraÅŸtÄ±r &amp; Ã–ÄŸren (Yeni)</button>
-              <button class="btn btn-secondary btn-sm" id="btn-reload-classes">SÄ±nÄ±flarÄ± Yenile</button>
+              <button class="btn btn-secondary btn-sm" id="btn-new-class">Yeni Sınıf</button>
+              <button class="btn btn-primary btn-sm" id="btn-research-new-class">Araştır &amp; Öğren (Yeni)</button>
+              <button class="btn btn-secondary btn-sm" id="btn-reload-classes">Sınıfları Yenile</button>
             </div>
-            <div id="class-list" class="studio-list"><li class="muted">YÃ¼kleniyor...</li></div>
+            <div id="class-list" class="studio-list"><li class="muted">Yükleniyor...</li></div>
             <div id="class-editor" class="studio-editor" style="margin-top:10px;display:none;">
-              <h4>SÄ±nÄ±f DÃ¼zenleyici</h4>
+              <h4>Sınıf Düzenleyici</h4>
               <div class="field"><label>Ad</label><input id="ce-name" type="text"></div>
               <div class="field"><label>Kategori</label>
                 <select id="ce-category">
@@ -76,16 +76,16 @@
                   <option value="environment">environment</option><option value="camera">camera</option><option value="light">light</option><option value="other">other</option>
                 </select>
               </div>
-              <div class="field"><label>AÃ§Ä±klama</label><input id="ce-desc" type="text"></div>
+              <div class="field"><label>Açıklama</label><input id="ce-desc" type="text"></div>
               <div class="field"><label>Parametreler (JSON)</label><textarea id="ce-params" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-              <div class="field"><label>BileÅŸen Åžablonu (JSON: identity/transform/mesh/skeleton/animation/physics/render)</label><textarea id="ce-components" rows="5" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-              <div class="field"><label>Ä°skelet Åžablonu (JSON)</label><textarea id="ce-skeleton" rows="4" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
-              <div class="field"><label>Render Åžablonu (JSON)</label><textarea id="ce-render" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="field"><label>Bileşen Şablonu (JSON: identity/transform/mesh/skeleton/animation/physics/render)</label><textarea id="ce-components" rows="5" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="field"><label>İskelet Şablonu (JSON)</label><textarea id="ce-skeleton" rows="4" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
+              <div class="field"><label>Render Şablonu (JSON)</label><textarea id="ce-render" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
               <div class="studio-row">
                 <button class="btn btn-primary btn-sm" id="btn-save-class">Kaydet</button>
                 <button class="btn btn-secondary btn-sm" id="btn-delete-class">Sil</button>
-                <button class="btn btn-secondary btn-sm" id="btn-instantiate-class">Ãœret &amp; YerleÅŸtir</button>
-                <button class="btn btn-secondary btn-sm" id="btn-research-class">AraÅŸtÄ±r &amp; Ã–ÄŸren (GÃ¼ncelle)</button>
+                <button class="btn btn-secondary btn-sm" id="btn-instantiate-class">Üret &amp; Yerleştir</button>
+                <button class="btn btn-secondary btn-sm" id="btn-research-class">Araştır &amp; Öğren (Güncelle)</button>
               </div>
               <div id="ce-meta" class="muted"></div>
               <pre id="ce-knowledge" class="muted" style="margin-top:6px;white-space:pre-wrap;font-size:11px;max-height:160px;overflow:auto;"></pre>
@@ -93,31 +93,31 @@
           </section>
 
           <section class="studio-block">
-            <h3>VarlÄ±k (glTF/GLB) YÃ¼kle</h3>
+            <h3>Varlık (glTF/GLB) Yükle</h3>
             <div class="field">
               <label>Dosya</label>
               <input type="file" id="asset-file" accept=".glb,.gltf,.png,.jpg,.jpeg,.webp">
             </div>
             <div class="field">
               <label>Ad (opsiyonel)</label>
-              <input type="text" id="asset-name" placeholder="Model adÄ±">
+              <input type="text" id="asset-name" placeholder="Model adı">
             </div>
-            <button class="btn btn-primary btn-sm" id="btn-upload-asset">YÃ¼kle ve Sahneye Ekle</button>
-            <p class="muted" style="margin-top:6px;">SeÃ§ili sahneye glTF/glb yÃ¼kler; mesh node olarak eklenir.</p>
+            <button class="btn btn-primary btn-sm" id="btn-upload-asset">Yükle ve Sahneye Ekle</button>
+            <p class="muted" style="margin-top:6px;">Seçili sahneye glTF/glb yükler; mesh node olarak eklenir.</p>
           </section>
 
           <section class="studio-block">
-            <h3>SeÃ§ili Sahne Bilgisi</h3>
-            <div id="scene-meta" class="muted">Sahne seÃ§ilmedi.</div>
+            <h3>Seçili Sahne Bilgisi</h3>
+            <div id="scene-meta" class="muted">Sahne seçilmedi.</div>
           </section>
 
           <section class="studio-block">
-            <h3>DÃ¼ÄŸÃ¼mler (Nodes)</h3>
-            <div id="node-list" class="node-tree muted">Sahne seÃ§ilmedi.</div>
+            <h3>Düğümler (Nodes)</h3>
+            <div id="node-list" class="node-tree muted">Sahne seçilmedi.</div>
             <div id="node-editor" class="studio-editor" style="margin-top:10px;display:none;">
-              <h4>Node DÃ¼zenleyici</h4>
+              <h4>Node Düzenleyici</h4>
               <div class="field"><label>Ad</label><input id="ne-name" type="text"></div>
-              <div class="field"><label>GÃ¶rÃ¼nÃ¼r</label><select id="ne-visible"><option value="true">Evet</option><option value="false">HayÄ±r</option></select></div>
+              <div class="field"><label>Görünür</label><select id="ne-visible"><option value="true">Evet</option><option value="false">Hayır</option></select></div>
               <div class="field"><label>Transform (JSON: position/rotation/scale)</label><textarea id="ne-transform" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
               <div class="field"><label>Identity (JSON, locked_fields dahil)</label><textarea id="ne-identity" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
               <div class="field"><label>Skeleton (JSON)</label><textarea id="ne-skeleton" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
@@ -125,23 +125,23 @@
               <div class="field"><label>Physics (JSON)</label><textarea id="ne-physics" rows="3" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
               <div class="studio-row">
                 <button class="btn btn-primary btn-sm" id="btn-save-node">Kaydet</button>
-                <button class="btn btn-secondary btn-sm" id="btn-dup-node">Ã‡oÄŸalt</button>
+                <button class="btn btn-secondary btn-sm" id="btn-dup-node">Çoğalt</button>
                 <button class="btn btn-secondary btn-sm" id="btn-delete-node">Sil</button>
               </div>
               <div class="field" style="margin-top:8px;"><label>Eylem / Pose Preset (animasyon/fizik)</label>
                 <select id="ne-action">
-                  <option value="idle">idle (Bekle / pose sÄ±fÄ±rla)</option>
-                  <option value="walk">walk (YÃ¼rÃ¼)</option>
-                  <option value="run">run (KoÅŸ)</option>
-                  <option value="raise_arm">raise_arm (Kol kaldÄ±r)</option>
+                  <option value="idle">idle (Bekle / pose sıfırla)</option>
+                  <option value="walk">walk (Yürü)</option>
+                  <option value="run">run (Koş)</option>
+                  <option value="raise_arm">raise_arm (Kol kaldır)</option>
                   <option value="wave">wave (El salla)</option>
-                  <option value="jump">jump (ZÄ±pla)</option>
-                  <option value="crouch">crouch (Ã‡Ã¶mel)</option>
-                  <option value="turn_left">turn_left (Sola dÃ¶n)</option>
-                  <option value="turn_right">turn_right (SaÄŸa dÃ¶n)</option>
-                  <option value="swing_sword">swing_sword (KÄ±lÄ±Ã§la vur)</option>
+                  <option value="jump">jump (Zıpla)</option>
+                  <option value="crouch">crouch (Çömel)</option>
+                  <option value="turn_left">turn_left (Sola dön)</option>
+                  <option value="turn_right">turn_right (Sağa dön)</option>
+                  <option value="swing_sword">swing_sword (Kılıçla vur)</option>
                 </select>
-                <small class="muted">Eylem uygulanÄ±r; detaylÄ± poz/fizik iÃ§in JSON alanlarÄ±nÄ± dÃ¼zenleyip Kaydet veya Keyframe Yakala kullanÄ±n. (Poz verisi bileÅŸenlerde saklanÄ±r; statik mesh Ã¶nizlemede transform uygulanÄ±r.)</small>
+                <small class="muted">Eylem uygulanır; detaylı poz/fizik için JSON alanlarını düzenleyip Kaydet veya Keyframe Yakala kullanın. (Poz verisi bileşenlerde saklanır; statik mesh önizlemede transform uygulanır.)</small>
               </div>
               <div class="studio-row">
                 <button class="btn btn-secondary btn-sm" id="btn-apply-action">Eylemi Uygula</button>
@@ -154,19 +154,19 @@
           <section class="studio-block">
             <h3>Timeline / Keyframe</h3>
             <div class="field" style="margin-bottom:6px;">
-              <label>Zaman (scrub) â€” <span id="tl-time-label">0.00s</span> / <span id="tl-duration-label">10.00s</span></label>
+              <label>Zaman (scrub) — <span id="tl-time-label">0.00s</span> / <span id="tl-duration-label">10.00s</span></label>
               <input type="range" id="tl-scrub" min="0" max="10" step="0.033" value="0" style="width:100%;">
             </div>
             <div class="studio-row">
               <button class="btn btn-secondary btn-sm" id="btn-tl-play">Oynat</button>
               <button class="btn btn-secondary btn-sm" id="btn-tl-pause">Duraklat</button>
-              <button class="btn btn-secondary btn-sm" id="btn-tl-step">AdÄ±m</button>
-              <button class="btn btn-secondary btn-sm" id="btn-tl-preview">Ã–nizle (t)</button>
+              <button class="btn btn-secondary btn-sm" id="btn-tl-step">Adım</button>
+              <button class="btn btn-secondary btn-sm" id="btn-tl-preview">Önizle (t)</button>
             </div>
             <div class="studio-row">
-              <button class="btn btn-secondary btn-sm" id="btn-load-timeline">YÃ¼kle</button>
+              <button class="btn btn-secondary btn-sm" id="btn-load-timeline">Yükle</button>
               <button class="btn btn-secondary btn-sm" id="btn-save-timeline">Kaydet</button>
-              <button class="btn btn-primary btn-sm" id="btn-tl-apply-save">SeÃ§ili Node'u Uygula &amp; Kaydet</button>
+              <button class="btn btn-primary btn-sm" id="btn-tl-apply-save">Seçili Node'u Uygula &amp; Kaydet</button>
             </div>
             <div class="field"><label>Timeline (JSON: fps,duration,tracks,keyframes)</label><textarea id="tl-json" rows="5" style="font-family:var(--font-mono);font-size:12px;"></textarea></div>
             <div id="tl-keyframes" class="muted" style="max-height:120px;overflow:auto;margin-bottom:6px;"></div>
@@ -174,44 +174,44 @@
           </section>
 
           <section class="studio-block">
-            <h3>3D Ãœretim SaÄŸlayÄ±cÄ±larÄ± / Async Job</h3>
-            <div id="providers-list" class="muted">YÃ¼kleniyor...</div>
+            <h3>3D Üretim Sağlayıcıları / Async Job</h3>
+            <div id="providers-list" class="muted">Yükleniyor...</div>
             <div class="studio-subblock">
               <div class="field"><label>Provider</label><select id="job-provider"><option value="procedural">procedural</option><option value="external_text_to_3d">external_text_to_3d (hook)</option><option value="external_image_to_3d">external_image_to_3d (hook)</option></select></div>
               <div class="field"><label>Mode</label><select id="job-mode"><option value="procedural">procedural</option><option value="text_to_3d">text_to_3d</option><option value="image_to_3d">image_to_3d</option></select></div>
-              <div class="field"><label>Prompt / Ä°stek</label><input id="job-prompt" type="text" placeholder="Ã¶rn: metal kÄ±lÄ±Ã§, ahÅŸap masa, insan"></div>
-              <div class="field"><label>SÄ±nÄ±f (opsiyonel, seÃ§ili sÄ±nÄ±f kullanÄ±lÄ±r)</label><input id="job-class-id" type="text" placeholder="class id (boÅŸ bÄ±rakÄ±labilir)"></div>
+              <div class="field"><label>Prompt / İstek</label><input id="job-prompt" type="text" placeholder="örn: metal kılıç, ahşap masa, insan"></div>
+              <div class="field"><label>Sınıf (opsiyonel, seçili sınıf kullanılır)</label><input id="job-class-id" type="text" placeholder="class id (boş bırakılabilir)"></div>
               <div class="studio-row">
-                <button class="btn btn-primary btn-sm" id="btn-create-3d-job">Job OluÅŸtur &amp; Ã‡alÄ±ÅŸtÄ±r</button>
-                <button class="btn btn-secondary btn-sm" id="btn-refresh-3d-jobs">JoblarÄ± Yenile</button>
+                <button class="btn btn-primary btn-sm" id="btn-create-3d-job">Job Oluştur &amp; Çalıştır</button>
+                <button class="btn btn-secondary btn-sm" id="btn-refresh-3d-jobs">Jobları Yenile</button>
               </div>
               <div id="jobs-list" class="muted" style="margin-top:6px;max-height:140px;overflow:auto;"></div>
             </div>
           </section>
 
           <section class="studio-block">
-            <h3>Ã–ÄŸrenen Bilgi Modelleri</h3>
-            <div id="learned-knowledge-summary" class="muted">YÃ¼kleniyor...</div>
+            <h3>Öğrenen Bilgi Modelleri</h3>
+            <div id="learned-knowledge-summary" class="muted">Yükleniyor...</div>
           </section>
 
         </div>
       </aside>
 
-      <section class="viewer-wrap" id="viewer-wrap" aria-label="3D gÃ¶rÃ¼nÃ¼m">
+      <section class="viewer-wrap" id="viewer-wrap" aria-label="3D görünüm">
         <div class="viewer-overlay" aria-hidden="true"></div>
         <div class="viewer-chrome">
           <span class="viewer-chrome-title"><span class="viewer-chrome-dot"></span> Perspektif / Viewport</span>
-          <span class="viewer-chrome-meta">glTF Â· WebGL <span class="studio-meta-sep">Â·</span> <span class="studio-live-dot"></span> CanlÄ±</span>
+          <span class="viewer-chrome-meta">glTF · WebGL <span class="studio-meta-sep">·</span> <span class="studio-live-dot"></span> Canlı</span>
         </div>
         <div class="viewer-toolbar">
-          <button class="btn btn-secondary btn-sm" id="btn-reset-camera">KamerayÄ± SÄ±fÄ±rla</button>
+          <button class="btn btn-secondary btn-sm" id="btn-reset-camera">Kamerayı Sıfırla</button>
           <button class="btn btn-secondary btn-sm" id="btn-frame">Kadrajla</button>
           <button class="btn btn-secondary btn-sm" id="btn-toggle-grid">Grid</button>
-          <button class="btn btn-secondary btn-sm" id="btn-toggle-physics">Fizik: KapalÄ±</button>
+          <button class="btn btn-secondary btn-sm" id="btn-toggle-physics">Fizik: Kapalı</button>
         </div>
         <div id="viewer-canvas"></div>
         <div class="viewer-axis" aria-hidden="true"><i></i><i></i><i></i></div>
-        <div class="viewer-status" id="viewer-status">HazÄ±r. Bir sahne seÃ§in ve glTF yÃ¼kleyin.</div>
+        <div class="viewer-status" id="viewer-status">Hazır. Bir sahne seçin ve glTF yükleyin.</div>
       </section>
     </div>
 
@@ -378,100 +378,100 @@
   <div id="studio-tab-media" class="studio-tab-panel" style="display:none;" role="tabpanel" aria-labelledby="tab-btn-media">
     <div class="studio-page-head">
       <div>
-        <span class="studio-eyebrow">Ã‡alÄ±ÅŸma alanÄ± / Media</span>
+        <span class="studio-eyebrow">Çalışma alanı / Media</span>
         <h1>Video &amp; Medya</h1>
-        <p>Video ve 2D gÃ¶rsel Ã¼retimi, listeleme, Ã¶nizleme ve indirme. Studio baÄŸÄ±msÄ±z Ã§alÄ±ÅŸÄ±r.</p>
+        <p>Video ve 2D görsel üretimi, listeleme, önizleme ve indirme. Studio bağımsız çalışır.</p>
       </div>
     </div>
 
     <div class="media-wrap">
       <div class="media-section-head"><span class="studio-eyebrow">Pipeline 01 / Video</span></div>
       <div class="media-grid">
-        <section class="media-card" aria-label="Video Ã¼retimi">
-          <h2>Video / MÃ¼zik / Film Ãœretimi</h2>
-          <p class="media-muted">Prompt ile video, mÃ¼zik (song) veya kÄ±sa film Ã¼retin. Yerel/offline gÃ¼venli modlar dahildir.</p>
+        <section class="media-card" aria-label="Video üretimi">
+          <h2>Video / Müzik / Film Üretimi</h2>
+          <p class="media-muted">Prompt ile video, müzik (song) veya kısa film üretin. Yerel/offline güvenli modlar dahildir.</p>
           <form id="media-video-form" class="media-form" enctype="multipart/form-data">
             {% csrf_token %}
-            <textarea id="media-video-prompt" name="prompt" placeholder="Ã–rnek: GÃ¼n batÄ±mÄ±nda deniz kenarÄ±nda koÅŸan bir at, sinematik..."></textarea>
+            <textarea id="media-video-prompt" name="prompt" placeholder="Örnek: Gün batımında deniz kenarında koşan bir at, sinematik..."></textarea>
             <div class="media-row">
-              <div><label for="media-video-mode">Mod</label><select id="media-video-mode" name="mode"><option value="generate">Video</option><option value="song">Song (MÃ¼zik)</option><option value="movie">Movie (Film)</option><option value="slideshow">Slideshow</option></select></div>
-              <div><label for="media-video-duration">SÃ¼re (sn)</label><input id="media-video-duration" name="duration" type="number" min="1" max="300" value="10"></div>
+              <div><label for="media-video-mode">Mod</label><select id="media-video-mode" name="mode"><option value="generate">Video</option><option value="song">Song (Müzik)</option><option value="movie">Movie (Film)</option><option value="slideshow">Slideshow</option></select></div>
+              <div><label for="media-video-duration">Süre (sn)</label><input id="media-video-duration" name="duration" type="number" min="1" max="300" value="10"></div>
             </div>
             <div class="media-row">
               <div><label for="media-video-format">Format</label><select id="media-video-format" name="format"><option value="mp4">MP4</option><option value="gif">GIF</option><option value="webm">WebM</option></select></div>
-              <div><label for="media-video-resolution">Ã‡Ã¶zÃ¼nÃ¼rlÃ¼k</label><input id="media-video-resolution" name="resolution" type="text" value="1920x1080" placeholder="1920x1080"></div>
+              <div><label for="media-video-resolution">Çözünürlük</label><input id="media-video-resolution" name="resolution" type="text" value="1920x1080" placeholder="1920x1080"></div>
             </div>
             <div class="media-row">
-              <div><label for="media-video-provider">Provider (opsiyonel)</label><input id="media-video-provider" name="provider" type="text" placeholder="varsayÄ±lan"></div>
+              <div><label for="media-video-provider">Provider (opsiyonel)</label><input id="media-video-provider" name="provider" type="text" placeholder="varsayılan"></div>
               <div></div>
             </div>
             <div>
-              <label for="media-video-file">Dosya (opsiyonel, gÃ¶rsel/video girdi)</label>
+              <label for="media-video-file">Dosya (opsiyonel, görsel/video girdi)</label>
               <input id="media-video-file" name="file" type="file" accept="video/*,image/*">
             </div>
             <div class="media-row">
-              <button type="submit" class="media-btn" id="media-video-submit">Ãœret</button>
+              <button type="submit" class="media-btn" id="media-video-submit">Üret</button>
               <button type="button" class="media-btn secondary" id="media-video-reset">Temizle</button>
             </div>
           </form>
-          <div class="media-status" id="media-video-status">HazÄ±r.</div>
+          <div class="media-status" id="media-video-status">Hazır.</div>
           <div class="media-progress"><div id="media-video-progress"></div></div>
           <video id="media-video-preview" class="media-preview" controls playsinline></video>
           <div id="media-video-download-wrap" style="display:none;margin-top:8px;"><a id="media-video-download" class="media-btn" href="#" download>Videoyu indir</a></div>
           <div id="media-video-edit-wrap" class="studio-editor" style="display:none;margin-top:12px;">
-            <h3>Video DÃ¼zenleme</h3>
+            <h3>Video Düzenleme</h3>
             <form id="media-video-edit-form" class="media-form">
-              <textarea id="media-video-edit-instruction" placeholder="DÃ¼zenleme talimatÄ± (Ã¶rn. ilk 3 saniyeyi kes, hÄ±zlandÄ±r...)"></textarea>
-              <button type="submit" class="media-btn" id="media-video-edit-submit">DÃ¼zenleme isteÄŸi gÃ¶nder</button>
+              <textarea id="media-video-edit-instruction" placeholder="Düzenleme talimatı (örn. ilk 3 saniyeyi kes, hızlandır...)"></textarea>
+              <button type="submit" class="media-btn" id="media-video-edit-submit">Düzenleme isteği gönder</button>
             </form>
             <div class="media-status" id="media-video-edit-status"></div>
           </div>
         </section>
 
-        <section class="media-card" aria-label="Video iÅŸleri">
+        <section class="media-card" aria-label="Video işleri">
           <header class="media-card-head">
-            <h2>Video Ä°ÅŸleri</h2>
+            <h2>Video İşleri</h2>
             <button type="button" class="media-btn secondary" id="media-video-refresh">Yenile</button>
           </header>
-          <p class="media-muted">Son video Ã¼retim/dÃ¼zenleme iÅŸleri. SeÃ§erek Ã¶nizleyin.</p>
-          <div class="media-jobs" id="media-video-jobs"><div class="media-empty">YÃ¼kleniyor...</div></div>
+          <p class="media-muted">Son video üretim/düzenleme işleri. Seçerek önizleyin.</p>
+          <div class="media-jobs" id="media-video-jobs"><div class="media-empty">Yükleniyor...</div></div>
         </section>
       </div>
 
-      <div class="media-section-head"><span class="studio-eyebrow">Pipeline 02 / GÃ¶rsel</span></div>
+      <div class="media-section-head"><span class="studio-eyebrow">Pipeline 02 / Görsel</span></div>
       <div class="media-grid">
-        <section class="media-card" aria-label="2D gÃ¶rsel Ã¼retimi">
-          <h2>2D GÃ¶rsel Ãœretimi</h2>
-          <p class="media-muted">Prompt ile 2D gÃ¶rsel Ã¼retin. Ã–nizleyin ve indirin.</p>
+        <section class="media-card" aria-label="2D görsel üretimi">
+          <h2>2D Görsel Üretimi</h2>
+          <p class="media-muted">Prompt ile 2D görsel üretin. Önizleyin ve indirin.</p>
           <form id="media-image-form" class="media-form">
             {% csrf_token %}
-            <textarea id="media-image-prompt" name="prompt" placeholder="Ã–rnek: sisli bir ormanda parlayan mantarlar, dijital sanat..."></textarea>
+            <textarea id="media-image-prompt" name="prompt" placeholder="Örnek: sisli bir ormanda parlayan mantarlar, dijital sanat..."></textarea>
             <div class="media-row">
-              <div><label for="media-image-width">GeniÅŸlik</label><input id="media-image-width" name="width" type="number" min="64" max="2048" value="1024"></div>
-              <div><label for="media-image-height">YÃ¼kseklik</label><input id="media-image-height" name="height" type="number" min="64" max="2048" value="1024"></div>
+              <div><label for="media-image-width">Genişlik</label><input id="media-image-width" name="width" type="number" min="64" max="2048" value="1024"></div>
+              <div><label for="media-image-height">Yükseklik</label><input id="media-image-height" name="height" type="number" min="64" max="2048" value="1024"></div>
             </div>
             <div class="media-row">
               <div><label for="media-image-format">Format</label><select id="media-image-format" name="format"><option value="png">PNG</option><option value="jpg">JPG</option><option value="webp">WEBP</option></select></div>
-              <div><label for="media-image-provider">Provider (opsiyonel)</label><input id="media-image-provider" name="provider" type="text" placeholder="varsayÄ±lan"></div>
+              <div><label for="media-image-provider">Provider (opsiyonel)</label><input id="media-image-provider" name="provider" type="text" placeholder="varsayılan"></div>
             </div>
             <div class="media-row">
-              <button type="submit" class="media-btn" id="media-image-submit">GÃ¶rsel Ãœret</button>
+              <button type="submit" class="media-btn" id="media-image-submit">Görsel Üret</button>
               <button type="button" class="media-btn secondary" id="media-image-reset">Temizle</button>
             </div>
           </form>
-          <div class="media-status" id="media-image-status">HazÄ±r.</div>
+          <div class="media-status" id="media-image-status">Hazır.</div>
           <div class="media-progress"><div id="media-image-progress"></div></div>
-          <img id="media-image-preview" class="media-preview-img" alt="Ãœretilen gÃ¶rsel Ã¶nizleme">
-          <div id="media-image-download-wrap" style="display:none;margin-top:8px;"><a id="media-image-download" class="media-btn" href="#" download>GÃ¶rseli indir</a></div>
+          <img id="media-image-preview" class="media-preview-img" alt="Üretilen görsel önizleme">
+          <div id="media-image-download-wrap" style="display:none;margin-top:8px;"><a id="media-image-download" class="media-btn" href="#" download>Görseli indir</a></div>
         </section>
 
-        <section class="media-card" aria-label="GÃ¶rsel iÅŸleri">
+        <section class="media-card" aria-label="Görsel işleri">
           <header class="media-card-head">
-            <h2>GÃ¶rsel Ä°ÅŸleri</h2>
+            <h2>Görsel İşleri</h2>
             <button type="button" class="media-btn secondary" id="media-image-refresh">Yenile</button>
           </header>
-          <p class="media-muted">Son 2D gÃ¶rsel iÅŸleri. SeÃ§erek Ã¶nizleyin.</p>
-          <div class="media-jobs" id="media-image-jobs"><div class="media-empty">YÃ¼kleniyor...</div></div>
+          <p class="media-muted">Son 2D görsel işleri. Seçerek önizleyin.</p>
+          <div class="media-jobs" id="media-image-jobs"><div class="media-empty">Yükleniyor...</div></div>
         </section>
       </div>
     </div>
@@ -507,7 +507,7 @@ async function ensurePhysicsEngine() {
     CANNON = await import('cannon-es');
     return CANNON;
   } catch (e) {
-    console.warn('cannon-es yÃ¼klenemedi, pratik simÃ¼lasyon fallback kullanÄ±lacak.', e);
+    console.warn('cannon-es yüklenemedi, pratik simülasyon fallback kullanılacak.', e);
     CANNON = null;
     return null;
   }
@@ -605,22 +605,22 @@ function stepPhysicsWorld(nowMs) {
 async function togglePhysicsSimulation() {
   if (!physicsEnabled) {
     await ensurePhysicsEngine();
-    if (!CANNON) { alert('Fizik motoru (cannon-es) yÃ¼klenemedi. Pratik timeline simÃ¼lasyonu kullanÄ±labilir.'); return; }
+    if (!CANNON) { alert('Fizik motoru (cannon-es) yüklenemedi. Pratik timeline simülasyonu kullanılabilir.'); return; }
     initPhysicsWorld();
     syncPhysicsBodiesFromScene();
     physicsEnabled = true;
-    setStatus('GerÃ§ek zamanlÄ± fizik simÃ¼lasyonu (cannon-es) etkin.');
+    setStatus('Gerçek zamanlı fizik simülasyonu (cannon-es) etkin.');
   } else {
     physicsEnabled = false;
     disposePhysicsWorld();
-    setStatus('Fizik simÃ¼lasyonu kapatÄ±ldÄ±.');
+    setStatus('Fizik simülasyonu kapatıldı.');
   }
   updatePhysicsButton();
 }
 
 function updatePhysicsButton() {
   const btn = el('btn-toggle-physics');
-  if (btn) btn.textContent = physicsEnabled ? 'Fizik: AÃ§Ä±k' : 'Fizik: KapalÄ±';
+  if (btn) btn.textContent = physicsEnabled ? 'Fizik: Açık' : 'Fizik: Kapalı';
 }
 
 const state = {
@@ -885,7 +885,7 @@ async function loadAssetsForScene(sceneData, guard=null) {
 
   const assets = (sceneData.assets || []).filter(a => a.file_type === 'gltf' && a.url);
   if (!assets.length) {
-    setStatus('Sahne yÃ¼klendi (glTF varlÄ±k yok). Bir glTF/glb yÃ¼kleyin.');
+    setStatus('Sahne yüklendi (glTF varlık yok). Bir glTF/glb yükleyin.');
     return true;
   }
 
@@ -918,9 +918,9 @@ async function loadAssetsForScene(sceneData, guard=null) {
   if (typeof guard === 'function' && !guard(sceneId)) return false;
   if (loaded > 0) {
     frameObject(group);
-    setStatus(`Sahne yÃ¼klendi: ${loaded} glTF varlÄ±k gÃ¶rÃ¼ntÃ¼leniyor.`);
+    setStatus(`Sahne yüklendi: ${loaded} glTF varlık görüntüleniyor.`);
   } else {
-    setStatus('glTF varlÄ±klarÄ± yÃ¼klenemedi (dosya eriÅŸimi/CORS/format kontrol edin).');
+    setStatus('glTF varlıkları yüklenemedi (dosya erişimi/CORS/format kontrol edin).');
   }
   return true;
 }
@@ -928,13 +928,13 @@ async function loadAssetsForScene(sceneData, guard=null) {
 // ===== UI/data =====
 function renderSceneList() {
   if (!state.scenes.length) {
-    sceneListEl.innerHTML = '<li class="muted">HenÃ¼z sahne yok. "Yeni Sahne" oluÅŸturun.</li>';
+    sceneListEl.innerHTML = '<li class="muted">Henüz sahne yok. "Yeni Sahne" oluşturun.</li>';
     return;
   }
   sceneListEl.innerHTML = state.scenes.map(s => `
     <li class="studio-item ${s.id === state.selectedId ? 'active' : ''}" data-id="${s.id}">
       <strong>${escapeHtml(s.name || 'Sahne')}</strong>
-      <small>${escapeHtml(s.id.slice(0,8))} â€¢ ${new Date(s.updated_at || s.created_at || Date.now()).toLocaleString()}</small>
+      <small>${escapeHtml(s.id.slice(0,8))} • ${new Date(s.updated_at || s.created_at || Date.now()).toLocaleString()}</small>
     </li>
   `).join('');
   sceneListEl.querySelectorAll('.studio-item').forEach(item => {
@@ -949,17 +949,17 @@ function sanitizeMediaUrl(url){ return isSafeMediaUrl(url)?String(url).trim():''
 state.selectedNodeId = null;
 
 function renderSceneMeta(scene) {
-  if (!scene) { sceneMetaEl.textContent = 'Sahne seÃ§ilmedi.'; nodeListEl.textContent = 'Sahne seÃ§ilmedi.'; el('node-editor').style.display='none'; return; }
+  if (!scene) { sceneMetaEl.textContent = 'Sahne seçilmedi.'; nodeListEl.textContent = 'Sahne seçilmedi.'; el('node-editor').style.display='none'; return; }
   sceneMetaEl.innerHTML = `<div><strong>${escapeHtml(scene.name)}</strong></div>
     <div class="muted">ID: ${escapeHtml(scene.id)}</div>
-    <div class="muted">VarlÄ±k: ${(scene.assets||[]).length} â€¢ DÃ¼ÄŸÃ¼m: ${(scene.nodes||[]).length}</div>`;
+    <div class="muted">Varlık: ${(scene.assets||[]).length} • Düğüm: ${(scene.nodes||[]).length}</div>`;
   const nodes = scene.nodes || [];
-  if (!nodes.length) { nodeListEl.innerHTML = '<div class="muted">DÃ¼ÄŸÃ¼m yok.</div>'; el('node-editor').style.display='none'; return; }
+  if (!nodes.length) { nodeListEl.innerHTML = '<div class="muted">Düğüm yok.</div>'; el('node-editor').style.display='none'; return; }
   nodeListEl.innerHTML = nodes.map(n => {
     const bones = n.components?.skeleton?.bones || [];
-    const boneInfo = bones.length ? ` â€¢ kemik: ${bones.length}` : '';
+    const boneInfo = bones.length ? ` • kemik: ${bones.length}` : '';
     const active = n.id === state.selectedNodeId ? 'style="background:var(--accent-bg);"' : '';
-    return `<div class="node-row" data-nid="${n.id}" ${active}>â€¢ <strong>${escapeHtml(n.name)}</strong> <span class="muted">(${escapeHtml(n.node_type)}${boneInfo})</span></div>`;
+    return `<div class="node-row" data-nid="${n.id}" ${active}>• <strong>${escapeHtml(n.name)}</strong> <span class="muted">(${escapeHtml(n.node_type)}${boneInfo})</span></div>`;
   }).join('');
   nodeListEl.querySelectorAll('[data-nid]').forEach(row => row.addEventListener('click', () => selectNode(row.dataset.nid)));
   if (state.selectedNodeId && !nodes.find(n=>n.id===state.selectedNodeId)) { state.selectedNodeId = null; el('node-editor').style.display='none'; }
@@ -981,7 +981,7 @@ function selectNode(id, silent) {
   el('ne-skeleton').value = JSON.stringify(comps.skeleton || {bones:[]}, null, 2);
   el('ne-animation').value = JSON.stringify(comps.animation || {pose:{}, keyframes:[], clips:[]}, null, 2);
   el('ne-physics').value = JSON.stringify(comps.physics || {}, null, 2);
-  el('ne-meta').textContent = `id: ${n.id.slice(0,8)} â€¢ tip: ${n.node_type} â€¢ asset: ${(n.asset_id||'').slice(0,8) || '-'}`;
+  el('ne-meta').textContent = `id: ${n.id.slice(0,8)} • tip: ${n.node_type} • asset: ${(n.asset_id||'').slice(0,8) || '-'}`;
 }
 
 async function saveSelectedNode() {
@@ -1002,8 +1002,8 @@ async function saveSelectedNode() {
     });
     await selectScene(sid, true);
     selectNode(nid);
-    setStatus('Node kaydedildi ve sahne gÃ¼ncellendi.');
-  } catch (e) { alert('Node kaydetme hatasÄ±: ' + e.message); }
+    setStatus('Node kaydedildi ve sahne güncellendi.');
+  } catch (e) { alert('Node kaydetme hatası: ' + e.message); }
 }
 
 async function deleteSelectedNode() {
@@ -1014,7 +1014,7 @@ async function deleteSelectedNode() {
     state.selectedNodeId = null; el('node-editor').style.display='none';
     await selectScene(sid, true);
     setStatus('Node silindi.');
-  } catch (e) { alert('Silme hatasÄ±: ' + e.message); }
+  } catch (e) { alert('Silme hatası: ' + e.message); }
 }
 
 async function duplicateSelectedNode() {
@@ -1029,8 +1029,8 @@ async function duplicateSelectedNode() {
       body: JSON.stringify({ name: (n.name||'Node') + ' Kopya', node_type: n.node_type, asset_id: n.asset_id, parent_id: n.parent_id, components: comps, visible: n.visible, sort_order: (n.sort_order||0)+1 })
     });
     await selectScene(sid, true);
-    setStatus('Node Ã§oÄŸaltÄ±ldÄ±.');
-  } catch (e) { alert('Ã‡oÄŸaltma hatasÄ±: ' + e.message); }
+    setStatus('Node çoğaltıldı.');
+  } catch (e) { alert('Çoğaltma hatası: ' + e.message); }
 }
 
 async function applySelectedAction() {
@@ -1043,8 +1043,8 @@ async function applySelectedAction() {
       body: JSON.stringify({ action })
     });
     await selectScene(sid, true); selectNode(nid);
-    setStatus(`Eylem uygulandÄ±: ${action}`);
-  } catch (e) { alert('Eylem hatasÄ±: ' + e.message); }
+    setStatus(`Eylem uygulandı: ${action}`);
+  } catch (e) { alert('Eylem hatası: ' + e.message); }
 }
 
 function renderTimelineUI() {
@@ -1061,7 +1061,7 @@ function renderTimelineUI() {
     else kfDiv.innerHTML = '<strong>Keyframes:</strong><br>' + kfs.slice(0,40).map((k,i)=>{
       const nid = (k.node_id||'global');
       const short = String(nid).slice(0,8);
-      return `<div>â€¢ t=${Number(k.time||0).toFixed(2)}s node=${escapeHtml(short)} ${k.action?('action='+escapeHtml(k.action)) : ''}</div>`;
+      return `<div>• t=${Number(k.time||0).toFixed(2)}s node=${escapeHtml(short)} ${k.action?('action='+escapeHtml(k.action)) : ''}</div>`;
     }).join('');
   }
   filmRenderTimelineUI();
@@ -1082,13 +1082,13 @@ async function loadTimeline(sceneId=state.selectedId, guard=null) {
     el('tl-json').value = JSON.stringify(state.timeline, null, 2);
     state.tlTime = Math.min(state.tlTime || 0, Number(state.timeline.duration || 10));
     renderTimelineUI();
-    el('tl-status').textContent = 'Timeline yÃ¼klendi.';
+    el('tl-status').textContent = 'Timeline yüklendi.';
     return true;
   } catch (e) {
     if (typeof guard === 'function' && !guard(sceneId)) return false;
     // A stale scene must not report its failure over the current scene.
     if (sceneId !== state.selectedId) return false;
-    el('tl-status').textContent = 'Timeline yÃ¼klenemedi: ' + e.message;
+    el('tl-status').textContent = 'Timeline yüklenemedi: ' + e.message;
     return false;
   }
 }
@@ -1107,7 +1107,7 @@ async function saveTimeline() {
     el('tl-json').value = JSON.stringify(state.timeline, null, 2);
     renderTimelineUI();
     el('tl-status').textContent = 'Timeline kaydedildi.';
-  } catch (e) { alert('Timeline kaydetme hatasÄ±: ' + e.message); }
+  } catch (e) { alert('Timeline kaydetme hatası: ' + e.message); }
 }
 
 async function captureKeyframe() {
@@ -1124,7 +1124,7 @@ async function captureKeyframe() {
   state.timelineSceneId = state.selectedId;
   el('tl-json').value = JSON.stringify(timeline, null, 2);
   await saveTimeline();
-  setStatus('Keyframe yakalandÄ± (timeline kaydedildi).');
+  setStatus('Keyframe yakalandı (timeline kaydedildi).');
 }
 
 async function previewTimelineAt(t, persist=false) {
@@ -1159,14 +1159,14 @@ async function previewTimelineAt(t, persist=false) {
         });
       }
       await selectScene(state.selectedId, true);
-      setStatus('Timeline durumu nodlara uygulandÄ± ve kaydedildi.');
+      setStatus('Timeline durumu nodlara uygulandı ve kaydedildi.');
       state.tlPreviewActive = false;
     } else {
-      el('tl-status').textContent = `Ã–nizleme: ${time.toFixed(2)}s (kalÄ±cÄ± deÄŸil)`;
+      el('tl-status').textContent = `Önizleme: ${time.toFixed(2)}s (kalıcı değil)`;
     }
   } catch (e) {
     console.warn(e);
-    el('tl-status').textContent = 'Timeline Ã¶nizleme hatasÄ±: ' + e.message;
+    el('tl-status').textContent = 'Timeline önizleme hatası: ' + e.message;
   }
 }
 
@@ -1225,7 +1225,7 @@ async function loadProviders() {
       const cur = sel.value;
       sel.innerHTML = ps.map(p => {
         const dis = p.available ? '' : ' disabled';
-        const tag = p.available ? '' : ' (yapÄ±landÄ±rÄ±lmadÄ±)';
+        const tag = p.available ? '' : ' (yapılandırılmadı)';
         return `<option value="${escapeHtml(p.id)}"${dis}>${escapeHtml(p.id)}${tag}</option>`;
       }).join('') || '<option value="procedural">procedural</option>';
       if ([...sel.options].some(o => o.value === cur && !o.disabled)) sel.value = cur;
@@ -1238,11 +1238,11 @@ async function loadProviders() {
     filmRenderProviderOptions();
     el('providers-list').innerHTML = ps.map(p => {
       const modes = Array.isArray(p.modes) ? p.modes.join(', ') : '';
-      return `<div>â€¢ <strong>${escapeHtml(p.name)}</strong> ${p.available ? '(hazÄ±r)' : '(yapÄ±landÄ±rÄ±lmadÄ±)'} <span class="muted">${escapeHtml(p.note||'')}</span> <span class="muted">[${escapeHtml(modes)}]</span></div>`;
+      return `<div>• <strong>${escapeHtml(p.name)}</strong> ${p.available ? '(hazır)' : '(yapılandırılmadı)'} <span class="muted">${escapeHtml(p.note||'')}</span> <span class="muted">[${escapeHtml(modes)}]</span></div>`;
     }).join('') +
-      `<div class="muted" style="margin-top:4px;">TutarlÄ±lÄ±k: locked_fields korunur, stable_id korunur. Async job akÄ±ÅŸÄ± desteklenir.</div>`;
+      `<div class="muted" style="margin-top:4px;">Tutarlılık: locked_fields korunur, stable_id korunur. Async job akışı desteklenir.</div>`;
   } catch(e) {
-    el('providers-list').textContent = 'SaÄŸlayÄ±cÄ± bilgisi alÄ±namadÄ±.';
+    el('providers-list').textContent = 'Sağlayıcı bilgisi alınamadı.';
   }
 }
 
@@ -1296,15 +1296,15 @@ async function load3DJobs() {
     if (!state.jobs.length) { box.innerHTML = '<div class="muted">Job yok.</div>'; stop3DJobPolling(); return; }
     box.innerHTML = state.jobs.slice(0,20).map(j => {
       const outUrl = sanitizeMediaUrl(j.output_asset_url || j.download_url || '');
-      const out = outUrl ? `<a href="${escapeHtml(outUrl)}" target="_blank" rel="noopener">Ã§Ä±ktÄ±</a>` : '';
+      const out = outUrl ? `<a href="${escapeHtml(outUrl)}" target="_blank" rel="noopener">çıktı</a>` : '';
       const sceneId = j.scene_id ? String(j.scene_id) : '';
       const openScene = sceneId ? `<a href="#" data-open-scene="${escapeHtml(sceneId)}">sahne</a>` : '';
       const canRun = ['pending', 'failed'].includes(String(j.status || '').toLowerCase());
-      const runLink = canRun ? `<a href="#" data-run-job="${escapeHtml(String(j.id || ''))}">Ã§alÄ±ÅŸtÄ±r</a>` : '';
+      const runLink = canRun ? `<a href="#" data-run-job="${escapeHtml(String(j.id || ''))}">çalıştır</a>` : '';
       const status = escapeHtml(j.status || '');
       const err = j.error ? `<div class="muted" style="color:#f87171;">${escapeHtml(String(j.error)).slice(0,120)}</div>` : '';
       return `<div style="margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--border);">`
-        + `<div>â€¢ <strong>${escapeHtml((j.provider||'')+'/'+(j.mode||''))}</strong> <span class="muted">${status} %${j.progress||0}</span> ${out} ${openScene} ${runLink}</div>`
+        + `<div>• <strong>${escapeHtml((j.provider||'')+'/'+(j.mode||''))}</strong> <span class="muted">${status} %${j.progress||0}</span> ${out} ${openScene} ${runLink}</div>`
         + `${err}</div>`;
     }).join('');
     box.querySelectorAll('[data-open-scene]').forEach(a => {
@@ -1323,14 +1323,14 @@ async function load3DJobs() {
     });
     if (state.jobs.some(is3DJobActive)) start3DJobPolling(); else stop3DJobPolling();
   } catch(e) {
-    box.textContent = 'Job listesi alÄ±namadÄ±: ' + e.message;
+    box.textContent = 'Job listesi alınamadı: ' + e.message;
   } finally {
     state._jobsLoading = false;
   }
 }
 
 async function create3DJob() {
-  if (!state.selectedId) { alert('Ã–nce bir sahne seÃ§in.'); return; }
+  if (!state.selectedId) { alert('Önce bir sahne seçin.'); return; }
   const provider = (el('job-provider')?.value || 'procedural').trim();
   const mode = (el('job-mode')?.value || 'procedural').trim();
   const prompt = (el('job-prompt')?.value || '').trim();
@@ -1338,12 +1338,12 @@ async function create3DJob() {
   const classId = clsInput || state.selectedClassId || null;
   const provInfo = _providerInfo[provider];
   if (provInfo && !provInfo.available) {
-    alert('SeÃ§ili provider yapÄ±landÄ±rÄ±lmadÄ±: ' + (provInfo.note || provider));
+    alert('Seçili provider yapılandırılmadı: ' + (provInfo.note || provider));
     return;
   }
   const btn = el('btn-create-3d-job');
   if (btn) btn.disabled = true;
-  setStatus('3D job oluÅŸturuluyor...');
+  setStatus('3D job oluşturuluyor...');
   try {
     const body = { scene_id: state.selectedId, provider, mode, prompt, run: true, background: true };
     if (classId) body.entity_class_id = classId;
@@ -1357,10 +1357,10 @@ async function create3DJob() {
     });
     await load3DJobs();
     start3DJobPolling();
-    setStatus('3D job kuyruÄŸa alÄ±ndÄ±: ' + (data.job?.status || 'pending'));
+    setStatus('3D job kuyruğa alındı: ' + (data.job?.status || 'pending'));
   } catch(e) {
-    alert('3D job hatasÄ±: ' + e.message);
-    setStatus('3D job hatasÄ±: ' + e.message);
+    alert('3D job hatası: ' + e.message);
+    setStatus('3D job hatası: ' + e.message);
     await load3DJobs();
   } finally {
     if (btn) btn.disabled = false;
@@ -1369,7 +1369,7 @@ async function create3DJob() {
 
 async function run3DJob(jobId) {
   if (!jobId) return;
-  setStatus('3D job Ã§alÄ±ÅŸtÄ±rÄ±lÄ±yor...');
+  setStatus('3D job çalıştırılıyor...');
   try {
     await api('/api/3d-jobs/' + encodeURIComponent(jobId) + '/run/', {
       method: 'POST',
@@ -1378,10 +1378,10 @@ async function run3DJob(jobId) {
     });
     await load3DJobs();
     start3DJobPolling();
-    setStatus('3D job yeniden Ã§alÄ±ÅŸtÄ±rÄ±ldÄ±.');
+    setStatus('3D job yeniden çalıştırıldı.');
   } catch(e) {
-    alert('3D job Ã§alÄ±ÅŸtÄ±rma hatasÄ±: ' + e.message);
-    setStatus('3D job Ã§alÄ±ÅŸtÄ±rma hatasÄ±: ' + e.message);
+    alert('3D job çalıştırma hatası: ' + e.message);
+    setStatus('3D job çalıştırma hatası: ' + e.message);
   }
 }
 
@@ -1395,11 +1395,11 @@ async function loadLearnedKnowledgeSummary() {
     ]);
     const entities = eRes.items || [];
     const videos = vRes.items || [];
-    const entHtml = entities.length ? entities.slice(0,5).map(i => `<div>â€¢ <strong>${escapeHtml(i.concept||'?')}</strong> <span class="muted">(katman:${i.hierarchy_levels||0}, araÅŸtÄ±rma:${i.research_count||0}, gÃ¼ven:${Number(i.confidence||0).toFixed(2)})</span></div>`).join('') : '<div class="muted">HenÃ¼z Ã¶ÄŸrenilmiÅŸ 3D varlÄ±k yok.</div>';
-    const vidHtml = videos.length ? videos.slice(0,3).map(i => `<div>â€¢ Video modeli <span class="muted">(baÅŸarÄ±lÄ±:${i.successful_jobs||0}, insight:${i.insights_count||0})</span></div>`).join('') : '<div class="muted">HenÃ¼z Ã¶ÄŸrenilmiÅŸ video modeli yok.</div>';
-    elSum.innerHTML = `<div><strong>3D (ayrÄ± model):</strong></div>${entHtml}<div style="margin-top:6px;"><strong>Video (ayrÄ± model):</strong></div>${vidHtml}`;
+    const entHtml = entities.length ? entities.slice(0,5).map(i => `<div>• <strong>${escapeHtml(i.concept||'?')}</strong> <span class="muted">(katman:${i.hierarchy_levels||0}, araştırma:${i.research_count||0}, güven:${Number(i.confidence||0).toFixed(2)})</span></div>`).join('') : '<div class="muted">Henüz öğrenilmiş 3D varlık yok.</div>';
+    const vidHtml = videos.length ? videos.slice(0,3).map(i => `<div>• Video modeli <span class="muted">(başarılı:${i.successful_jobs||0}, insight:${i.insights_count||0})</span></div>`).join('') : '<div class="muted">Henüz öğrenilmiş video modeli yok.</div>';
+    elSum.innerHTML = `<div><strong>3D (ayrı model):</strong></div>${entHtml}<div style="margin-top:6px;"><strong>Video (ayrı model):</strong></div>${vidHtml}`;
   } catch(e) {
-    elSum.textContent = 'Ã–ÄŸrenen bilgi alÄ±namadÄ±.';
+    elSum.textContent = 'Öğrenen bilgi alınamadı.';
   }
 }
 
@@ -1419,16 +1419,16 @@ state.selectedClassId = null;
 function parseJsonField(text, fallback) {
   const t = (text || '').trim();
   if (!t) return fallback;
-  try { return JSON.parse(t); } catch (e) { throw new Error('GeÃ§ersiz JSON'); }
+  try { return JSON.parse(t); } catch (e) { throw new Error('Geçersiz JSON'); }
 }
 
 function renderClassList() {
   const classes = state.classes || [];
-  if (!classes.length) { classListEl.innerHTML = '<div class="muted">SÄ±nÄ±f yok.</div>'; return; }
+  if (!classes.length) { classListEl.innerHTML = '<div class="muted">Sınıf yok.</div>'; return; }
   classListEl.innerHTML = classes.map(c => `
     <div class="studio-item ${c.id === state.selectedClassId ? 'active' : ''}" data-cid="${c.id}">
       <strong>${escapeHtml(c.name)}</strong>
-      <small>${escapeHtml(c.category)}${c.is_system ? ' â€¢ sistem' : ''}${c.skeleton_template?.bones?.length ? ' â€¢ kemik: '+c.skeleton_template.bones.length : ''}</small>
+      <small>${escapeHtml(c.category)}${c.is_system ? ' • sistem' : ''}${c.skeleton_template?.bones?.length ? ' • kemik: '+c.skeleton_template.bones.length : ''}</small>
     </div>
   `).join('');
   classListEl.querySelectorAll('[data-cid]').forEach(item => {
@@ -1456,8 +1456,8 @@ function selectClass(id) {
   el('btn-delete-class').disabled = !editable;
   const hier = (c.skeleton_template && c.skeleton_template.hierarchy) || (c.components_template && c.components_template.skeleton && c.components_template.skeleton.hierarchy) || null;
   const layers = hier && Array.isArray(hier.layers) ? hier.layers.length : 0;
-  const learned = layers ? ` â€¢ bottom-up katman: ${layers}` : ' â€¢ Ã¶ÄŸrenilmiÅŸ hiyerarÅŸi: yok';
-  el('ce-meta').textContent = `${c.is_system ? 'Sistem sÄ±nÄ±fÄ± (salt okunur)' : 'KullanÄ±cÄ± sÄ±nÄ±fÄ± (dÃ¼zenlenebilir/Ã¶ÄŸrenen)'} â€¢ v${c.version || 1} â€¢ id: ${c.id.slice(0,8)}${learned}`;
+  const learned = layers ? ` • bottom-up katman: ${layers}` : ' • öğrenilmiş hiyerarşi: yok';
+  el('ce-meta').textContent = `${c.is_system ? 'Sistem sınıfı (salt okunur)' : 'Kullanıcı sınıfı (düzenlenebilir/öğrenen)'} • v${c.version || 1} • id: ${c.id.slice(0,8)}${learned}`;
   renderKnowledgeInfo(null);
 }
 
@@ -1467,12 +1467,12 @@ function renderKnowledgeInfo(info) {
   if (!info) { elK.textContent = ''; return; }
   const k = info.knowledge || info;
   const lines = [];
-  if (k.confidence !== undefined) lines.push(`GÃ¼ven: ${Number(k.confidence||0).toFixed(2)} â€¢ AraÅŸtÄ±rma sayÄ±sÄ±: ${k.research_count||0}`);
-  if (k.hierarchy_levels) lines.push(`Bottom-up katman sayÄ±sÄ±: ${k.hierarchy_levels}`);
-  if (k.sources_count !== undefined) lines.push(`Kaynak sayÄ±sÄ±: ${k.sources_count}`);
-  if (k.last_researched_at) lines.push(`Son araÅŸtÄ±rma: ${k.last_researched_at}`);
-  if (info.research && info.research.always_researched) lines.push(`Ä°nternet araÅŸtÄ±rmasÄ±: her zaman yapÄ±ldÄ± (offline=${!!info.research.offline})`);
-  if (k.summary) lines.push('', 'Ã–zet:', String(k.summary).slice(0, 600));
+  if (k.confidence !== undefined) lines.push(`Güven: ${Number(k.confidence||0).toFixed(2)} • Araştırma sayısı: ${k.research_count||0}`);
+  if (k.hierarchy_levels) lines.push(`Bottom-up katman sayısı: ${k.hierarchy_levels}`);
+  if (k.sources_count !== undefined) lines.push(`Kaynak sayısı: ${k.sources_count}`);
+  if (k.last_researched_at) lines.push(`Son araştırma: ${k.last_researched_at}`);
+  if (info.research && info.research.always_researched) lines.push(`İnternet araştırması: her zaman yapıldı (offline=${!!info.research.offline})`);
+  if (k.summary) lines.push('', 'Özet:', String(k.summary).slice(0, 600));
   const hier = info.hierarchy;
   if (hier && Array.isArray(hier.layers)) {
     lines.push('', 'Bottom-up katmanlar:');
@@ -1491,40 +1491,40 @@ async function loadClasses() {
     renderClassList();
     if (state.selectedClassId) selectClass(state.selectedClassId);
   } catch (e) {
-    classListEl.innerHTML = '<div class="muted">SÄ±nÄ±flar yÃ¼klenemedi.</div>';
+    classListEl.innerHTML = '<div class="muted">Sınıflar yüklenemedi.</div>';
   }
 }
 
 async function createNewClass(withResearch=false) {
-  const name = prompt(withResearch ? 'AraÅŸtÄ±rÄ±lacak yeni sÄ±nÄ±f/varlÄ±k adÄ±:' : 'Yeni sÄ±nÄ±f adÄ±:', 'Yeni VarlÄ±k');
+  const name = prompt(withResearch ? 'Araştırılacak yeni sınıf/varlık adı:' : 'Yeni sınıf adı:', 'Yeni Varlık');
   if (name === null) return;
-  setStatus(withResearch ? 'Ä°nternet araÅŸtÄ±rmasÄ± yapÄ±lÄ±yor ve sÄ±nÄ±f Ã¶ÄŸreniliyor (bottom-up)...' : 'SÄ±nÄ±f oluÅŸturuluyor...');
+  setStatus(withResearch ? 'İnternet araştırması yapılıyor ve sınıf öğreniliyor (bottom-up)...' : 'Sınıf oluşturuluyor...');
   try {
     let data;
     if (withResearch) {
       data = await api('/api/entity-classes/research/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') || '' },
-        body: JSON.stringify({ name: name || 'Yeni VarlÄ±k', category: 'other' })
+        body: JSON.stringify({ name: name || 'Yeni Varlık', category: 'other' })
       });
     } else {
       data = await api('/api/entity-classes/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') || '' },
-        body: JSON.stringify({ name: name || 'Yeni VarlÄ±k', category: 'other' })
+        body: JSON.stringify({ name: name || 'Yeni Varlık', category: 'other' })
       });
     }
     await loadClasses();
     if (data.class?.id) selectClass(data.class.id);
     if (data.knowledge || data.research) renderKnowledgeInfo(data);
     loadLearnedKnowledgeSummary().catch(()=>{});
-    setStatus(withResearch ? 'SÄ±nÄ±f internetten araÅŸtÄ±rÄ±ldÄ± ve Ã¶ÄŸrenen modele kaydedildi.' : 'SÄ±nÄ±f oluÅŸturuldu.');
+    setStatus(withResearch ? 'Sınıf internetten araştırıldı ve öğrenen modele kaydedildi.' : 'Sınıf oluşturuldu.');
   } catch (e) { alert('Hata: ' + e.message); setStatus('Hata: ' + e.message); }
 }
 
 async function researchSelectedClass() {
   const id = state.selectedClassId; if (!id) return;
-  setStatus('Ä°nternet araÅŸtÄ±rmasÄ± yapÄ±lÄ±yor, bottom-up hiyerarÅŸi Ã¶ÄŸreniliyor...');
+  setStatus('İnternet araştırması yapılıyor, bottom-up hiyerarşi öğreniliyor...');
   try {
     const data = await api(`/api/entity-classes/${id}/research/`, {
       method: 'POST',
@@ -1535,8 +1535,8 @@ async function researchSelectedClass() {
     if (data.class?.id) selectClass(data.class.id);
     renderKnowledgeInfo(data);
     loadLearnedKnowledgeSummary().catch(()=>{});
-    setStatus('SÄ±nÄ±f araÅŸtÄ±rÄ±ldÄ± ve Ã¶ÄŸrenen modele gÃ¼ncellendi.');
-  } catch (e) { alert('AraÅŸtÄ±rma hatasÄ±: ' + e.message); setStatus('AraÅŸtÄ±rma hatasÄ±: ' + e.message); }
+    setStatus('Sınıf araştırıldı ve öğrenen modele güncellendi.');
+  } catch (e) { alert('Araştırma hatası: ' + e.message); setStatus('Araştırma hatası: ' + e.message); }
 }
 
 async function saveSelectedClass() {
@@ -1558,29 +1558,29 @@ async function saveSelectedClass() {
     });
     await loadClasses();
     selectClass(id);
-    setStatus('SÄ±nÄ±f kaydedildi.');
-  } catch (e) { alert('Kaydetme hatasÄ±: ' + e.message); }
+    setStatus('Sınıf kaydedildi.');
+  } catch (e) { alert('Kaydetme hatası: ' + e.message); }
 }
 
 async function deleteSelectedClass() {
   const id = state.selectedClassId; if (!id) return;
-  if (!confirm('Bu sÄ±nÄ±f silinsin mi?')) return;
+  if (!confirm('Bu sınıf silinsin mi?')) return;
   try {
     await api(`/api/entity-classes/${id}/`, { method: 'DELETE', headers: { 'X-CSRFToken': getCookie('csrftoken') || '' } });
     state.selectedClassId = null;
     el('class-editor').style.display = 'none';
     await loadClasses();
-    setStatus('SÄ±nÄ±f silindi.');
-  } catch (e) { alert('Silme hatasÄ±: ' + e.message); }
+    setStatus('Sınıf silindi.');
+  } catch (e) { alert('Silme hatası: ' + e.message); }
 }
 
 async function instantiateSelectedClass() {
   const id = state.selectedClassId; if (!id) return;
-  if (!state.selectedId) { alert('Ã–nce bir sahne seÃ§in.'); return; }
+  if (!state.selectedId) { alert('Önce bir sahne seçin.'); return; }
   const c = (state.classes || []).find(x => x.id === id);
   let params = {};
   try { params = parseJsonField(el('ce-params').value, {}); } catch(e) { alert(e.message); return; }
-  setStatus(`"${c?.name || 'SÄ±nÄ±f'}" Ã¼retiliyor ve sahneye yerleÅŸtiriliyor...`);
+  setStatus(`"${c?.name || 'Sınıf'}" üretiliyor ve sahneye yerleştiriliyor...`);
   try {
     await api(`/api/entity-classes/${id}/instantiate/`, {
       method: 'POST',
@@ -1588,8 +1588,8 @@ async function instantiateSelectedClass() {
       body: JSON.stringify({ scene_id: state.selectedId, name: c?.name || 'Instance', parameters: params, place: true })
     });
     await selectScene(state.selectedId, true);
-    setStatus('3D Ã¶rnek Ã¼retildi ve sahneye yerleÅŸtirildi.');
-  } catch (e) { alert('Ãœretim hatasÄ±: ' + e.message); setStatus('Ãœretim hatasÄ±: ' + e.message); }
+    setStatus('3D örnek üretildi ve sahneye yerleştirildi.');
+  } catch (e) { alert('Üretim hatası: ' + e.message); setStatus('Üretim hatası: ' + e.message); }
 }
 
 // compatibility alias used nowhere else now
@@ -1613,13 +1613,13 @@ async function selectScene(id, silent=false, guard=null) {
   await loadTimeline(id, guard);
   if (typeof guard === 'function' && !guard(id)) return null;
   renderTimelineUI();
-  if (!silent) setStatus(`Sahne seÃ§ildi: ${state.currentScene.name}`);
+  if (!silent) setStatus(`Sahne seçildi: ${state.currentScene.name}`);
   return data.scene;
 }
 
 
 async function createScene() {
-  const name = prompt('Sahne adÄ±:', 'Yeni Sahne');
+  const name = prompt('Sahne adı:', 'Yeni Sahne');
   if (name === null) return;
   const data = await api('/api/scenes/', {
     method: 'POST',
@@ -1636,16 +1636,16 @@ function getCookie(name) {
 }
 
 async function uploadAsset() {
-  if (!state.selectedId) { alert('Ã–nce bir sahne seÃ§in.'); return; }
+  if (!state.selectedId) { alert('Önce bir sahne seçin.'); return; }
   const fileInput = el('asset-file');
   const file = fileInput.files && fileInput.files[0];
-  if (!file) { alert('Bir glTF/glb dosyasÄ± seÃ§in.'); return; }
+  if (!file) { alert('Bir glTF/glb dosyası seçin.'); return; }
   const fd = new FormData();
   fd.append('file', file);
   const name = el('asset-name').value.trim();
   if (name) fd.append('name', name);
   fd.append('auto_node', '1');
-  setStatus('YÃ¼kleniyor...');
+  setStatus('Yükleniyor...');
   try {
     await api(`/api/scenes/${state.selectedId}/assets/`, {
       method: 'POST',
@@ -1655,11 +1655,11 @@ async function uploadAsset() {
     fileInput.value = '';
     el('asset-name').value = '';
     await selectScene(state.selectedId, true);
-    setStatus('VarlÄ±k yÃ¼klendi ve sahneye eklendi.');
+    setStatus('Varlık yüklendi ve sahneye eklendi.');
   } catch (e) {
     console.error(e);
-    setStatus('YÃ¼kleme hatasÄ±: ' + e.message);
-    alert('YÃ¼kleme hatasÄ±: ' + e.message);
+    setStatus('Yükleme hatası: ' + e.message);
+    alert('Yükleme hatası: ' + e.message);
   }
 }
 
@@ -1708,7 +1708,7 @@ try { initViewer(); } catch (viewerError) {
   disableViewerControls();
   setStatus('WebGL unavailable; Film API controls remain available. 3D preview requires a WebGL-capable browser.');
 }
-refreshScenes().catch(e => { console.error(e); setStatus('BaÅŸlatma hatasÄ±: ' + e.message); });
+refreshScenes().catch(e => { console.error(e); setStatus('Başlatma hatası: ' + e.message); });
 loadClasses().catch(e => console.error(e));
 loadProviders().catch(e => console.error(e));
 loadLearnedKnowledgeSummary().catch(e => console.error(e));
@@ -3088,12 +3088,12 @@ function setBar(id, v) { const e = mediaEl(id); if (e) e.style.width = Math.max(
 function renderJobList(containerId, jobs, kind) {
   const box = mediaEl(containerId);
   if (!box) return;
-  if (!jobs || !jobs.length) { box.innerHTML = '<div class="media-empty">HenÃ¼z iÅŸ yok.</div>'; return; }
+  if (!jobs || !jobs.length) { box.innerHTML = '<div class="media-empty">Henüz iş yok.</div>'; return; }
   box.innerHTML = jobs.map(j => {
     const id = j.id || j.job_id || '';
-    const title = (j.prompt || j.instruction || ('Ä°ÅŸ ' + String(id).slice(0,8))) || 'Ä°ÅŸ';
+    const title = (j.prompt || j.instruction || ('İş ' + String(id).slice(0,8))) || 'İş';
     const st = j.status || 'pending';
-    const meta = [j.format, (j.width && j.height) ? (j.width + 'x' + j.height) : '', (j.duration ? (j.duration + 's') : '')].filter(Boolean).join(' â€¢ ');
+    const meta = [j.format, (j.width && j.height) ? (j.width + 'x' + j.height) : '', (j.duration ? (j.duration + 's') : '')].filter(Boolean).join(' • ');
     const err = j.error ? ('<p style="color:#f87171;">' + mediaEscape(String(j.error).slice(0,120)) + '</p>') : '';
     return '<div class="media-job" data-kind="'+kind+'" data-job-id="'+mediaEscape(id)+'">'
       + '<div class="media-job-head"><strong>'+mediaEscape(String(title).slice(0,70))+'</strong><span class="media-pill '+pillClass(st)+'">'+mediaEscape(st)+'</span></div>'
@@ -3120,7 +3120,7 @@ async function loadVideoJobs() {
   } catch (e) {
     if (mediaState.videoJobs.length === 0) {
       const box = mediaEl('media-video-jobs');
-      if (box) box.innerHTML = '<div class="media-empty">Video iÅŸleri yÃ¼klenemedi: ' + mediaEscape(e.message || e) + '</div>';
+      if (box) box.innerHTML = '<div class="media-empty">Video işleri yüklenemedi: ' + mediaEscape(e.message || e) + '</div>';
     }
   } finally {
     mediaState._videoLoading = false;
@@ -3138,7 +3138,7 @@ async function loadImageJobs() {
   } catch (e) {
     if (mediaState.imageJobs.length === 0) {
       const box = mediaEl('media-image-jobs');
-      if (box) box.innerHTML = '<div class="media-empty">GÃ¶rsel iÅŸleri yÃ¼klenemedi: ' + mediaEscape(e.message || e) + '</div>';
+      if (box) box.innerHTML = '<div class="media-empty">Görsel işleri yüklenemedi: ' + mediaEscape(e.message || e) + '</div>';
     }
   } finally {
     mediaState._imageLoading = false;
@@ -3171,7 +3171,7 @@ function showImageResult(job) {
   }
   const fb = (job.meta && job.meta.fallback_from) || (job.result && job.result.fallback_from);
   if (fb) {
-    setText('media-image-status', 'TamamlandÄ± (yerel fallback: ' + fb + '). Harici provider yapÄ±landÄ±rÄ±lmadÄ±/baÅŸarÄ±sÄ±z oldu.');
+    setText('media-image-status', 'Tamamlandı (yerel fallback: ' + fb + '). Harici provider yapılandırılmadı/başarısız oldu.');
   }
 }
 
@@ -3184,14 +3184,14 @@ async function pollVideoJob() {
     setBar('media-video-progress', job.progress || 0);
     setText('media-video-status', (job.status || 'pending') + ' - %' + (job.progress || 0));
     if (String(job.status).toLowerCase() === 'completed') showVideoResult(job);
-    if (String(job.status).toLowerCase() === 'failed') setText('media-video-status', 'Hata: ' + (job.error || 'Video Ã¼retimi baÅŸarÄ±sÄ±z.'));
+    if (String(job.status).toLowerCase() === 'failed') setText('media-video-status', 'Hata: ' + (job.error || 'Video üretimi başarısız.'));
     if (!isFinished(job)) {
       mediaState.videoPoll = setTimeout(pollVideoJob, 2000);
     } else {
       loadVideoJobs();
     }
   } catch (e) {
-    setText('media-video-status', 'Durum alÄ±namadÄ±: ' + (e.message || e));
+    setText('media-video-status', 'Durum alınamadı: ' + (e.message || e));
     mediaState.videoPoll = setTimeout(pollVideoJob, 4000);
   }
 }
@@ -3205,14 +3205,14 @@ async function pollImageJob() {
     setBar('media-image-progress', job.progress || 0);
     setText('media-image-status', (job.status || 'pending') + ' - %' + (job.progress || 0));
     if (String(job.status).toLowerCase() === 'completed') showImageResult(job);
-    if (String(job.status).toLowerCase() === 'failed') setText('media-image-status', 'Hata: ' + (job.error || 'GÃ¶rsel Ã¼retimi baÅŸarÄ±sÄ±z.'));
+    if (String(job.status).toLowerCase() === 'failed') setText('media-image-status', 'Hata: ' + (job.error || 'Görsel üretimi başarısız.'));
     if (!isFinished(job)) {
       mediaState.imagePoll = setTimeout(pollImageJob, 2000);
     } else {
       loadImageJobs();
     }
   } catch (e) {
-    setText('media-image-status', 'Durum alÄ±namadÄ±: ' + (e.message || e));
+    setText('media-image-status', 'Durum alınamadı: ' + (e.message || e));
     mediaState.imagePoll = setTimeout(pollImageJob, 4000);
   }
 }
@@ -3226,7 +3226,7 @@ async function selectVideoJob(id) {
     setText('media-video-status', (job.status || '') + (job.error ? (' - ' + job.error) : ''));
     showVideoResult(job);
     if (!isFinished(job)) pollVideoJob();
-  } catch (e) { setText('media-video-status', 'YÃ¼klenemedi: ' + (e.message || e)); }
+  } catch (e) { setText('media-video-status', 'Yüklenemedi: ' + (e.message || e)); }
 }
 
 async function selectImageJob(id) {
@@ -3238,7 +3238,7 @@ async function selectImageJob(id) {
     setText('media-image-status', (job.status || '') + (job.error ? (' - ' + job.error) : ''));
     showImageResult(job);
     if (!isFinished(job)) pollImageJob();
-  } catch (e) { setText('media-image-status', 'YÃ¼klenemedi: ' + (e.message || e)); }
+  } catch (e) { setText('media-image-status', 'Yüklenemedi: ' + (e.message || e)); }
 }
 
 async function submitVideoGenerate(e) {
@@ -3246,12 +3246,12 @@ async function submitVideoGenerate(e) {
   const form = mediaEl('media-video-form'); if (!form) return;
   const fd = new FormData(form);
   const btn = mediaEl('media-video-submit'); if (btn) btn.disabled = true;
-  setText('media-video-status', 'GÃ¶nderiliyor...'); setBar('media-video-progress', 5);
+  setText('media-video-status', 'Gönderiliyor...'); setBar('media-video-progress', 5);
   try {
     const data = await mediaApi('/api/video/generate/', { method: 'POST', body: fd });
     const job = jobPayload(data);
     mediaState.currentVideoJobId = job.id || job.job_id || null;
-    setText('media-video-status', 'Ä°ÅŸ oluÅŸturuldu: ' + (job.status || 'pending'));
+    setText('media-video-status', 'İş oluşturuldu: ' + (job.status || 'pending'));
     setBar('media-video-progress', job.progress || 10);
     if (String(job.status).toLowerCase() === 'completed') showVideoResult(job);
     if (mediaState.currentVideoJobId && !isFinished(job)) pollVideoJob();
@@ -3266,15 +3266,15 @@ async function submitVideoGenerate(e) {
 
 async function submitVideoEdit(e) {
   e.preventDefault();
-  if (!mediaState.currentVideoJobId) { setText('media-video-edit-status', 'Ã–nce bir video seÃ§in/Ã¼retin.'); return; }
+  if (!mediaState.currentVideoJobId) { setText('media-video-edit-status', 'Önce bir video seçin/üretin.'); return; }
   const instruction = (mediaEl('media-video-edit-instruction').value || '').trim();
   if (!instruction) { setText('media-video-edit-status', 'Talimat gerekli.'); return; }
   const btn = mediaEl('media-video-edit-submit'); if (btn) btn.disabled = true;
-  setText('media-video-edit-status', 'GÃ¶nderiliyor...');
+  setText('media-video-edit-status', 'Gönderiliyor...');
   try {
     const data = await mediaApi('/api/video/' + encodeURIComponent(mediaState.currentVideoJobId) + '/edit/', { method: 'POST', body: { instruction } });
     const job = jobPayload(data);
-    setText('media-video-edit-status', 'DÃ¼zenleme: ' + (job.status || 'tamam'));
+    setText('media-video-edit-status', 'Düzenleme: ' + (job.status || 'tamam'));
     if (String(job.status).toLowerCase() === 'completed') showVideoResult(job); else pollVideoJob();
     loadVideoJobs();
   } catch (err) {
@@ -3293,14 +3293,14 @@ async function submitImageGenerate(e) {
   const format = (mediaEl('media-image-format').value || 'png');
   const provider = (mediaEl('media-image-provider').value || '').trim();
   const btn = mediaEl('media-image-submit'); if (btn) btn.disabled = true;
-  setText('media-image-status', 'GÃ¶nderiliyor...'); setBar('media-image-progress', 5);
+  setText('media-image-status', 'Gönderiliyor...'); setBar('media-image-progress', 5);
   try {
     const body = { prompt, width, height, format };
     if (provider) body.provider = provider;
     const data = await mediaApi('/api/image/generate/', { method: 'POST', body });
     const job = jobPayload(data);
     mediaState.currentImageJobId = job.id || job.job_id || null;
-    setText('media-image-status', 'Ä°ÅŸ oluÅŸturuldu: ' + (job.status || 'pending'));
+    setText('media-image-status', 'İş oluşturuldu: ' + (job.status || 'pending'));
     setBar('media-image-progress', job.progress || 10);
     if (String(job.status).toLowerCase() === 'completed') showImageResult(job);
     if (mediaState.currentImageJobId && !isFinished(job)) pollImageJob();
@@ -3331,8 +3331,8 @@ function initMediaSection() {
   const vForm = mediaEl('media-video-form'); if (vForm) vForm.addEventListener('submit', submitVideoGenerate);
   const vEdit = mediaEl('media-video-edit-form'); if (vEdit) vEdit.addEventListener('submit', submitVideoEdit);
   const iForm = mediaEl('media-image-form'); if (iForm) iForm.addEventListener('submit', submitImageGenerate);
-  const vr = mediaEl('media-video-reset'); if (vr) vr.addEventListener('click', () => { if (vForm) vForm.reset(); setText('media-video-status','HazÄ±r.'); setBar('media-video-progress',0); });
-  const ir = mediaEl('media-image-reset'); if (ir) ir.addEventListener('click', () => { if (iForm) iForm.reset(); setText('media-image-status','HazÄ±r.'); setBar('media-image-progress',0); });
+  const vr = mediaEl('media-video-reset'); if (vr) vr.addEventListener('click', () => { if (vForm) vForm.reset(); setText('media-video-status','Hazır.'); setBar('media-video-progress',0); });
+  const ir = mediaEl('media-image-reset'); if (ir) ir.addEventListener('click', () => { if (iForm) iForm.reset(); setText('media-image-status','Hazır.'); setBar('media-image-progress',0); });
   const vref = mediaEl('media-video-refresh'); if (vref) vref.addEventListener('click', loadVideoJobs);
   const iref = mediaEl('media-image-refresh'); if (iref) iref.addEventListener('click', loadImageJobs);
 }
