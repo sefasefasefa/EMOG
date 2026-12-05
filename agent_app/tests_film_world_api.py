@@ -565,32 +565,39 @@ class FilmWorldApiTests(TransactionTestCase):
         self.assertEqual([s["id"] for s in shots.json()["shots"]], [shot["id"]])
 
         self._auth(self.other)
-        self.assertEqual(
-            self.client.get(f"/api/film/projects/{pid}/").status_code, 404
-        )
-        self.assertEqual(
-            self.client.get(f"/api/film/projects/{pid}/entities/").status_code,
-            404,
-        )
-        self.assertEqual(
-            self.client.get(f"/api/film/projects/{pid}/sequences/").status_code,
-            404,
-        )
-        self.assertEqual(
-            self.client.get(f"/api/film/sequences/{seq_id}/shots/").status_code,
-            404,
-        )
-        self.assertEqual(
-            self.client.get(f"/api/film/entities/{eid}/revisions/").status_code,
-            404,
-        )
-        self.assertEqual(
+        missing_id = "00000000-0000-0000-0000-000000000000"
+        foreign_responses = (
+            self.client.get(f"/api/film/projects/{pid}/"),
+            self.client.get(f"/api/film/projects/{pid}/entities/"),
+            self.client.get(f"/api/film/projects/{pid}/sequences/"),
+            self.client.get(f"/api/film/sequences/{seq_id}/shots/"),
+            self.client.get(f"/api/film/entities/{eid}/revisions/"),
             self._patch(
                 f"/api/film/entities/{eid}/",
                 {"state_patch": {"appearance": {"cape": True}}},
-            ).status_code,
-            404,
+            ),
         )
+        missing_responses = (
+            self.client.get(f"/api/film/projects/{missing_id}/"),
+            self.client.get(f"/api/film/projects/{missing_id}/entities/"),
+            self.client.get(f"/api/film/projects/{missing_id}/sequences/"),
+            self.client.get(f"/api/film/sequences/{missing_id}/shots/"),
+            self.client.get(f"/api/film/entities/{missing_id}/revisions/"),
+            self._patch(
+                f"/api/film/entities/{missing_id}/",
+                {"state_patch": {"appearance": {"cape": True}}},
+            ),
+        )
+
+        for index, (foreign, missing) in enumerate(
+            zip(foreign_responses, missing_responses), start=1
+        ):
+            with self.subTest(endpoint=index):
+                self.assertEqual(foreign.status_code, 404)
+                self.assertEqual(missing.status_code, 404)
+                # Ownership failures must not reveal whether an otherwise
+                # valid UUID exists in another user's project.
+                self.assertEqual(foreign.content, missing.content)
 
     def test_entity_patch_preserves_locks_and_records_revision(self):
         self._auth(self.user)
@@ -970,7 +977,12 @@ class FilmDescribeEditApiTests(TransactionTestCase):
             ),
             "entities": list(
                 WorldEntity.objects.order_by("id").values(
-                    "id", "canonical_name", "state", "components", "updated_at"
+                    "id",
+                    "canonical_name",
+                    "state",
+                    "components",
+                    "identity_lock",
+                    "updated_at",
                 )
             ),
             "scenes": list(
@@ -978,10 +990,57 @@ class FilmDescribeEditApiTests(TransactionTestCase):
                     "id", "name", "settings", "updated_at"
                 )
             ),
-            "revisions": WorldEntityStateRevision.objects.count(),
-            "nodes": SceneNode.objects.count(),
-            "bindings": SceneBinding.objects.count(),
-            "assets": WorldAsset.objects.count(),
+            "revisions": list(
+                WorldEntityStateRevision.objects.order_by("id").values(
+                    "id",
+                    "world_entity_id",
+                    "scene_id",
+                    "shot_id",
+                    "source",
+                    "patch",
+                    "snapshot",
+                    "actor_user_id",
+                )
+            ),
+            "nodes": list(
+                SceneNode.objects.order_by("id").values(
+                    "id",
+                    "scene_id",
+                    "parent_id",
+                    "asset_id",
+                    "name",
+                    "node_type",
+                    "components",
+                    "sort_order",
+                    "visible",
+                    "updated_at",
+                )
+            ),
+            "bindings": list(
+                SceneBinding.objects.order_by("id").values(
+                    "id",
+                    "scene_id",
+                    "node_id",
+                    "world_entity_id",
+                    "world_asset_id",
+                    "binding_type",
+                    "locked_fields",
+                )
+            ),
+            "assets": list(
+                WorldAsset.objects.order_by("id").values(
+                    "id",
+                    "project_id",
+                    "world_entity_id",
+                    "scene_asset_id",
+                    "kind",
+                    "status",
+                    "analysis",
+                    "derived_from",
+                    "transform_job_id",
+                    "updated_at",
+                )
+            ),
         }
 
     def test_describe_returns_playable_payload_and_updates_shot(self):
@@ -1081,6 +1140,52 @@ class FilmDescribeEditApiTests(TransactionTestCase):
         baseline = self._mutation_state()
         cases = (
             ("invalid-schema", {**self._empty_plan(), "entities": "bad"}, None),
+            (
+                "unknown-action",
+                {
+                    **self._empty_plan(),
+                    "timeline_actions": [
+                        {
+                            "time": 0,
+                            "action": "rewrite_world",
+                            "target": "Arda",
+                            "params": {},
+                        }
+                    ],
+                },
+                None,
+            ),
+            (
+                "extra-field",
+                {
+                    **self._empty_plan(),
+                    "entities": [
+                        {
+                            "name": "Arda",
+                            "kind": "character",
+                            "state_patch": {},
+                            "unexpected": True,
+                        }
+                    ],
+                },
+                None,
+            ),
+            (
+                "bad-type",
+                {
+                    **self._empty_plan(),
+                    "timeline_actions": [
+                        {
+                            "time": "now",
+                            "action": "wave",
+                            "target": "Arda",
+                            "params": {},
+                        }
+                    ],
+                },
+                None,
+            ),
+            ("malformed-json", '{"entities": [', None),
             ("free-form", "make Arda taller", None),
             ("planner-error", None, RuntimeError("planner unavailable")),
         )
@@ -1407,8 +1512,33 @@ class FilmDescribeEditApiTests(TransactionTestCase):
         self.assertEqual(owned.status_code, 200, owned.content)
 
         self._auth(self.other)
-        foreign = self._post("edit", {"message": "Arda mavi tişört giyiyor"})
-        self.assertEqual(foreign.status_code, 404)
+        missing_id = "00000000-0000-0000-0000-000000000000"
+        foreign_edit = self._post(
+            "edit", {"message": "Arda mavi tişört giyiyor"}
+        )
+        missing_edit = self.client.post(
+            f"/api/film/shots/{missing_id}/edit/",
+            data=json.dumps({"message": "Arda mavi tişört giyiyor"}),
+            content_type="application/json",
+        )
+        foreign_describe = self._post(
+            "describe", {"message": "Arda mavi tişört giyiyor"}
+        )
+        missing_describe = self.client.post(
+            f"/api/film/shots/{missing_id}/describe/",
+            data=json.dumps({"message": "Arda mavi tişört giyiyor"}),
+            content_type="application/json",
+        )
+
+        for endpoint, foreign, missing in (
+            ("edit", foreign_edit, missing_edit),
+            ("describe", foreign_describe, missing_describe),
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.assertEqual(foreign.status_code, 404)
+                self.assertEqual(missing.status_code, 404)
+                self.assertEqual(foreign.content, missing.content)
+
         malformed = self.client.post(
             "/api/film/shots/not-a-uuid/describe/",
             data=json.dumps({"message": "Arda"}),
@@ -1748,7 +1878,15 @@ class FilmAssetApiTests(TransactionTestCase):
             data={"file": SimpleUploadedFile("ref.png", self._png_bytes(),
                                             content_type="image/png")},
         )
+        missing_id = "00000000-0000-0000-0000-000000000000"
+        missing = self.client.post(
+            f"/api/film/projects/{missing_id}/assets/",
+            data={"file": SimpleUploadedFile("ref.png", self._png_bytes(),
+                                            content_type="image/png")},
+        )
         self.assertEqual(resp.status_code, 404, resp.content)
+        self.assertEqual(missing.status_code, 404, missing.content)
+        self.assertEqual(resp.content, missing.content)
         self.assertEqual(SceneAsset.objects.count(), 0)
 
     # -- analyze ---------------------------------------------------------
@@ -1868,7 +2006,11 @@ class FilmAssetApiTests(TransactionTestCase):
 
         self.client.cookies["emog_at"] = tokens.create_access_token(self.other)
         resp = self._post(f"/api/film/assets/{asset['id']}/analyze/", {})
+        missing_id = "00000000-0000-0000-0000-000000000000"
+        missing = self._post(f"/api/film/assets/{missing_id}/analyze/", {})
         self.assertEqual(resp.status_code, 404, resp.content)
+        self.assertEqual(missing.status_code, 404, missing.content)
+        self.assertEqual(resp.content, missing.content)
 
         self.client.cookies.pop("emog_at")
         unauth = self._post(f"/api/film/assets/{asset['id']}/analyze/", {})
@@ -2213,7 +2355,13 @@ class FilmAssetApiTests(TransactionTestCase):
         resp = self._post(
             f"/api/film/assets/{asset['id']}/convert/", {"target": "3d_model"}
         )
+        missing_id = "00000000-0000-0000-0000-000000000000"
+        missing = self._post(
+            f"/api/film/assets/{missing_id}/convert/", {"target": "3d_model"}
+        )
         self.assertEqual(resp.status_code, 404, resp.content)
+        self.assertEqual(missing.status_code, 404, missing.content)
+        self.assertEqual(resp.content, missing.content)
 
         self.client.cookies.pop("emog_at")
         unauth = self._post(

@@ -643,8 +643,20 @@ class FilmPlannerApplyTests(TestCase):
     def test_apply_plan_reuses_entity_across_shots_and_binds_stable_identity(self):
         from agent_app.film_planner import apply_plan
 
+        entity = WorldEntity.objects.create(
+            project=self.project,
+            canonical_name="Arda",
+            kind="character",
+            identity_lock=["face"],
+            state={"identity": {"face": "original", "name": "Arda"}},
+        )
         first = apply_plan(
-            entity_plan(patch={"appearance": {"outfit": {"tshirt": "red"}}}),
+            entity_plan(
+                patch={
+                    "identity": {"face": "changed", "name": "Arda"},
+                    "appearance": {"outfit": {"tshirt": "red"}},
+                }
+            ),
             project=self.project,
             shot=self.shot1,
             user=self.user,
@@ -663,19 +675,24 @@ class FilmPlannerApplyTests(TestCase):
             project=self.project,
             shot=self.shot2,
             user=self.user,
+            source="edit",
         )
 
         self.assertEqual(WorldEntity.objects.count(), 1)
-        entity = WorldEntity.objects.get()
+        entity.refresh_from_db()
         self.assertEqual(first["updated_entity_ids"], [str(entity.id)])
         self.assertEqual(second["updated_entity_ids"], [str(entity.id)])
         self.assertEqual(entity.state["appearance"]["outfit"]["tshirt"], "red")
         self.assertEqual(entity.state["props"]["phone_01"]["screen"]["text"], "Neredesin?")
+        self.assertEqual(entity.identity_lock, ["face"])
+        self.assertEqual(entity.state["identity"]["face"], "original")
         self.assertEqual(entity.revisions.count(), 2)
         self.assertEqual(
             set(entity.revisions.values_list("shot_id", flat=True)),
             {self.shot1.id, self.shot2.id},
         )
+        self.assertEqual(entity.revisions.get(shot=self.shot1).source, "prompt")
+        self.assertEqual(entity.revisions.get(shot=self.shot2).source, "edit")
         for scene in (self.scene1, self.scene2):
             binding = SceneBinding.objects.get(scene=scene, world_entity=entity)
             self.assertEqual(binding.node.scene_id, scene.id)
