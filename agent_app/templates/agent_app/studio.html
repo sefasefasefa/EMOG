@@ -1073,6 +1073,10 @@ async function loadTimeline(sceneId=state.selectedId, guard=null) {
     // The scene id is captured by the caller, never re-read after the await.
     const data = await api(`/api/scenes/${sceneId}/timeline/`);
     if (typeof guard === 'function' && !guard(sceneId)) return false;
+    // The shared timeline editor must always belong to the scene the viewer
+    // is showing.  A response for a scene that is no longer selected is stale
+    // and may not overwrite the timeline of the current scene.
+    if (sceneId !== state.selectedId) return false;
     state.timeline = data.timeline || {fps:30,duration:10,tracks:[],keyframes:[]};
     state.timelineSceneId = sceneId;
     el('tl-json').value = JSON.stringify(state.timeline, null, 2);
@@ -1082,6 +1086,8 @@ async function loadTimeline(sceneId=state.selectedId, guard=null) {
     return true;
   } catch (e) {
     if (typeof guard === 'function' && !guard(sceneId)) return false;
+    // A stale scene must not report its failure over the current scene.
+    if (sceneId !== state.selectedId) return false;
     el('tl-status').textContent = 'Timeline yÃ¼klenemedi: ' + e.message;
     return false;
   }
@@ -2555,6 +2561,9 @@ function filmRenderAssets() {
   filmRenderContinuity();
 }
 function selectFilmAsset(key) {
+  // A conversion that is still in flight belongs to the asset that was
+  // selected when it was started.  Picking another asset invalidates it.
+  if (filmState.selectedAssetKey !== key) filmState.convertRequest++;
   stopFilmConversionPolling(true);
   filmState.selectedAssetKey = key;
   const asset = filmSelectedAsset();
@@ -2763,6 +2772,10 @@ async function convertFilmAsset() {
     if (request !== filmState.convertRequest || filmState.project?.id !== projectId) return;
     if (filmState.sequence?.id !== sequenceId || filmState.shot?.id !== shotId) return;
     if (state.filmSequenceId !== sequenceId || state.filmShotId !== shotId || data.asset?.id !== assetId) return;
+    // The answer belongs to the asset that was selected when the request was
+    // started.  If another asset is selected now, the late answer may neither
+    // reselect the old asset nor report its job.
+    if (filmSelectedAsset()?.id !== assetId) return;
     filmCacheAsset(data.asset, null, projectId);
     filmState.selectedAssetKey = data.asset.id;
     filmState.conversionJobId = data.job.id;
@@ -2777,7 +2790,8 @@ async function convertFilmAsset() {
       && filmState.sequence?.id === sequenceId
       && filmState.shot?.id === shotId
       && state.filmSequenceId === sequenceId
-      && state.filmShotId === shotId) {
+      && state.filmShotId === shotId
+      && filmSelectedAsset()?.id === assetId) {
       filmStatus('film-conversion-status', '2D → 3D dönüşüm başlatılamadı: ' + filmError(error), 'error');
     }
   } finally {

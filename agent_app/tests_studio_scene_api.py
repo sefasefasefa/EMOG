@@ -1073,6 +1073,138 @@ const scenarios = {
     };
   },
 
+  async finding1_conversion_response_is_bound_to_the_selected_asset() {
+    const shot = { id: 'shot-a', order: 1, title: 'Shot A', scene_id: 'scene-a', prompt: '' };
+    const assetA = { id: 'asset-a', _key: 'asset-a', project_id: 'project-1', name: 'a.png', kind: '2d_image', status: 'ready', analysis: {} };
+    const assetB = { id: 'asset-b', _key: 'asset-b', project_id: 'project-1', name: 'b.png', kind: '2d_image', status: 'ready', analysis: {} };
+    filmState.active = true;
+    filmState.project = { id: 'project-1', title: 'Film One' };
+    filmState.sequence = { id: 'seq-1', name: 'Seq 1', order: 1 };
+    filmState.shots = [shot];
+    filmState.shot = shot;
+    filmState.projectAssets = [assetA, assetB];
+    filmState.selectedAssetKey = 'asset-a';
+    state.filmProjectId = 'project-1';
+    state.filmSequenceId = 'seq-1';
+    state.filmShotId = 'shot-a';
+    const pending = deferred();
+    apiHandler = (url, opts) => {
+      if (url === '/api/film/assets/asset-a/convert/' && opts.method === 'POST') return pending.promise;
+      throw new Error('unexpected api call: ' + url);
+    };
+    const conversion = convertFilmAsset();
+    await tick();
+    assert(apiCalls.some(call => call.url === '/api/film/assets/asset-a/convert/' && call.method === 'POST'), 'the conversion must target the captured asset');
+    const requestBeforeSelection = filmState.convertRequest;
+    // The user picks another asset of the very same shot.
+    selectFilmAsset('asset-b');
+    assert(filmState.selectedAssetKey === 'asset-b', 'the newly picked asset must be selected');
+    assert(filmState.convertRequest === requestBeforeSelection + 1, 'an asset change must invalidate the in-flight conversion');
+    const pollTokenAfterSelection = filmState.conversionPollToken;
+    pending.resolve({
+      asset: { ...assetA, status: 'converting' },
+      job: { id: 'job-a', status: 'running', progress: 12, result: {} },
+    });
+    await conversion;
+    const first = {
+      selected_asset: filmState.selectedAssetKey,
+      conversion_job_id: filmState.conversionJobId,
+      conversion_asset_id: filmState.conversionAssetId,
+      conversion_status: text('film-conversion-status'),
+      convert_requests: filmState.convertRequest,
+      poller_started: Boolean(filmState.conversionPollTimer),
+      poll_token: filmState.conversionPollToken,
+    };
+    stopFilmConversionPolling(true);
+    assert(first.selected_asset === 'asset-b', 'a late conversion must not reselect the previous asset');
+    assert(first.conversion_job_id === null, 'a late conversion must not install its job id');
+    assert(first.conversion_asset_id === null, 'a late conversion must not install its asset id');
+    assert(!first.poller_started, 'a late conversion must not start a poller');
+    assert(first.poll_token === pollTokenAfterSelection, 'a late conversion must not restart conversion polling');
+    assert(!first.conversion_status.includes('job-a'), 'a late conversion must not restore the previous job status');
+
+    // Second phase: the upload path selects a new asset without touching the
+    // conversion generation, so only the asset identity check of the response
+    // can reject the late conversion answer.
+    selectFilmAsset('asset-a');
+    const pendingConversion = deferred();
+    const pendingUpload = deferred();
+    const pendingAnalysis = deferred();
+    apiHandler = (url, opts) => {
+      if (url === '/api/film/assets/asset-a/convert/' && opts.method === 'POST') return pendingConversion.promise;
+      if (url === '/api/film/projects/project-1/assets/' && opts.method === 'POST') return pendingUpload.promise;
+      if (url === '/api/film/assets/asset-c/analyze/' && opts.method === 'POST') return pendingAnalysis.promise;
+      throw new Error('unexpected api call: ' + url);
+    };
+    filmEl('film-asset-file').files = [{ name: 'c.png' }];
+    const secondConversion = convertFilmAsset();
+    const upload = uploadFilmAsset({ preventDefault() {} });
+    await tick();
+    pendingUpload.resolve({ asset: { id: 'asset-c', project_id: 'project-1', name: 'c.png', kind: '2d_image', status: 'ready' } });
+    await tick();
+    assert(filmState.selectedAssetKey === 'asset-c', 'the uploaded asset must be selected');
+    const generationBeforeResponse = filmState.convertRequest;
+    pendingConversion.resolve({
+      asset: { ...assetA, status: 'converting' },
+      job: { id: 'job-b', status: 'running', progress: 5, result: {} },
+    });
+    await secondConversion;
+    const second = {
+      selected_asset: filmState.selectedAssetKey,
+      conversion_job_id: filmState.conversionJobId,
+      conversion_asset_id: filmState.conversionAssetId,
+      conversion_status: text('film-conversion-status'),
+      poller_started: Boolean(filmState.conversionPollTimer),
+      generation: filmState.convertRequest,
+    };
+    stopFilmConversionPolling(true);
+    assert(second.generation === generationBeforeResponse, 'the upload selection must not silently advance the conversion generation');
+    assert(second.selected_asset === 'asset-c', 'a late conversion must not reselect the previous asset');
+    assert(second.conversion_job_id === null, 'a late conversion must not install its job id');
+    assert(second.conversion_asset_id === null, 'a late conversion must not install its asset id');
+    assert(!second.poller_started, 'a late conversion must not start a poller');
+    assert(!second.conversion_status.includes('job-b'), 'a late conversion must not restore the previous job status');
+    pendingAnalysis.resolve({ asset: { id: 'asset-c', project_id: 'project-1', name: 'c.png', kind: '2d_image', status: 'ready' } });
+    await upload;
+
+    // Third phase: a late conversion error must not describe the previous
+    // asset either.  The upload selection keeps the conversion generation
+    // untouched, so only the asset identity check of the error path can
+    // reject the late failure.
+    selectFilmAsset('asset-a');
+    const pendingError = deferred();
+    const pendingUpload2 = deferred();
+    const pendingAnalysis2 = deferred();
+    apiHandler = (url, opts) => {
+      if (url === '/api/film/assets/asset-a/convert/' && opts.method === 'POST') return pendingError.promise;
+      if (url === '/api/film/projects/project-1/assets/' && opts.method === 'POST') return pendingUpload2.promise;
+      if (url === '/api/film/assets/asset-c/analyze/' && opts.method === 'POST') return pendingAnalysis2.promise;
+      throw new Error('unexpected api call: ' + url);
+    };
+    filmEl('film-asset-file').files = [{ name: 'c.png' }];
+    const errorConversion = convertFilmAsset();
+    const errorUpload = uploadFilmAsset({ preventDefault() {} });
+    await tick();
+    pendingUpload2.resolve({ asset: { id: 'asset-c', project_id: 'project-1', name: 'c.png', kind: '2d_image', status: 'ready' } });
+    await tick();
+    assert(filmState.selectedAssetKey === 'asset-c', 'the uploaded asset must be selected');
+    pendingError.reject(new Error('provider is not configured'));
+    await errorConversion;
+    const errorStatus = text('film-conversion-status');
+    pendingAnalysis2.resolve({ asset: { id: 'asset-c', project_id: 'project-1', name: 'c.png', kind: '2d_image', status: 'ready' } });
+    await errorUpload;
+    assert(!errorStatus.includes('provider is not configured'), 'a late conversion error must not be reported for the previous asset');
+    return {
+      selected_asset: first.selected_asset,
+      conversion_job_id: first.conversion_job_id,
+      conversion_status: first.conversion_status,
+      convert_requests: first.convert_requests,
+      upload_selected_asset: filmState.selectedAssetKey,
+      upload_phase_selected_asset: second.selected_asset,
+      error_phase_status: errorStatus,
+    };
+  },
+
   async finding1_timeline_response_is_bound_to_captured_scene() {
     const shotA = { id: 'shot-a', order: 1, title: 'Shot A', scene_id: 'scene-a', prompt: '' };
     const shotB = { id: 'shot-b', order: 2, title: 'Shot B', scene_id: 'scene-b', prompt: '' };
@@ -1084,12 +1216,17 @@ const scenarios = {
     state.filmSequenceId = 'seq-1';
     const timelineA = deferred();
     const directTimelineA = deferred();
+    const directTimelineB = deferred();
     const timelineAResponses = [timelineA.promise, directTimelineA.promise];
+    const timelineBResponses = [
+      { timeline: { fps: 30, duration: 6, marker: 'timeline-b', tracks: [], keyframes: [] } },
+      directTimelineB.promise,
+    ];
     apiHandler = (url) => {
       if (url === '/api/scenes/scene-a/') return { scene: { id: 'scene-a', name: 'Scene A', nodes: [], assets: [] } };
       if (url === '/api/scenes/scene-a/timeline/') return timelineAResponses.shift();
       if (url === '/api/scenes/scene-b/') return { scene: { id: 'scene-b', name: 'Scene B', nodes: [], assets: [] } };
-      if (url === '/api/scenes/scene-b/timeline/') return { timeline: { fps: 30, duration: 6, marker: 'timeline-b', tracks: [], keyframes: [] } };
+      if (url === '/api/scenes/scene-b/timeline/') return timelineBResponses.shift();
       throw new Error('unexpected api call: ' + url);
     };
     const selectionA = selectFilmShot('shot-a');
@@ -1118,12 +1255,69 @@ const scenarios = {
     assert(directResult === false, 'a stale direct timeline load must report that it was rejected');
     assert(state.timeline?.marker === 'timeline-b', 'the direct loader guard must reject a stale timeline response');
     assert(state.timelineSceneId === 'scene-b', 'the direct loader guard must not change the timeline scene identity');
+    // The scene identity rule alone cannot reject this load: the requested
+    // scene is still the selected one, so only the generation guard of the
+    // loader can keep the stale response out of the timeline editor.
+    let directGenerationB = 0;
+    const directLoadB = loadTimeline('scene-b', () => directGenerationB === 0);
+    await tick();
+    directGenerationB = 1;
+    directTimelineB.resolve({ timeline: { fps: 30, duration: 9, marker: 'timeline-stale-b', tracks: [], keyframes: [] } });
+    const directResultB = await directLoadB;
+    assert(directResultB === false, 'a stale direct timeline load for the current scene must report that it was rejected');
+    assert(state.timeline?.marker === 'timeline-b', 'the direct loader guard must reject a stale timeline response of the current scene');
+    assert(state.timelineSceneId === 'scene-b', 'the direct loader guard must not change the timeline scene identity');
     return {
       scene_id: state.currentScene.id,
       timeline_marker: state.timeline.marker,
       timeline_scene_id: state.timelineSceneId,
       timeline_calls: apiCalls.filter(call => call.url.endsWith('/timeline/')).length,
     };
+  },
+
+  async finding7_3d_tab_timeline_follows_the_current_scene() {
+    // The shared 3D path: scene A waits for its glTF, the user picks scene B
+    // and only then the slow asset of scene A resolves.
+    const sceneA = {
+      id: 'scene-a', name: 'Scene A', nodes: [],
+      assets: [{ id: 'asset-a', name: 'A.glb', file_type: 'gltf', url: '/a.glb' }],
+    };
+    const sceneB = { id: 'scene-b', name: 'Scene B', nodes: [], assets: [] };
+    const pending = deferred();
+    gltfHandler = () => pending.promise;
+    apiHandler = (url) => {
+      if (url === '/api/scenes/scene-a/') return { scene: sceneA };
+      if (url === '/api/scenes/scene-b/') return { scene: sceneB };
+      if (url === '/api/scenes/scene-a/timeline/') return { timeline: { fps: 30, duration: 4, marker: 'timeline-a', tracks: [], keyframes: [] } };
+      if (url === '/api/scenes/scene-b/timeline/') return { timeline: { fps: 30, duration: 6, marker: 'timeline-b', tracks: [], keyframes: [] } };
+      throw new Error('unexpected api call: ' + url);
+    };
+    const selectingA = selectScene('scene-a');
+    await tick();
+    assert(state.selectedId === 'scene-a', 'the first scene selection must be active while its assets load');
+    const selectingB = selectScene('scene-b');
+    await selectingB;
+    assert(state.selectedId === 'scene-b', 'the second scene selection must be the current one');
+    assert(state.currentScene?.id === 'scene-b', 'the second scene must be the displayed scene');
+    assert(state.timeline?.marker === 'timeline-b', 'the second scene timeline must be loaded');
+    assert(state.timelineSceneId === 'scene-b', 'the timeline identity must belong to the second scene');
+    const root = new StubGroup();
+    root.userData = {};
+    pending.resolve({ scene: root });
+    await selectingA;
+    const details = {
+      selected_id: state.selectedId,
+      scene_id: state.currentScene?.id,
+      timeline_marker: state.timeline?.marker,
+      timeline_scene_id: state.timelineSceneId,
+      editor: filmEl('tl-json').value,
+    };
+    assert(details.selected_id === 'scene-b', 'the stale scene selection must not change the current scene');
+    assert(details.scene_id === 'scene-b', 'the stale scene selection must not change the displayed scene');
+    assert(details.timeline_marker === 'timeline-b', 'the 3D tab must not show the older scene timeline');
+    assert(details.timeline_scene_id === 'scene-b', 'the timeline identity must stay bound to the current scene');
+    assert(details.editor.includes('timeline-b'), 'the timeline editor must keep the current scene timeline');
+    return details;
   },
 
   async finding1_asset_loader_response_is_bound_to_captured_scene() {
@@ -1520,6 +1714,71 @@ class StudioFilmConsoleRound2GuardTests(SimpleTestCase):
         )
 
 
+class StudioFilmConsoleRound3GuardTests(SimpleTestCase):
+    """Node-independent guards for the open Fix Round 3 findings.
+
+    The behavioural coverage in ``StudioFilmConsoleBehaviourTests`` proves the
+    same guards at runtime; these assertions keep them covered even on a
+    machine without a Node runtime.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.source = STUDIO_TEMPLATE.read_text(encoding="utf-8")
+        cls.film = _film_script(cls.source)
+
+    def test_conversion_is_bound_to_the_selected_asset(self):
+        select_asset = _js_function(self.film, "function selectFilmAsset(")
+        # Changing the selected asset invalidates the in-flight conversion.
+        self.assertIn(
+            "if (filmState.selectedAssetKey !== key) filmState.convertRequest++;",
+            select_asset,
+        )
+        invalidation_at = select_asset.find("filmState.convertRequest++;")
+        self.assertGreater(invalidation_at, -1)
+        self.assertLess(
+            invalidation_at,
+            select_asset.find("filmState.selectedAssetKey = key;"),
+        )
+        convert = _js_function(self.film, "async function convertFilmAsset(")
+        # The response is compared against the currently selected asset ...
+        self.assertIn("filmSelectedAsset()?.id !== assetId", convert)
+        error_branch = convert.split("catch (error)", 1)[1]
+        self.assertIn("filmSelectedAsset()?.id === assetId", error_branch)
+        # ... and the comparison happens before the response is applied.
+        await_at = convert.find("await filmApi(")
+        compare_at = convert.find("filmSelectedAsset()?.id !== assetId", await_at)
+        apply_at = convert.find("filmCacheAsset(", await_at)
+        self.assertGreater(await_at, -1)
+        self.assertGreater(compare_at, await_at)
+        self.assertLess(compare_at, apply_at)
+
+    def test_timeline_write_is_bound_to_the_current_scene(self):
+        timeline = _js_function(self.source, "async function loadTimeline(")
+        self.assertIn("sceneId !== state.selectedId", timeline)
+        await_at = timeline.find("await api(")
+        identity_at = timeline.find("sceneId !== state.selectedId", await_at)
+        write_at = timeline.find("state.timeline =", await_at)
+        self.assertGreater(identity_at, await_at)
+        self.assertLess(identity_at, write_at)
+        self.assertIn("state.timelineSceneId = sceneId;", timeline)
+        # The 3D path keeps loading the currently selected scene ...
+        select_scene = _js_function(self.source, "async function selectScene(")
+        self.assertIn("loadTimeline(id, guard)", select_scene)
+        # ... and the Film path keeps loading the active shot's timeline.
+        restore = _js_function(self.film, "async function filmRestoreActiveShotScene(")
+        self.assertIn("loadTimeline(activeShot.scene_id", restore)
+
+    def test_behaviour_harness_covers_the_round3_races(self):
+        for scenario in (
+            "finding1_conversion_response_is_bound_to_the_selected_asset",
+            "finding7_3d_tab_timeline_follows_the_current_scene",
+        ):
+            with self.subTest(scenario=scenario):
+                self.assertIn(scenario, FILM_BEHAVIOUR_HARNESS)
+
+
 @unittest.skipUnless(
     shutil.which("node"),
     "node is required for the Studio Film console behavioural harness",
@@ -1544,6 +1803,9 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
         ),
         "finding1_conversion_response_is_bound_to_captured_selection": (
             "test_finding1_conversion_response_is_bound_to_captured_selection"
+        ),
+        "finding1_conversion_response_is_bound_to_the_selected_asset": (
+            "test_finding1_conversion_response_is_bound_to_the_selected_asset"
         ),
         "finding1_timeline_response_is_bound_to_captured_scene": (
             "test_finding1_timeline_response_is_bound_to_captured_scene"
@@ -1576,6 +1838,10 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
         # New Important regression - background Film work cannot clear 3D.
         "finding6_background_film_load_preserves_the_3d_viewer": (
             "test_finding6_background_film_load_preserves_the_3d_viewer"
+        ),
+        # Fix Round 3 - the 3D tab must not show a foreign scene timeline.
+        "finding7_3d_tab_timeline_follows_the_current_scene": (
+            "test_finding7_3d_tab_timeline_follows_the_current_scene"
         ),
     }
 
@@ -1624,6 +1890,34 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
         self.assertIsNone(details.get("conversion_job_id"))
         self.assertNotIn("job-a", details.get("conversion_status", ""))
         self.assertGreaterEqual(details.get("convert_requests", 0), 1)
+
+    def test_finding1_conversion_response_is_bound_to_the_selected_asset(self):
+        details = self._run_scenario(
+            "finding1_conversion_response_is_bound_to_the_selected_asset"
+        )
+        # Phase 1: selecting another asset of the same shot invalidates the
+        # in-flight conversion and the late answer changes nothing.
+        self.assertEqual(details.get("selected_asset"), "asset-b")
+        self.assertIsNone(details.get("conversion_job_id"))
+        self.assertNotIn("job-a", details.get("conversion_status", ""))
+        self.assertGreaterEqual(details.get("convert_requests", 0), 2)
+        # Phase 2: a selection change that does not touch the conversion
+        # generation is still rejected by the asset identity check.
+        self.assertEqual(details.get("upload_selected_asset"), "asset-c")
+        self.assertEqual(details.get("upload_phase_selected_asset"), "asset-c")
+        self.assertNotIn(
+            "provider is not configured",
+            details.get("error_phase_status", ""),
+        )
+
+    def test_finding7_3d_tab_timeline_follows_the_current_scene(self):
+        details = self._run_scenario(
+            "finding7_3d_tab_timeline_follows_the_current_scene"
+        )
+        self.assertEqual(details.get("selected_id"), "scene-b")
+        self.assertEqual(details.get("scene_id"), "scene-b")
+        self.assertEqual(details.get("timeline_marker"), "timeline-b")
+        self.assertEqual(details.get("timeline_scene_id"), "scene-b")
 
     def test_finding1_timeline_response_is_bound_to_captured_scene(self):
         details = self._run_scenario(
@@ -1687,7 +1981,7 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
 
     def test_every_finding_has_a_committed_behavioural_scenario(self):
         """Each Important finding owns at least one committed scenario."""
-        self.assertEqual(len(self.SCENARIOS), 12)
+        self.assertEqual(len(self.SCENARIOS), 14)
         for scenario, test_name in self.SCENARIOS.items():
             with self.subTest(scenario=scenario):
                 self.assertTrue(hasattr(self, test_name), test_name)
