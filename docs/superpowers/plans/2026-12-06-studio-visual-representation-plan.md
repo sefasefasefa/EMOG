@@ -1384,6 +1384,13 @@ Expected: PASS — all tests OK.
 In `agent_app/tests_studio_scene_api.py`:
 
 1. Add a harness scenario `finding9_suggestion_button_creates_the_entity` that drives the real Film console code: it renders a suggestion button for `Arda`, clicks it, and reports the request URL, method, body, the resulting scene node count and the remaining suggestion count.
+
+   Harness facts the scenario must respect:
+   - the harness `StubNode` has **no** `click()` method — dispatch the event with `button.dispatch('click', { preventDefault() {} })`;
+   - find the button through `filmEl('film-suggestions').children` and pick the child whose `dataset.name === 'Arda'`;
+   - the harness `api` stub records `opts.body` **as it is**, and the production `filmApi` JSON-stringifies the body, so the recorded body is a **string** — the Python test has to parse it;
+   - `state.currentScene` / the scene payload come from the `apiHandler` the scenario installs.
+
 2. Add the Python test:
 
 ```python
@@ -1391,11 +1398,13 @@ In `agent_app/tests_studio_scene_api.py`:
         details = self._run_scenario("finding9_suggestion_button_creates_the_entity")
         self.assertEqual(details.get("method"), "POST")
         self.assertTrue(details.get("url", "").endswith("/suggestions/apply/"))
-        self.assertEqual(details.get("body", {}).get("name"), "Arda")
+        body = json.loads(details.get("body") or "{}")
+        self.assertEqual(body.get("name"), "Arda")
         self.assertEqual(details.get("suggestions_after"), 0)
 ```
 
 3. Add a structural guard asserting the template contains `film-suggestions`, `suggestions/apply/` and `function filmRenderSuggestions(`.
+4. The `SCENARIOS` map assertion (`self.assertEqual(len(self.SCENARIOS), 14)`) goes to **15** for this scenario, and the **16** for the one Task 12 added — check the current number in the file and set it to the real total.
 
 - [ ] **Step 12: Run the composer tests to verify they fail**
 
