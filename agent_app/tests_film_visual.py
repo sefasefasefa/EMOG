@@ -60,7 +60,7 @@ class FilmVisualRuleTests(SimpleTestCase):
         outfit, skin = film_visual.resolve_entity_colors(entity)
         self.assertGreater(outfit[0], outfit[1])
         self.assertGreater(outfit[0], outfit[2])
-        self.assertEqual([round(v, 2) for v in skin], [0.86, 0.76, 0.68])
+        self.assertEqual([round(v, 2) for v in skin], [0.86, 0.76, 0.68, 1.0])
 
     def test_explicit_render_material_color_wins(self):
         entity = _Entity(kind="prop", state={

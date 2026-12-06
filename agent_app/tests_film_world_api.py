@@ -1405,7 +1405,10 @@ class FilmDescribeEditApiTests(TransactionTestCase):
                 self.assertEqual(
                     resp.json()["updated_entity_ids"], [str(self.entity.id)]
                 )
-        self.assertEqual(WorldAsset.objects.count(), 1)
+        # The describe now gives the entity a procedural stand-in, so the
+        # project holds the uploaded attachment plus one generated stand-in.
+        self.assertEqual(WorldAsset.objects.filter(source="upload").count(), 1)
+        self.assertEqual(WorldAsset.objects.filter(source="generated").count(), 1)
 
     def test_configured_planner_receives_normalized_attachment_ids(self):
         first = WorldAsset.objects.create(project=self.project, kind="3d_model")

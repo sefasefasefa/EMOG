@@ -253,7 +253,7 @@ def _box_mesh_data(cx, cy, cz, sx, sy, sz):
     return positions, normals
 
 
-def _normalize_gltf_color(color):
+def normalize_gltf_color(color):
     """Return an RGBA color in the 0..1 range accepted by glTF.
 
     A color whose components all sit in 0..1 is used as is. A color whose
@@ -290,7 +290,7 @@ def _make_gltf(primitive_boxes, name="Model", skeleton=None, rigged=False, scale
     material_index_by_color = {}
 
     def material_index_for(color):
-        normalized = _normalize_gltf_color(color or [0.8, 0.8, 0.85, 1.0])
+        normalized = normalize_gltf_color(color or [0.8, 0.8, 0.85, 1.0])
         key = tuple(round(value, 6) for value in normalized)
         existing = material_index_by_color.get(key)
         if existing is not None:

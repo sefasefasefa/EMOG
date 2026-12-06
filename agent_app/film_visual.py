@@ -33,7 +33,7 @@ COLOR_NAMES = {
     "gray": [0.55, 0.55, 0.58, 1.0],
 }
 
-DEFAULT_SKIN = [0.86, 0.76, 0.68]
+DEFAULT_SKIN = [0.86, 0.76, 0.68, 1.0]
 DEFAULT_OUTFIT = [0.35, 0.42, 0.62, 1.0]
 DEFAULT_PROP = [0.70, 0.70, 0.75, 1.0]
 DEFAULT_SET = [0.30, 0.33, 0.36, 1.0]
@@ -69,7 +69,7 @@ def _resolve_color(value):
     if isinstance(value, dict):
         value = value.get("color")
     if isinstance(value, (list, tuple)) and len(value) in (3, 4):
-        return entity_system._normalize_gltf_color(value)
+        return entity_system.normalize_gltf_color(value)
     if isinstance(value, str):
         key = _canonical_color_name(value)
         if key in COLOR_NAMES:
