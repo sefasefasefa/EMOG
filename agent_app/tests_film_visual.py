@@ -8,6 +8,7 @@ from pathlib import Path
 from django.test import SimpleTestCase, TestCase, override_settings
 
 from agent_app import film_planner, film_visual, scene_views, tokens
+from agent_app.media_validation import _validate_gltf_json_obj
 from agent_app.models import (
     FilmProject,
     FilmSequence,
@@ -206,6 +207,7 @@ class FilmVisualDatabaseTests(TestCase):
         self.assertEqual(self._node().asset_id, scene_asset.id)
         with scene_asset.file.open("rb") as source:
             gltf = json.load(source)
+        self.assertTrue(_validate_gltf_json_obj(gltf))
         self.assertIn("materials", gltf)
         self.assertTrue(
             any(
@@ -277,6 +279,43 @@ class FilmVisualDatabaseTests(TestCase):
         self.assertEqual(self._node().asset_id, scene_asset.id)
         self.assertEqual(WorldAsset.objects.filter(world_entity=entity).count(), 1)
 
+    def test_real_primary_asset_replaces_an_existing_placeholder(self):
+        response = self._describe()
+        self.assertEqual(response.status_code, 200, response.content)
+        entity = WorldEntity.objects.get(project=self.project, canonical_name="Arda")
+        generated = WorldAsset.objects.get(world_entity=entity, source="generated")
+        node = self._node()
+        self.assertEqual(node.asset_id, generated.scene_asset_id)
+        scene_asset = SceneAsset.objects.create(
+            user=self.user,
+            scene=self.scene,
+            name="real.gltf",
+            file_type="gltf",
+        )
+        world_asset = WorldAsset.objects.create(
+            project=self.project,
+            world_entity=entity,
+            scene_asset=scene_asset,
+            name="real.gltf",
+            kind="3d_model",
+            source="upload",
+            status="ready",
+        )
+        entity.state["model"] = {"primary_asset_id": str(world_asset.id)}
+        entity.save(update_fields=["state", "updated_at"])
+
+        response = self._describe()
+
+        self.assertEqual(response.status_code, 200, response.content)
+        node.refresh_from_db()
+        binding = SceneBinding.objects.get(scene=self.scene, world_entity=entity)
+        self.assertEqual(node.asset_id, scene_asset.id)
+        self.assertEqual(binding.world_asset_id, world_asset.id)
+        self.assertEqual(
+            WorldAsset.objects.filter(world_entity=entity, source="generated").count(),
+            1,
+        )
+
     def test_sound_entity_gets_no_representation(self):
         plan = {
             "entities": [{"name": "Ruzgar", "kind": "sound", "state_patch": {}}],
@@ -345,6 +384,32 @@ class FilmVisualDatabaseTests(TestCase):
             binding.node.components["transform"]["position"], [1.0, 0.0, 2.0]
         )
 
+    def test_component_position_wins_over_the_grid_on_the_first_binding(self):
+        entity = WorldEntity.objects.create(
+            project=self.project,
+            canonical_name="Arda",
+            kind="character",
+            components={"transform": {"position": [1.0, 0.0, 2.0]}},
+            state={},
+        )
+        plan = {
+            "entities": [{"name": "Arda", "kind": "character", "state_patch": {}}],
+            "scene_updates": {},
+            "timeline_actions": [],
+            "notes": [],
+        }
+
+        film_planner.apply_plan(
+            plan, project=self.project, shot=self.shot, user=self.user, source="prompt"
+        )
+
+        bindings = SceneBinding.objects.filter(scene=self.scene, world_entity=entity)
+        self.assertEqual(bindings.count(), 1)
+        self.assertEqual(
+            bindings.get().node.components["transform"]["position"],
+            [1.0, 0.0, 2.0],
+        )
+
     def test_node_identity_carries_the_entity_kind(self):
         response = self._describe()
         self.assertEqual(response.status_code, 200, response.content)
@@ -395,21 +460,28 @@ class FilmVisualDatabaseTests(TestCase):
 
     def test_scene_payload_never_leaks_a_foreign_users_asset(self):
         foreign_scene = Scene.objects.create(user=self.other, name="Foreign scene")
-        foreign_asset = SceneAsset.objects.create(
+        node_foreign_asset = SceneAsset.objects.create(
             user=self.other,
             scene=foreign_scene,
-            name="foreign.gltf",
+            name="foreign-node.gltf",
+            file_type="gltf",
+        )
+        scene_foreign_asset = SceneAsset.objects.create(
+            user=self.other,
+            scene=self.scene,
+            name="foreign-scene.gltf",
             file_type="gltf",
         )
         node = SceneNode.objects.create(
             scene=self.scene,
             name="Foreign asset node",
-            asset=foreign_asset,
+            asset=node_foreign_asset,
         )
 
         payload = scene_views._serialize_scene(self.scene, include_children=True)
 
         asset_ids = {asset["id"] for asset in payload["assets"]}
-        self.assertNotIn(str(foreign_asset.id), asset_ids)
+        self.assertNotIn(str(node_foreign_asset.id), asset_ids)
+        self.assertNotIn(str(scene_foreign_asset.id), asset_ids)
         payload_node = next(node_data for node_data in payload["nodes"] if node_data["id"] == str(node.id))
-        self.assertEqual(payload_node["asset_id"], str(foreign_asset.id))
+        self.assertEqual(payload_node["asset_id"], str(node_foreign_asset.id))

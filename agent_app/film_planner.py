@@ -1145,13 +1145,8 @@ def _validate_patch_assets(patch, *, project, entity, user):
 
 
 def _has_explicit_position(entity):
-    """True when the canonical state carries an explicit transform position."""
-    state = entity.state if isinstance(entity.state, dict) else {}
-    transform = state.get("transform")
-    if not isinstance(transform, dict):
-        return False
-    position = transform.get("position")
-    return isinstance(position, (list, tuple)) and len(position) == 3
+    """True when the canonical world carries an explicit transform position."""
+    return "position" in _explicit_transform_keys(entity)
 
 
 def _explicit_transform_keys(entity):

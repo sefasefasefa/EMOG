@@ -366,6 +366,8 @@ def _serialize_scene(scene, request=None, include_children=False):
         nodes = list(scene.nodes.all().order_by("sort_order", "created_at"))
         assets = {}
         for asset in scene.assets.all().order_by("-created_at"):
+            if asset.user_id != scene.user_id:
+                continue
             assets[asset.id] = asset
         for node in nodes:
             asset = getattr(node, "asset", None)
