@@ -16,7 +16,9 @@ from django.db import transaction
 from django.db.models import Q
 
 from . import entity_system
+from . import film_visual
 from .film_world import (
+    DEFAULT_TRANSFORM,
     MAX_RECENT_SHOTS,
     apply_world_entity_patch,
     build_continuity_snapshot,
@@ -710,6 +712,16 @@ _COLORS = {
 }
 
 
+def canonical_color_name(name):
+    """Return the canonical English color name for a color word.
+
+    Unknown words are returned case-folded and unchanged, so the caller
+    can decide what to do with them.
+    """
+    key = str(name or "").strip().casefold()
+    return _COLORS.get(key, key)
+
+
 def _snapshot_entity_names(snapshot):
     entities = snapshot.get("entities", [])
     if not isinstance(entities, list):
@@ -1132,6 +1144,43 @@ def _validate_patch_assets(patch, *, project, entity, user):
             )
 
 
+def _has_explicit_position(entity):
+    """True when the canonical state carries an explicit transform position."""
+    state = entity.state if isinstance(entity.state, dict) else {}
+    transform = state.get("transform")
+    if not isinstance(transform, dict):
+        return False
+    position = transform.get("position")
+    return isinstance(position, (list, tuple)) and len(position) == 3
+
+
+def _explicit_transform_keys(entity):
+    """Return the transform keys the canonical world sets explicitly.
+
+    A key is explicit when either the entity's canonical state or its
+    canonical components carry it. A key that is only a projection default
+    is not explicit, so the node's own value survives.
+    """
+    keys = set()
+    for source in (entity.components, entity.state):
+        if not isinstance(source, dict):
+            continue
+        transform = source.get("transform")
+        if isinstance(transform, dict):
+            keys.update(key for key in transform if key in DEFAULT_TRANSFORM)
+    return keys
+
+
+def _grid_slot(scene):
+    """Return the deterministic grid position for a newly bound entity."""
+    index = SceneBinding.objects.filter(scene=scene).count()
+    return [
+        round((index % 4) * 1.6 - 2.4, 6),
+        0.0,
+        round((index // 4) * 1.6 - 1.2, 6),
+    ]
+
+
 def _upsert_entity_node(scene, entity, *, project, user):
     model = entity.state.get("model", {})
     world_asset = _asset_from_reference(
@@ -1143,9 +1192,11 @@ def _upsert_entity_node(scene, entity, *, project, user):
         .first()
     )
     if binding is None:
+        binding_created_now = True
         node = SceneNode(scene=scene, name=entity.canonical_name, node_type="object")
         binding = SceneBinding(scene=scene, node=node, world_entity=entity)
     else:
+        binding_created_now = False
         node = SceneNode.objects.select_for_update().get(id=binding.node_id)
         if node.scene_id != scene.id:
             raise ValueError("scene binding node belongs to a different scene")
@@ -1154,16 +1205,38 @@ def _upsert_entity_node(scene, entity, *, project, user):
                 str(binding.world_asset_id), project=project, entity=entity, user=user
             )
 
+    if world_asset is None:
+        # A Film entity has no model file of its own. Give it a procedural
+        # stand-in so the viewport can draw it, and record the stand-in as a
+        # real asset pair. The canonical primary asset stays untouched.
+        world_asset = film_visual.ensure_entity_representation(
+            entity, scene, project=project, user=user
+        )
+
     if world_asset is not None and world_asset.world_entity_id is None:
         world_asset.world_entity = entity
         world_asset.save(update_fields=["world_entity", "updated_at"])
 
+    previous_transform = (
+        copy.deepcopy(node.components.get("transform"))
+        if isinstance(node.components, dict) and isinstance(node.components.get("transform"), dict)
+        else None
+    )
     components = project_entity_to_node_components(entity)
+    if binding_created_now and _has_explicit_position(entity) is False:
+        components["transform"]["position"] = _grid_slot(scene)
     identity = components.setdefault("identity", {})
     # The film plan's canonical stable identity is the WorldEntity id.  The
     # binding is not merely decorative metadata: both must always agree.
     identity["stable_id"] = str(entity.id)
     identity["world_entity_id"] = str(entity.id)
+    if previous_transform:
+        explicit = _explicit_transform_keys(entity)
+        merged = dict(previous_transform)
+        for key, value in (components.get("transform") or {}).items():
+            if key in explicit or key not in merged:
+                merged[key] = copy.deepcopy(value)
+        components["transform"] = merged
     node.components = components
     node.name = entity.canonical_name
     node.asset = world_asset.scene_asset if world_asset is not None else None

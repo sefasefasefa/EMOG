@@ -346,6 +346,7 @@ def project_entity_to_node_components(entity):
     identity.setdefault("name", entity.canonical_name)
     identity["locked_fields"] = sorted(_identity_lock_keys(entity, state))
     identity["world_entity_id"] = str(entity.id)
+    identity["kind"] = entity.kind
     base["identity"] = identity
 
     transform = copy.deepcopy(_as_dict(base.get("transform")))

@@ -363,8 +363,22 @@ def _serialize_scene(scene, request=None, include_children=False):
         "updated_at": scene.updated_at.isoformat() if scene.updated_at else None,
     }
     if include_children:
-        data["assets"] = [_serialize_asset(a, request) for a in scene.assets.all().order_by("-created_at")]
-        data["nodes"] = [_serialize_node(n, request) for n in scene.nodes.all().order_by("sort_order", "created_at")]
+        nodes = list(scene.nodes.all().order_by("sort_order", "created_at"))
+        assets = {}
+        for asset in scene.assets.all().order_by("-created_at"):
+            assets[asset.id] = asset
+        for node in nodes:
+            asset = getattr(node, "asset", None)
+            if asset is None:
+                continue
+            if asset.user_id != scene.user_id:
+                continue
+            assets.setdefault(asset.id, asset)
+        data["assets"] = [
+            _serialize_asset(asset, request)
+            for asset in sorted(assets.values(), key=lambda item: item.created_at, reverse=True)
+        ]
+        data["nodes"] = [_serialize_node(n, request) for n in nodes]
     return data
 
 
