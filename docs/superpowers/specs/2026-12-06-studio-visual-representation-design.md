@@ -323,6 +323,8 @@ Canonical state şeması renk için üç biçime izin verir: **renk adı metni**
 
 Ten rengi: `state.appearance.skin` (ad veya `color` nesnesi) → yoksa `DEFAULT_SKIN`.
 
+**Renk adları Türkçe olabilir.** `film_planner._COLORS` zaten Türkçe → İngilizce renk sözlüğünü sahiplenir (`"kırmızı" -> "red"`); bu tablo ikinci bir yere kopyalanmaz, ortak bir `canonical_color_name(name)` yardımcısı üzerinden okunur. Bilinmeyen bir kelime ("turkuaz") çözülemez ve bir sonraki renk kaynağına düşer.
+
 ### 10.4 Görsel olmayan entity'ler istemcide kutu çizmemeli
 
 `sound` ve `image` entity'ler için sunucu temsil üretmez. İstemci de bu node'lar için kutu çizmemelidir; bunun için entity **kind'i** node bileşenlerine projekte edilmelidir: `project_entity_to_node_components` çıktısındaki `components.identity.kind = entity.kind`. İstemci, `kind` bilindiğinde `sound`/`image` node'ları için yer tutucu üretmez.

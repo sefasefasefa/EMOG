@@ -300,7 +300,7 @@ git commit -m "fix(entity): carry procedural glTF colors in materials"
 - Test: `agent_app/tests_film_visual.py` (new)
 
 **Interfaces:**
-- Consumes: `entity_system.build_boxes_gltf(boxes, name) -> dict` and `entity_system.write_gltf_asset(gltf_dict, user, scene, base_name) -> SceneAsset` from Task 10.
+- Consumes: `entity_system.build_boxes_gltf(boxes, name) -> dict` and `entity_system.write_gltf_asset(gltf_dict, user, scene, base_name) -> SceneAsset` from Task 10. `build_boxes_gltf` takes boxes shaped `{"name": str, "center": [x,y,z], "size": [sx,sy,sz], "color": [r,g,b,a]}`.
 - Produces (all in `agent_app/film_visual.py`):
   ```python
   COLOR_NAMES: dict[str, list[float]]   # canonical color name -> RGBA 0..1
@@ -315,13 +315,15 @@ git commit -m "fix(entity): carry procedural glTF colors in materials"
       """Return a glTF dict for the entity, or None when it has no visual form."""
 
   def ensure_entity_representation(entity, scene, project, user):
-      """Create the placeholder SceneAsset + WorldAsset pair.
+      """Return the stand-in WorldAsset for the entity, or None.
 
-      Returns the created WorldAsset, or None when the entity already has a
-      primary asset, has no visual form, or the representation cannot be
-      written. Never raises for a write failure.
+      Returns the entity's existing generated stand-in when it already has
+      one, otherwise creates the SceneAsset + WorldAsset pair. Returns None
+      when the entity already has a primary asset, has no visual form, or
+      the representation cannot be written. Never raises for a write failure.
       """
   ```
+- Produces (in `agent_app/film_planner.py`): `canonical_color_name(name) -> str` — the public wrapper over the existing Turkish → English color vocabulary.
 
 - [ ] **Step 1: Write the failing unit tests for the pure rules**
 
@@ -378,11 +380,22 @@ class FilmVisualRuleTests(SimpleTestCase):
 
     def test_unknown_color_name_falls_back_to_the_default_outfit(self):
         entity = _Entity(kind="character", state={
-            "appearance": {"outfit": {"tshirt": "pembe"}},
+            "appearance": {"outfit": {"tshirt": "turkuaz"}},
         })
         outfit, _skin = film_visual.resolve_entity_colors(entity)
-        self.assertEqual(len(outfit), 4)
-        self.assertTrue(all(0.0 <= value <= 1.0 for value in outfit))
+        self.assertEqual(outfit, film_visual.DEFAULT_OUTFIT)
+
+    def test_a_turkish_color_alias_resolves_to_the_same_rgba(self):
+        turkish = _Entity(kind="character", state={
+            "appearance": {"outfit": {"tshirt": "kırmızı"}},
+        })
+        english = _Entity(kind="character", state={
+            "appearance": {"outfit": {"tshirt": "red"}},
+        })
+        self.assertEqual(
+            film_visual.resolve_entity_colors(turkish)[0],
+            film_visual.resolve_entity_colors(english)[0],
+        )
 
     def test_outfit_object_with_a_color_key_is_unwrapped(self):
         entity = _Entity(kind="character", state={
@@ -498,6 +511,37 @@ The skin color is `state["appearance"]["skin"]` when present, otherwise `DEFAULT
 
 The outfit entry itself may be any of the three shapes, so the resolver must unwrap an object before looking at its `color`. The same three-shape rule applies to `state["appearance"]["skin"]`.
 
+**Color names may be Turkish.** `film_planner._COLORS` already owns the Turkish → English color vocabulary (`"kırmızı" -> "red"`, `"kirmizi" -> "red"`, `"mavi" -> "blue"`, …) and a real planner may write either spelling into the canonical state. Do **not** duplicate that table in `film_visual`. Instead:
+
+1. Add a small public helper to `agent_app/film_planner.py` next to `_COLORS`:
+
+   ```python
+   def canonical_color_name(name):
+       """Return the canonical English color name for a color word.
+
+       Unknown words are returned case-folded and unchanged, so the caller
+       can decide what to do with them.
+       """
+       key = str(name or "").strip().casefold()
+       return _COLORS.get(key, key)
+   ```
+
+2. In `film_visual`, resolve a color name through it with a **deferred** import (the module-level import would be circular because `film_planner` imports `film_visual`):
+
+   ```python
+   def _canonical_color_name(name):
+       """Map a color word to a key of ``COLOR_NAMES`` ("" when unknown)."""
+       key = str(name or "").strip().casefold()
+       if not key:
+           return ""
+       if key in COLOR_NAMES:
+           return key
+       from . import film_planner  # deferred: film_planner imports film_visual
+       return film_planner.canonical_color_name(key)
+   ```
+
+   A name that resolves to a key outside `COLOR_NAMES` (for example `"turkuaz"`) is **unknown**: the resolver falls through to the next color source.
+
 `build_entity_boxes(entity)` returns:
 - `character`: **exactly 7 boxes** with these names: `head`, `torso`, `hips`, `arm_l`, `arm_r`, `leg_l`, `leg_r`. The `head` box uses the skin color; the other six use the outfit color. Geometry: `head` is 0.22×0.24×0.22 centered at y=1.70; `torso` is 0.34×0.28×0.20 centered at y=1.20; `hips` is 0.32×0.16×0.20 centered at y=0.92; `arm_l`/`arm_r` are 0.10×0.45×0.10 centered at x=-0.27 / +0.27, y=1.20; `leg_l`/`leg_r` are 0.12×0.80×0.12 centered at x=-0.09 / +0.09, y=0.40. Every box starts at or above y=0 so it stands on the ground.
 - `prop` / `vehicle` / `other`: one box, size 0.6×0.6×0.6, centered at y=0.30, using the outfit color.
@@ -509,9 +553,10 @@ The outfit entry itself may be any of the three shapes, so the resolver must unw
 `ensure_entity_representation(entity, scene, project, user)`:
 1. Return `None` when `entity.state.get("model", {}).get("primary_asset_id")` is set (a real asset already exists).
 2. Return `None` when the entity kind has no visual form.
-3. Build the glTF; return `None` when there is none.
-4. `scene_asset = entity_system.write_gltf_asset(gltf, user=user, scene=scene, base_name=entity.canonical_name)`; then set `scene_asset.metadata = {**(scene_asset.metadata or {}), "placeholder": True, "generator": "film_visual"}` and save it.
-5. Create the `WorldAsset`:
+3. **Reuse an existing stand-in** before creating anything: if the entity already has a `WorldAsset` with `source="generated"` that still has a `scene_asset`, return that one instead of creating a second file. This makes the function idempotent even if the caller reaches it before the scene-binding fallback has run.
+4. Build the glTF; return `None` when there is none.
+5. `scene_asset = entity_system.write_gltf_asset(gltf, user=user, scene=scene, base_name=entity.canonical_name)`; then set `scene_asset.metadata = {**(scene_asset.metadata or {}), "placeholder": True, "generator": "film_visual"}` and save it.
+6. Create the `WorldAsset`:
    ```python
    WorldAsset.objects.create(
        project=project,
@@ -524,7 +569,12 @@ The outfit entry itself may be any of the three shapes, so the resolver must unw
        analysis={"placeholder": True, "generator": "film_visual"},
    )
    ```
-6. Wrap steps 4-5 in `try/except Exception`; on failure log a warning and return `None`. **Never raise.**
+7. Wrap steps 5-6 in `try/except Exception`; on failure log a warning and return `None`. **Never raise.**
+
+Notes:
+- `entity.state` may be any JSON value; read it defensively (`state = entity.state if isinstance(entity.state, dict) else {}`).
+- The stand-in is stored in the **shot scene** (`scene`), so the scene payload carries it without any extra work. The canonical `entity.state["model"]["primary_asset_id"]` is never touched.
+- A real asset that arrives later wins: the caller resolves `model.primary_asset_id` **before** asking for a stand-in.
 
 - [ ] **Step 4: Run the rule tests to verify they pass**
 
@@ -532,7 +582,7 @@ Run:
 ```
 & "C:\Users\Administrator\Desktop\emog\.venv\Scripts\python.exe" manage.py test agent_app.tests_film_visual -v 2
 ```
-Expected: PASS — 6 tests OK.
+Expected: PASS — every rule test OK (there are 12 of them).
 
 - [ ] **Step 5: Write the failing DB-backed tests**
 
@@ -555,26 +605,35 @@ Tests to add:
 5. `test_entity_with_a_real_primary_asset_gets_no_placeholder`
    - Create a `WorldAsset` (kind `3d_model`, source `upload`, status `ready`) + `SceneAsset` for the entity, set `entity.state["model"]["primary_asset_id"]` to the WorldAsset id, then describe an edit that touches the entity; assert no additional `SceneAsset` was created and the node's `asset_id` is the real asset.
 6. `test_sound_entity_gets_no_representation`
-   - Apply a plan to the shot with `entities: [{"name": "Ruzgar", "kind": "sound", "state_patch": {}}]` through `film_planner.apply_plan` (same ownership arguments as the API view).
+   - Apply a plan to the shot through `film_planner.apply_plan` (same ownership arguments as the API view). The plan must satisfy `PLAN_SCHEMA`, so it carries every required key:
+
+     ```python
+     plan = {
+         "entities": [{"name": "Ruzgar", "kind": "sound", "state_patch": {}}],
+         "scene_updates": {},
+         "timeline_actions": [],
+         "notes": [],
+     }
+     film_planner.apply_plan(plan, project=project, shot=shot, user=user, source="prompt")
+     ```
+
    - Assert the `WorldEntity` of kind `sound` exists, its scene node has `asset_id is None`, and no `SceneAsset` was created for that entity.
 7. `test_new_entities_are_placed_on_distinct_grid_slots`
    - Describe `"Karakter Arda kirmizi tişört giyiyor"` and then `"Karakter Elif mavi gömlek giyiyor"` on the same shot.
    - Assert the two nodes' `components["transform"]["position"]` differ, and that the first is `[-2.4, 0.0, -1.2]` and the second `[-0.8, 0.0, -1.2]`.
-8. `test_existing_node_position_is_not_overwritten`
-   - Describe once, then move the node's `components["transform"]["position"]` to `[5.0, 0.0, 5.0]` and save it, then describe the same message again; assert the position is still `[5.0, 0.0, 5.0]`.
+8. `test_a_manually_moved_node_keeps_its_position`
+   - Describe once, set the node's `components["transform"]["position"]` to `[5.0, 0.0, 5.0]`, save it, then describe the same message again; assert the position is still `[5.0, 0.0, 5.0]` and no second `SceneAsset` was created.
 9. `test_explicit_canonical_position_wins_over_the_grid`
    - Create an entity whose canonical state has `state["transform"]["position"] = [1.0, 0.0, 2.0]`, apply a plan touching it, and assert the node's projected position is `[1.0, 0.0, 2.0]`.
 10. `test_node_identity_carries_the_entity_kind`
     - Describe a character, then assert the node's `components["identity"]["kind"]` is `"character"`.
-11. `test_a_manually_moved_node_keeps_its_position`
-    - Describe once, set the node's `components["transform"]["position"]` to `[5.0, 0.0, 5.0]`, save it, then describe the same message again; assert the position is still `[5.0, 0.0, 5.0]` and no second `SceneAsset` was created.
-12. `test_canonical_transform_overrides_a_manual_node_position`
+11. `test_canonical_transform_overrides_a_manual_node_position`
     - Describe once, move the node to `[5.0, 0.0, 5.0]`, then set the entity's canonical `state["transform"]["position"]` to `[1.0, 0.0, 2.0]` and describe again; assert the node's position is `[1.0, 0.0, 2.0]`.
-13. `test_scene_payload_delivers_the_asset_a_node_references`
+12. `test_scene_payload_delivers_the_asset_a_node_references`
     - Create a `SceneAsset` in the Film **library** scene (not the shot scene), bind it to the entity's node through a `WorldAsset`, then call `_serialize_scene(shot.scene, include_children=True)` and assert the asset id is in the payload's `assets` list.
-14. `test_scene_payload_still_lists_the_scenes_own_assets`
+13. `test_scene_payload_still_lists_the_scenes_own_assets`
     - Create a `SceneAsset` directly on the shot scene and assert it is in the payload's `assets` list together with the node-referenced one, with no duplicates.
-15. `test_scene_payload_never_leaks_a_foreign_users_asset`
+14. `test_scene_payload_never_leaks_a_foreign_users_asset`
     - Create a node on the shot scene whose asset belongs to another user; assert the asset is **not** in the payload's `assets` list and the node keeps its `asset_id`.
 
 - [ ] **Step 6: Run the DB tests to verify they fail**
@@ -589,7 +648,7 @@ Expected: FAIL — no `SceneAsset` is created for the Film entity (the node has 
 
 In `agent_app/film_planner.py`, add `from . import film_visual` to the module imports and change `_upsert_entity_node`:
 
-1. After the existing resolution of `world_asset` (the `model.primary_asset_id` lookup and the `binding.world_asset_id` fallback), add:
+1. **Ask for a stand-in only after the real-asset resolution has finished.** The current code resolves `world_asset` in two places: the `model.primary_asset_id` lookup at the top, and the `binding.world_asset_id` fallback inside the `else:` branch of the binding lookup. Insert the new block **after that whole `if binding is None: ... else: ...` block** — immediately before `if world_asset is not None and world_asset.world_entity_id is None:` — so an entity that already has a stand-in bound to its scene binding is never given a second one:
 
 ```python
     if world_asset is None:
@@ -605,7 +664,7 @@ In `agent_app/film_planner.py`, add `from . import film_visual` to the module im
 
 ```python
     if binding_created_now and _has_explicit_position(entity) is False:
-        components["transform"]["position"] = _grid_slot(scene, node)
+        components["transform"]["position"] = _grid_slot(scene)
 ```
 
 where `binding_created_now` is a local flag set to `True` in the `if binding is None:` branch and `False` in the `else:` branch, and the helpers are module-level functions in `film_planner.py`:
@@ -621,7 +680,24 @@ def _has_explicit_position(entity):
     return isinstance(position, (list, tuple)) and len(position) == 3
 
 
-def _grid_slot(scene, node):
+def _explicit_transform_keys(entity):
+    """Return the transform keys the canonical world sets explicitly.
+
+    A key is explicit when either the entity's canonical state or its
+    canonical components carry it. A key that is only a projection default
+    is not explicit, so the node's own value survives.
+    """
+    keys = set()
+    for source in (entity.components, entity.state):
+        if not isinstance(source, dict):
+            continue
+        transform = source.get("transform")
+        if isinstance(transform, dict):
+            keys.update(key for key in transform if key in DEFAULT_TRANSFORM)
+    return keys
+
+
+def _grid_slot(scene):
     """Return the deterministic grid position for a newly bound entity."""
     index = SceneBinding.objects.filter(scene=scene).count()
     return [
@@ -631,11 +707,13 @@ def _grid_slot(scene, node):
     ]
 ```
 
-Note: the slot index is the number of **existing** bindings of the scene at the moment the new one is created, so the first entity gets index 0 (`[-2.4, 0.0, -1.2]`) and the second index 1 (`[-0.8, 0.0, -1.2]`).
+Note: the slot index is the number of **existing** bindings of the scene at the moment the new one is created, so the first entity gets index 0 (`[-2.4, 0.0, -1.2]`) and the second index 1 (`[-0.8, 0.0, -1.2]`). `_grid_slot` is called **before** the new binding is saved, so the new binding is not counted.
+
+`DEFAULT_TRANSFORM` lives in `agent_app/film_world.py` — add it to the existing `from .film_world import (...)` list.
 
 3. Keep everything else in `_upsert_entity_node` unchanged: `node.asset = world_asset.scene_asset if world_asset is not None else None`, `binding.world_asset = world_asset`, the `world_entity` back-fill and the binding save.
 
-4. **Preserve a manual node transform.** `_upsert_entity_node` replaces `node.components` wholesale, so a node the user moved would lose its position on the next plan. Capture the previous node transform before the replacement and carry it over when the canonical state carries no explicit transform:
+4. **Preserve a manual node transform.** `_upsert_entity_node` replaces `node.components` wholesale, so a node the user moved would lose its position on the next plan. Capture the previous node transform before the replacement and carry it over. The precedence is **per transform key**: a key the canonical world sets explicitly wins; otherwise the node's own value survives; otherwise the projection default is used.
 
 ```python
     previous_transform = (
@@ -645,14 +723,16 @@ Note: the slot index is the number of **existing** bindings of the scene at the 
     )
     components = project_entity_to_node_components(entity)
     ...
-    if not _has_explicit_position(entity) and previous_transform:
-        components["transform"] = {
-            **components.get("transform", {}),
-            **previous_transform,
-        }
+    if previous_transform:
+        explicit = _explicit_transform_keys(entity)
+        merged = dict(previous_transform)
+        for key, value in (components.get("transform") or {}).items():
+            if key in explicit or key not in merged:
+                merged[key] = copy.deepcopy(value)
+        components["transform"] = merged
 ```
 
-(`copy` is already imported in `film_planner.py`.) The canonical transform still wins when it is explicit, and a **newly created** node has no previous transform, so it takes the grid slot.
+(`copy` is already imported in `film_planner.py`.) This runs **after** the grid placement of item 2: a **newly created** node has no previous transform, so it keeps the grid slot, while an existing node keeps the position the user gave it. The canonical transform still wins when it is explicit.
 
 - [ ] **Step 7b: Project the entity kind into the node components**
 
@@ -691,8 +771,8 @@ Change the `include_children` branch so the payload carries the scene's own asse
 ```
 
 Rules:
-- an asset whose `user_id` differs from the scene owner is **never** delivered (test 15);
-- an asset that is already one of the scene's own assets is not duplicated (test 14);
+- an asset whose `user_id` differs from the scene owner is **never** delivered (test 14);
+- an asset that is already one of the scene's own assets is not duplicated (test 13);
 - the ordering stays "newest first", matching the current `-created_at` ordering;
 - the `include_children=False` branch is untouched.
 
@@ -721,7 +801,7 @@ Expected: PASS — no failures. Any test that asserted "a Film entity has no sce
 - [ ] **Step 10: Commit**
 
 ```bash
-git add agent_app/film_visual.py agent_app/film_planner.py agent_app/tests_film_visual.py
+git add agent_app/film_visual.py agent_app/film_planner.py agent_app/film_world.py agent_app/scene_views.py agent_app/tests_film_visual.py
 git commit -m "feat(film): give world entities a procedural representation"
 ```
 
