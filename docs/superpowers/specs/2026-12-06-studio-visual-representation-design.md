@@ -290,3 +290,53 @@ Body: {"name": "Arda", "kind": "character"}
 - Renk adı → RGB tablosunun kesin değerleri implementer seçebilir (okunabilirlik ve ayrışma şartıyla); tasarım yalnızca *hangi kaynaktan renk gelir* sırasını ve *ad→RGB eşlemesinin var olması* gerekliliğini bağlar.
 - Izgara yuvası formülü tasarımda sabit verildi; implementer bunu `film_visual.py` içinde tek bir yardımcı fonksiyonda tutar.
 - Task 13'ün composer düğmesi metni/yerleşimi mevcut Film konsol tasarım diline (`dark director's console`) uyar; yeni framework/font/stok görsel yok.
+
+---
+
+## 10. Builder check düzeltmeleri (2026-12-06)
+
+Tasarım dokümanı yazıldıktan sonra bağımsız bir "builder check" incelemesi yapıldı. Yedi soru soruldu; altısı tasarımın içinde zaten cevaplıydı veya proje tarafından belirlendi, biri (asset teslimi) gerçek bir kusur ortaya çıkardı. Bu bölüm cevapları bağlayıcı kılar.
+
+### 10.1 Asset teslimi — GERÇEK KUSUR, plan dâhil edildi
+
+**Bulgu:** `node.asset_id` bir `SceneAsset` UUID'sidir; `components.mesh.asset_id` ise bir `WorldAsset` UUID'sidir. `state.assetObjectMap` `SceneAsset` UUID'siyle eşlenir. Film yükleme yolu (`film_views.py:1132-1146`) ve 2D→3D dönüşüm yolu (`film_views.py:1349-1363`) asset'i **Film kütüphane sahnesine** (`_film_library_scene`) yazar; shot sahnesine değil. `_serialize_scene(scene, include_children=True)` ise yalnızca `scene.assets` (kendi sahnesine bağlı asset'ler) kümesini döndürür.
+
+**Kanıt** (`.superpowers/sdd/2026-12-06-studio-visual-representation-plan/asset_delivery_probe_report.txt`): shot sahnesinin payload'ındaki `assets` listesi **boş**, `node.asset_id` ise kütüphane sahnesindeki asset'i gösteriyor.
+
+**Sonuç:** Kullanıcının yüklediği/çevirdiği gerçek model viewport'a **hiç ulaşmıyor**. Task 12'nin yer tutucusu bu durumda kullanıcının gerçek modelini gri bir kutuyla maskeleyecek.
+
+**Düzeltme (Kısım 2'ye eklenir):** `_serialize_scene(scene, include_children=True)` sahnenin **kendi asset'leriyle** birlikte **node'ların referans verdiği asset'leri** de (id ile tekilleştirilmiş olarak) döndürmelidir. Bu, hem Film payload'ını hem de 3D sekmesinin `/api/scenes/<id>/` yanıtını düzeltir; referans verilen asset zaten sahne sahibinin node'una bağlı olduğu için sahiplik ihlali oluşturmaz.
+
+### 10.2 Dönüşüm (transform) önceliği
+
+Canonical state'te **açık** bir `transform` varsa canonical değer kazanır (entity'nin dünya içi konumu canonical'dır). Canonical state'te açık transform yoksa **node'un kendi transform'u korunur** — kullanıcının taşıdığı konum bir sonraki plan uygulamasında kaybolmaz. Yerleşim (ızgara yuvası) yalnızca **yeni** binding'lere uygulanır. Node büyütmesi (`node.components`'in tamamen değiştirilmesi) bu kuralı bozmamalıdır: canonical'da açık transform yoksa node'un mevcut `components.transform` değeri yeni projeksiyona taşınır.
+
+### 10.3 Renk çözümlemesi — şemanın izin verdiği her biçim
+
+Canonical state şeması renk için üç biçime izin verir: **renk adı metni**, **RGB(A) dizisi** ve **`color` anahtarı taşıyan nesne**. `resolve_entity_colors` bunların üçünü de karşılamak zorundadır. Kaynak sırası:
+
+1. `state.render.material.color`
+2. `state.appearance.outfit.<anahtar>` — anahtar önceliği: `tshirt, shirt, coat, jacket, dress, skirt, pants, shoes, hat, accessories`; her değer ad / dizi / `color` nesnesi olabilir.
+3. `state.appearance.colors.<anahtar>` — anahtarlar alfabetik sırayla.
+4. `state.appearance.material.color`
+5. Kind varsayılanı.
+
+Ten rengi: `state.appearance.skin` (ad veya `color` nesnesi) → yoksa `DEFAULT_SKIN`.
+
+### 10.4 Görsel olmayan entity'ler istemcide kutu çizmemeli
+
+`sound` ve `image` entity'ler için sunucu temsil üretmez. İstemci de bu node'lar için kutu çizmemelidir; bunun için entity **kind'i** node bileşenlerine projekte edilmelidir: `project_entity_to_node_components` çıktısındaki `components.identity.kind = entity.kind`. İstemci, `kind` bilindiğinde `sound`/`image` node'ları için yer tutucu üretmez.
+
+### 10.5 Yer tutucu işareti
+
+`WorldAsset` modelinde `metadata` alanı **yoktur**; işaret `WorldAsset.analysis` JSON'unda, `SceneAsset.metadata`'sında tutulur. Model değişikliği/migration gerekmez.
+
+### 10.6 Öneri adı çakışma semantiği
+
+- Öneri üretimi **bounded continuity snapshot'ına** göre filtrelenir (planner'ın dürüstçe görebildiği bağlam).
+- Apply endpoint'i canonical çözümleme kurallarını kullanır: aynı kind ve aynı ad/slug → **entity yeniden kullanılır** (kopya oluşmaz, node güncellenir); farklı kind → **400** (`invalid_plan`).
+- Ad eşleşmesi büyük/küçük harf ve slug bakımından büyük/küçük harf duyarsızdır (mevcut `ensure_world_entity` davranışı).
+
+### 10.7 Karakter mankeni bileşimi
+
+Manken **tam 7 kutudur**: `head`, `torso`, `hips`, `arm_l`, `arm_r`, `leg_l`, `leg_r`. `head` ten rengini, diğer altı kıyafet rengini kullanır. Eller ayrı kutu değildir (kollar kıyafet rengindedir).

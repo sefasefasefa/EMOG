@@ -25,11 +25,12 @@
 
 ## Review Focus
 
+- **A referenced real asset must reach the viewport.** A Film upload or a 2D→3D conversion stores its asset in the Film **library** scene; the shot scene's payload must still carry it, otherwise the user's own model is silently replaced by a gray placeholder box.
 - **A Film entity with no user asset must still be visible.** A describe that creates "Arda" must leave at least one drawable object bound to Arda's node; otherwise the viewport shows only background/grid again.
 - **The colors a prompt states must survive to the pixels.** "kırmızı tişört" must end up as a `baseColorFactor`/`material.color` that is actually red-ish, not the loader's default flat color and not the skin tone of every other part.
 - **A canonical state field must not be hijacked by a placeholder.** After a describe, `entity.state["model"]["primary_asset_id"]` must still be `null` for a placeholder-backed entity, and the entity's real asset (once uploaded/converted) must take over the node.
 - **An approved suggestion must be exactly one entity.** Clicking "Arda'yı sahneye ekle" creates one `WorldEntity` named Arda with one node, one representation, and one revision — never two, never a duplicate on a second click.
-- **Nothing may be drawn for a node the user hid.** `visible: false` nodes, camera nodes and light nodes must produce neither a glTF object nor a placeholder mesh.
+- **Nothing may be drawn for a node the user hid.** `visible: false` nodes, camera nodes, light nodes and non-visual entity kinds (`sound`, `image`) must produce neither a glTF object nor a placeholder mesh.
 
 ---
 
@@ -177,8 +178,11 @@ In `agent_app/entity_system.py`:
 def _normalize_gltf_color(color):
     """Return an RGBA color in the 0..1 range accepted by glTF.
 
-    A color whose components are all within 0..1 is used as is. A color that
-    carries a 0..255 component is divided by 255. The result is clamped.
+    A color whose components all sit in 0..1 is used as is. A color whose
+    components all sit in 0..255 and where at least one is above 1 is a byte
+    color and is divided by 255. Anything else (a negative component, a value
+    above 255, a non-numeric component) is garbage and is clamped component
+    by component instead of being rescaled.
     """
     values = []
     for value in list(color or [])[:4]:
@@ -191,10 +195,17 @@ def _normalize_gltf_color(color):
         values.append(0.0)
     if len(values) == 3:
         values.append(1.0)
-    if any(abs(value) > 1.0 for value in values):
-        values = [value / 255.0 for value in values]
+    if all(0.0 <= value <= 1.0 for value in values):
+        return [min(1.0, max(0.0, value)) for value in values]
+    if all(0.0 <= value <= 255.0 for value in values) and any(value > 1.0 for value in values):
+        return [min(1.0, max(0.0, value / 255.0)) for value in values]
     return [min(1.0, max(0.0, value)) for value in values]
 ```
+
+With this rule the three pinned cases are:
+- `[0.86, 0.76, 0.68, 1.0]` → unchanged (all in 0..1).
+- `[255, 0, 0, 255]` → `[1.0, 0.0, 0.0, 1.0]` (byte color).
+- `[1.5, -0.2, 0.3, 2.0]` → `[1.0, 0.0, 0.3, 1.0]` (garbage → clamped, not rescaled).
 
 2. Inside `_make_gltf`, add a `materials` list next to `buffer_views, accessors, meshes`, and a helper that interns a color into a material index:
 
@@ -284,6 +295,8 @@ git commit -m "fix(entity): carry procedural glTF colors in materials"
 **Files:**
 - Create: `agent_app/film_visual.py`
 - Modify: `agent_app/film_planner.py` (`_upsert_entity_node`, currently lines 1135-1183)
+- Modify: `agent_app/film_world.py` (`project_entity_to_node_components`, currently lines 329-389) — project the entity kind into `components.identity.kind` so the client can tell a sound node from a visible one
+- Modify: `agent_app/scene_views.py` (`_serialize_scene`, currently lines 355-368) — deliver the assets the scene's nodes actually reference
 - Test: `agent_app/tests_film_visual.py` (new)
 
 **Interfaces:**
@@ -370,6 +383,35 @@ class FilmVisualRuleTests(SimpleTestCase):
         outfit, _skin = film_visual.resolve_entity_colors(entity)
         self.assertEqual(len(outfit), 4)
         self.assertTrue(all(0.0 <= value <= 1.0 for value in outfit))
+
+    def test_outfit_object_with_a_color_key_is_unwrapped(self):
+        entity = _Entity(kind="character", state={
+            "appearance": {"outfit": {"tshirt": {"color": "red", "material": "cotton"}}},
+        })
+        outfit, _skin = film_visual.resolve_entity_colors(entity)
+        self.assertGreater(outfit[0], outfit[1])
+        self.assertGreater(outfit[0], outfit[2])
+
+    def test_outfit_rgb_array_is_used_as_is(self):
+        entity = _Entity(kind="character", state={
+            "appearance": {"outfit": {"tshirt": [0.1, 0.2, 0.3, 1.0]}},
+        })
+        outfit, _skin = film_visual.resolve_entity_colors(entity)
+        self.assertEqual([round(v, 3) for v in outfit], [0.1, 0.2, 0.3, 1.0])
+
+    def test_appearance_colors_map_is_a_color_source(self):
+        entity = _Entity(kind="character", state={
+            "appearance": {"colors": {"shirt": "blue"}},
+        })
+        outfit, _skin = film_visual.resolve_entity_colors(entity)
+        self.assertGreater(outfit[2], outfit[0])
+
+    def test_appearance_skin_overrides_the_default_skin(self):
+        entity = _Entity(kind="character", state={
+            "appearance": {"skin": {"color": [0.2, 0.1, 0.1, 1.0]}},
+        })
+        _outfit, skin = film_visual.resolve_entity_colors(entity)
+        self.assertEqual([round(v, 3) for v in skin], [0.2, 0.1, 0.1, 1.0])
 ```
 
 The `_Entity` helper is a tiny stand-in with the attributes `film_visual`
@@ -441,12 +483,20 @@ NON_VISUAL_KINDS = {"sound", "image"}
 ```
 
 `resolve_entity_colors(entity)` reads, in this order:
-1. `state["render"]["material"]["color"]` when it is a list of 3-4 numbers → that is the outfit color;
-2. the first `state["appearance"]["outfit"]` value that is a known color name (case-insensitive) → that is the outfit color;
-3. `state["appearance"]["color"]` when it is a list of 3-4 numbers → that is the outfit color;
-4. otherwise the kind default (`DEFAULT_OUTFIT` for character, `DEFAULT_PROP` for prop/vehicle/other, `DEFAULT_SET` for set).
+1. `state["render"]["material"]["color"]` → the outfit color;
+2. the first `state["appearance"]["outfit"]` entry, in the key priority order `tshirt, shirt, coat, jacket, dress, skirt, pants, shoes, hat, accessories` → the outfit color;
+3. the first `state["appearance"]["colors"]` entry, keys in alphabetical order → the outfit color;
+4. `state["appearance"]["material"]["color"]` → the outfit color;
+5. otherwise the kind default (`DEFAULT_OUTFIT` for character, `DEFAULT_PROP` for prop/vehicle/other, `DEFAULT_SET` for set).
 
-The skin color is always `DEFAULT_SKIN`.
+The skin color is `state["appearance"]["skin"]` when present, otherwise `DEFAULT_SKIN`.
+
+**Every color value in the canonical schema has one of three shapes**, and all three must resolve:
+- a **color name string** (`"red"`, `"kırmızı"`) → looked up case-insensitively in `COLOR_NAMES`; an unknown name falls through to the next source;
+- an **RGB(A) array** (`[0.8, 0.1, 0.1, 1.0]`) → used as is;
+- an **object with a `color` key** (`{"color": "red", "material": "cotton"}`) → the `color` value is resolved with the two rules above.
+
+The outfit entry itself may be any of the three shapes, so the resolver must unwrap an object before looking at its `color`. The same three-shape rule applies to `state["appearance"]["skin"]`.
 
 `build_entity_boxes(entity)` returns:
 - `character`: **exactly 7 boxes** with these names: `head`, `torso`, `hips`, `arm_l`, `arm_r`, `leg_l`, `leg_r`. The `head` box uses the skin color; the other six use the outfit color. Geometry: `head` is 0.22×0.24×0.22 centered at y=1.70; `torso` is 0.34×0.28×0.20 centered at y=1.20; `hips` is 0.32×0.16×0.20 centered at y=0.92; `arm_l`/`arm_r` are 0.10×0.45×0.10 centered at x=-0.27 / +0.27, y=1.20; `leg_l`/`leg_r` are 0.12×0.80×0.12 centered at x=-0.09 / +0.09, y=0.40. Every box starts at or above y=0 so it stands on the ground.
@@ -514,6 +564,18 @@ Tests to add:
    - Describe once, then move the node's `components["transform"]["position"]` to `[5.0, 0.0, 5.0]` and save it, then describe the same message again; assert the position is still `[5.0, 0.0, 5.0]`.
 9. `test_explicit_canonical_position_wins_over_the_grid`
    - Create an entity whose canonical state has `state["transform"]["position"] = [1.0, 0.0, 2.0]`, apply a plan touching it, and assert the node's projected position is `[1.0, 0.0, 2.0]`.
+10. `test_node_identity_carries_the_entity_kind`
+    - Describe a character, then assert the node's `components["identity"]["kind"]` is `"character"`.
+11. `test_a_manually_moved_node_keeps_its_position`
+    - Describe once, set the node's `components["transform"]["position"]` to `[5.0, 0.0, 5.0]`, save it, then describe the same message again; assert the position is still `[5.0, 0.0, 5.0]` and no second `SceneAsset` was created.
+12. `test_canonical_transform_overrides_a_manual_node_position`
+    - Describe once, move the node to `[5.0, 0.0, 5.0]`, then set the entity's canonical `state["transform"]["position"]` to `[1.0, 0.0, 2.0]` and describe again; assert the node's position is `[1.0, 0.0, 2.0]`.
+13. `test_scene_payload_delivers_the_asset_a_node_references`
+    - Create a `SceneAsset` in the Film **library** scene (not the shot scene), bind it to the entity's node through a `WorldAsset`, then call `_serialize_scene(shot.scene, include_children=True)` and assert the asset id is in the payload's `assets` list.
+14. `test_scene_payload_still_lists_the_scenes_own_assets`
+    - Create a `SceneAsset` directly on the shot scene and assert it is in the payload's `assets` list together with the node-referenced one, with no duplicates.
+15. `test_scene_payload_never_leaks_a_foreign_users_asset`
+    - Create a node on the shot scene whose asset belongs to another user; assert the asset is **not** in the payload's `assets` list and the node keeps its `asset_id`.
 
 - [ ] **Step 6: Run the DB tests to verify they fail**
 
@@ -573,6 +635,73 @@ Note: the slot index is the number of **existing** bindings of the scene at the 
 
 3. Keep everything else in `_upsert_entity_node` unchanged: `node.asset = world_asset.scene_asset if world_asset is not None else None`, `binding.world_asset = world_asset`, the `world_entity` back-fill and the binding save.
 
+4. **Preserve a manual node transform.** `_upsert_entity_node` replaces `node.components` wholesale, so a node the user moved would lose its position on the next plan. Capture the previous node transform before the replacement and carry it over when the canonical state carries no explicit transform:
+
+```python
+    previous_transform = (
+        copy.deepcopy(node.components.get("transform"))
+        if isinstance(node.components, dict) and isinstance(node.components.get("transform"), dict)
+        else None
+    )
+    components = project_entity_to_node_components(entity)
+    ...
+    if not _has_explicit_position(entity) and previous_transform:
+        components["transform"] = {
+            **components.get("transform", {}),
+            **previous_transform,
+        }
+```
+
+(`copy` is already imported in `film_planner.py`.) The canonical transform still wins when it is explicit, and a **newly created** node has no previous transform, so it takes the grid slot.
+
+- [ ] **Step 7b: Project the entity kind into the node components**
+
+In `agent_app/film_world.py`, in `project_entity_to_node_components`, add one line after `identity["world_entity_id"] = str(entity.id)`:
+
+```python
+    identity["kind"] = entity.kind
+```
+
+The client uses it to avoid drawing a placeholder box for a `sound` or `image` entity. `film_planner._validate_scene_bindings` only checks `stable_id` and `world_entity_id`, so this addition is safe. Do **not** change any other key of the projected identity.
+
+- [ ] **Step 7c: Deliver the assets a scene's nodes reference**
+
+In `agent_app/scene_views.py`, `_serialize_scene(scene, request=None, include_children=False)` currently returns only `scene.assets` (the assets whose scene FK is this scene). A Film upload or 2D→3D conversion stores its asset in the Film **library** scene, so the referenced asset never reaches the viewport (proven by `.superpowers/sdd/2026-12-06-studio-visual-representation-plan/asset_delivery_probe_report.txt`: the shot scene's payload had `assets: []` while the node pointed at a library asset).
+
+Change the `include_children` branch so the payload carries the scene's own assets **and** the assets its nodes reference, deduped by id and filtered by ownership:
+
+```python
+    if include_children:
+        nodes = list(scene.nodes.all().order_by("sort_order", "created_at"))
+        assets = {}
+        for asset in scene.assets.all().order_by("-created_at"):
+            assets[asset.id] = asset
+        for node in nodes:
+            asset = getattr(node, "asset", None)
+            if asset is None:
+                continue
+            if asset.user_id != scene.user_id:
+                continue
+            assets.setdefault(asset.id, asset)
+        data["assets"] = [
+            _serialize_asset(asset, request)
+            for asset in sorted(assets.values(), key=lambda item: item.created_at, reverse=True)
+        ]
+        data["nodes"] = [_serialize_node(n, request) for n in nodes]
+```
+
+Rules:
+- an asset whose `user_id` differs from the scene owner is **never** delivered (test 15);
+- an asset that is already one of the scene's own assets is not duplicated (test 14);
+- the ordering stays "newest first", matching the current `-created_at` ordering;
+- the `include_children=False` branch is untouched.
+
+Run the existing scene API tests after this change:
+```
+& "C:\Users\Administrator\Desktop\emog\.venv\Scripts\python.exe" manage.py test agent_app.tests_studio_scene_api agent_app.tests_scene_features -v 1
+```
+Expected: PASS. If an existing test asserted the exact asset list of a scene payload, update it to the new contract — never delete it.
+
 - [ ] **Step 8: Run the DB tests to verify they pass**
 
 Run:
@@ -620,7 +749,9 @@ git commit -m "feat(film): give world entities a procedural representation"
       // Returns a THREE.Mesh (BoxGeometry(1,1,1) + MeshStandardMaterial) for a
       // node that has no loadable glTF, or null when the node must not be drawn.
       // Returns null when: node is missing, node.visible === false,
-      // node.node_type is 'camera' or 'light', or node.components is missing.
+      // node.node_type is 'camera' or 'light',
+      // node.components.identity.kind is 'sound' or 'image',
+      // or node.components is missing.
       // Color: node.components.render.material.color when it is an array,
       //         otherwise [0x8a/255, 0x8f/255, 0x98/255, 1].
       // Scale: node.components.transform.scale when present, otherwise 0.6.
@@ -681,11 +812,12 @@ and include `${buildScenePlaceholderSrc}` in the harness body.
 ),
 ```
 
-4. Add the scenario implementation in the harness switch: it must call the real `loadAssetsForScene` with a scene that has one asset-backed node and two asset-less nodes (one visible character-ish node with a `render.material.color` array, one `visible: false` node), then report:
+4. Add the scenario implementation in the harness switch: it must call the real `loadAssetsForScene` with a scene that has one asset-backed node and three asset-less nodes (one visible character-ish node with a `render.material.color` array, one `visible: false` node, one node whose `components.identity.kind` is `"sound"`), then report:
    - `placeholder_count` — the number of entries in `state.placeholderObjectMap`
-   - `placeholder_color` — the material color of the visible placeholder
+   - `placeholder_color` — the `userData.placeholderColor` array of the visible placeholder
    - `placeholder_position` — its position array
    - `hidden_placeholder` — whether the hidden node got a placeholder
+   - `sound_placeholder` — whether the sound node got a placeholder
    - `assetless_placeholder_ids` — the node ids that got a placeholder
    - `asset_node_has_placeholder` — whether the asset-backed node got one
 
@@ -699,6 +831,7 @@ Add to `StudioFilmConsoleBehaviourTests`:
         self.assertEqual(details.get("placeholder_count"), 1)
         self.assertEqual(details.get("assetless_placeholder_ids"), ["node-visible"])
         self.assertEqual(details.get("hidden_placeholder"), False)
+        self.assertEqual(details.get("sound_placeholder"), False)
         self.assertEqual(details.get("asset_node_has_placeholder"), False)
         self.assertEqual(details.get("placeholder_color"), [0.2, 0.4, 0.9, 1.0])
         self.assertEqual(details.get("placeholder_position"), [1.5, 0.0, -2.0])
@@ -729,6 +862,9 @@ function buildScenePlaceholder(node) {
   if (nodeType === 'camera' || nodeType === 'light') return null;
   if (!node.components) return null;
   const comps = node.components;
+  const identity = comps.identity || {};
+  const entityKind = String(identity.kind || '').toLowerCase();
+  if (entityKind === 'sound' || entityKind === 'image') return null;
   const render = comps.render || {};
   const material = render.material || {};
   const raw = Array.isArray(material.color) ? material.color : null;
@@ -997,6 +1133,12 @@ Add to `agent_app/tests_film_world_api.py`:
    - POST twice with the same name → exactly one `WorldEntity`, one node, one `SceneAsset`.
 6. `test_describe_response_carries_suggestions_without_creating_entities`
    - POST describe with `"Arda bahçede duruyor"` → 200, `suggestions` contains `Arda`, and no `WorldEntity` named `Arda` exists.
+7. `test_suggestion_apply_reuses_an_existing_same_kind_entity`
+   - Create a `WorldEntity` named `Arda` of kind `character` in the project, then POST the suggestion `{"name": "Arda", "kind": "character"}`.
+   - Assert 200, still exactly **one** `WorldEntity` named `Arda` (no duplicate), and the shot's scene has a node named `Arda`.
+8. `test_suggestion_apply_rejects_an_existing_entity_of_a_different_kind`
+   - Create a `WorldEntity` named `Arda` of kind `prop`, then POST `{"name": "Arda", "kind": "character"}`.
+   - Assert 400 and that the existing entity's kind is still `prop` (no silent rebind).
 
 - [ ] **Step 8: Run the endpoint tests to verify they fail**
 
