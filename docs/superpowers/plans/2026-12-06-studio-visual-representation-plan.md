@@ -845,37 +845,61 @@ git commit -m "feat(film): give world entities a procedural representation"
 
 In `agent_app/tests_studio_scene_api.py`, inside `FILM_BEHAVIOUR_HARNESS`:
 
-1. Extend the `THREE` stub with the geometry/material/mesh classes the placeholder needs:
+1. **Extend** the `THREE` stub with the geometry/material/mesh classes the placeholder needs. The harness already declares `class StubGroup` and `const THREE = { Group: StubGroup };` — **replace that existing block** with the one below. Do **not** declare `StubGroup` or `THREE` a second time: the harness is assembled as one module (`const moduleSource = harness + scenarios;`), so a duplicate declaration is a `SyntaxError` that breaks every scenario.
 
-```js
-class StubVector3 {
-  constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
-  fromArray(arr) { if (Array.isArray(arr)) { this.x = Number(arr[0] || 0); this.y = Number(arr[1] || 0); this.z = Number(arr[2] || 0); } return this; }
-  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
-}
-class StubEuler {
-  constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
-  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
-}
-class StubObject3D {
-  constructor() {
-    this.name = '';
-    this.position = new StubVector3();
-    this.rotation = new StubEuler();
-    this.scale = new StubVector3(1, 1, 1);
-    this.children = [];
-    this.userData = {};
-  }
-  add(...nodes) { this.children.push(...nodes); }
-}
-class StubGroup extends StubObject3D {}
-class StubBoxGeometry { constructor(...args) { this.args = args; this.type = 'BoxGeometry'; } }
-class StubMaterial { constructor(params = {}) { Object.assign(this, params); this.type = 'MeshStandardMaterial'; } }
-class StubMesh extends StubObject3D {
-  constructor(geometry, material) { super(); this.geometry = geometry; this.material = material; this.type = 'Mesh'; }
-}
-const THREE = { Group: StubGroup, Object3D: StubObject3D, BoxGeometry: StubBoxGeometry, MeshStandardMaterial: StubMaterial, Mesh: StubMesh };
-```
+   The existing block to replace is:
+
+   ```js
+   class StubGroup {
+     constructor() { this.name = ''; this.children = []; }
+     add(...nodes) { this.children.push(...nodes); }
+   }
+   const THREE = { Group: StubGroup };
+   ```
+
+   Replace it with:
+
+   ```js
+   class StubVector3 {
+     constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+     fromArray(arr) { if (Array.isArray(arr)) { this.x = Number(arr[0] || 0); this.y = Number(arr[1] || 0); this.z = Number(arr[2] || 0); } return this; }
+     set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+   }
+   class StubEuler {
+     constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+     set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+   }
+   class StubObject3D {
+     constructor() {
+       this.name = '';
+       this.position = new StubVector3();
+       this.rotation = new StubEuler();
+       this.scale = new StubVector3(1, 1, 1);
+       this.children = [];
+       this.userData = {};
+     }
+     add(...nodes) { this.children.push(...nodes); }
+   }
+   class StubGroup extends StubObject3D {}
+   class StubBoxGeometry { constructor(...args) { this.args = args; this.type = 'BoxGeometry'; } }
+   class StubMaterial { constructor(params = {}) { Object.assign(this, params); this.type = 'MeshStandardMaterial'; } }
+   class StubMesh extends StubObject3D {
+     constructor(geometry, material) { super(); this.geometry = geometry; this.material = material; this.type = 'Mesh'; }
+   }
+   class StubColor {
+     constructor(r = 0, g = 0, b = 0) { this.r = r; this.g = g; this.b = b; }
+   }
+   const THREE = {
+     Group: StubGroup,
+     Object3D: StubObject3D,
+     BoxGeometry: StubBoxGeometry,
+     MeshStandardMaterial: StubMaterial,
+     Mesh: StubMesh,
+     Color: StubColor,
+   };
+   ```
+
+   The production `loadAssetsForScene` also calls `root.position.fromArray(...)` on the object the `GLTFLoader` stub returns, so the fixture the scenario installs must be a `StubObject3D` (or an object with the same `position`/`rotation`/`scale`/`userData` surface).
 
 2. Extract the new production function next to the existing extractions:
 
@@ -892,6 +916,8 @@ and include `${buildScenePlaceholderSrc}` in the harness body.
 ),
 ```
 
+The map is asserted by count in `test_every_finding_has_a_committed_behavioural_scenario` (`self.assertEqual(len(self.SCENARIOS), 14)`) — bump that number to **15** when you add the scenario.
+
 4. Add the scenario implementation in the harness switch: it must call the real `loadAssetsForScene` with a scene that has one asset-backed node and three asset-less nodes (one visible character-ish node with a `render.material.color` array, one `visible: false` node, one node whose `components.identity.kind` is `"sound"`), then report:
    - `placeholder_count` — the number of entries in `state.placeholderObjectMap`
    - `placeholder_color` — the `userData.placeholderColor` array of the visible placeholder
@@ -900,6 +926,8 @@ and include `${buildScenePlaceholderSrc}` in the harness body.
    - `sound_placeholder` — whether the sound node got a placeholder
    - `assetless_placeholder_ids` — the node ids that got a placeholder
    - `asset_node_has_placeholder` — whether the asset-backed node got one
+
+   The scenario must install a `gltfHandler` that returns `{ scene: new StubObject3D() }` for the asset-backed node's URL, so the real loader path populates `state.assetObjectMap` and the asset-backed node is correctly skipped. A scene payload without that fixture would leave the map empty and the asset-backed node would wrongly receive a placeholder.
 
 - [ ] **Step 2: Write the failing Python test**
 
@@ -970,33 +998,72 @@ function buildScenePlaceholder(node) {
 }
 ```
 
-The harness stub must also provide `THREE.Color` with a `(r, g, b)` constructor that keeps the three components.
+The harness stub must provide `THREE.Color` with a `(r, g, b)` constructor that keeps the three components (see the `StubColor` class in Step 1).
 
 3. In `loadAssetsForScene`, reset the map next to `state.assetObjectMap = {}`:
    `state.placeholderObjectMap = {};`
-   and add the placeholder loop **before** the `if (!assets.length) { ... return true; }` early return, so a scene that has no glTF asset at all still draws its placeholders:
 
-```js
-  for (const node of (sceneData.nodes || [])) {
-    const aid = node.asset_id || node.components?.mesh?.asset_id;
-    if (aid && state.assetObjectMap[aid]) continue;
-    const placeholder = buildScenePlaceholder(node);
-    if (!placeholder) continue;
-    state.placeholderObjectMap[node.id] = placeholder;
-    group.add(placeholder);
-  }
+   Then **restructure** the function so the placeholder loop runs **after** the glTF loading loop. This ordering is the point of the task: the loop skips a node whose asset actually loaded (`state.assetObjectMap[aid]`), and at that moment the map is populated. Running the loop *before* the loader would give every asset-backed node a placeholder box on top of its real model.
 
-  const assets = (sceneData.assets || []).filter(a => a.file_type === 'gltf' && a.url);
-  if (!assets.length) {
-    setStatus('Sahne yüklendi (glTF varlık yok). Bir glTF/glb yükleyin.');
-    return true;
-  }
-```
+   The current body is:
 
-(the placeholder loop therefore has to be placed **after** `state.assetObjectMap = {}` and **before** the asset filter/early return; the asset loading loop and the status block that follow stay as they are).
+   ```js
+     const assets = (sceneData.assets || []).filter(a => a.file_type === 'gltf' && a.url);
+     if (!assets.length) {
+       setStatus('Sahne yüklendi (glTF varlık yok). Bir glTF/glb yükleyin.');
+       return true;
+     }
 
-The `loaded > 0` status message must also mention the placeholders, e.g.
-`setStatus(\`Sahne yüklendi: ${loaded} glTF varlık görüntüleniyor` + (placeholderCount ? `, ${placeholderCount} geçici temsil` : '') + '.');`
+     const loader = new GLTFLoader();
+     let loaded = 0;
+     for (const asset of assets) { ... }
+     if (typeof guard === 'function' && !guard(sceneId)) return false;
+     if (loaded > 0) {
+       frameObject(group);
+       setStatus(`Sahne yüklendi: ${loaded} glTF varlık görüntüleniyor.`);
+     } else {
+       setStatus('glTF varlıkları yüklenemedi (dosya erişimi/CORS/format kontrol edin).');
+     }
+     return true;
+   ```
+
+   Change it to:
+
+   ```js
+     const assets = (sceneData.assets || []).filter(a => a.file_type === 'gltf' && a.url);
+     const loader = new GLTFLoader();
+     let loaded = 0;
+     for (const asset of assets) { ...unchanged... }
+     if (typeof guard === 'function' && !guard(sceneId)) return false;
+
+     // Every node that has no loaded glTF still gets a visible stand-in.
+     let placeholderCount = 0;
+     for (const node of (sceneData.nodes || [])) {
+       const aid = node.asset_id || node.components?.mesh?.asset_id;
+       if (aid && state.assetObjectMap[aid]) continue;
+       const placeholder = buildScenePlaceholder(node);
+       if (!placeholder) continue;
+       state.placeholderObjectMap[node.id] = placeholder;
+       group.add(placeholder);
+       placeholderCount++;
+     }
+
+     if (loaded > 0) {
+       frameObject(group);
+       setStatus(`Sahne yüklendi: ${loaded} glTF varlık görüntüleniyor` + (placeholderCount ? `, ${placeholderCount} geçici temsil` : '') + '.');
+     } else if (assets.length) {
+       setStatus('glTF varlıkları yüklenemedi (dosya erişimi/CORS/format kontrol edin).');
+     } else {
+       setStatus('Sahne yüklendi (glTF varlık yok). Bir glTF/glb yükleyin.');
+     }
+     return true;
+   ```
+
+   Notes:
+   - the old `if (!assets.length) { ...; return true; }` **early return is removed** — otherwise a scene with no glTF asset would never draw its placeholders. Its status text moves into the final `else` branch, so the message the user sees for an asset-less scene is unchanged.
+   - the asset-loading loop and the `guard` checks stay exactly as they are, including the stale-loader guard before the placeholder loop.
+   - `frameObject(group)` still runs only when at least one glTF loaded, so a placeholder-only scene is not auto-framed. Leave that as is.
+   - `state.placeholderObjectMap` is keyed by **node id**, while `state.assetObjectMap` is keyed by **asset id**.
 
 4. In `applyNodeTransformToViewer`, resolve the object through both maps:
 
@@ -1028,7 +1095,7 @@ Run:
 ```
 & "C:\Users\Administrator\Desktop\emog\.venv\Scripts\python.exe" manage.py test agent_app.tests_studio_scene_api -v 2
 ```
-Expected: PASS — the new test OK and all 13 existing Film console scenarios still OK.
+Expected: PASS — the new test OK and all 14 existing Film console scenarios still OK.
 
 - [ ] **Step 6: Run the Studio regression suites and the JS syntax check**
 
@@ -1096,12 +1163,15 @@ Add to `agent_app/tests_film_planner.py`:
    - `validate_plan({**empty_plan(), "surprise": []})` still raises `ValueError` (the schema stays closed).
 2. `test_fallback_suggests_a_candidate_name_without_creating_an_entity`:
    - `build_fallback_plan("Arda bahçede duruyor", snapshot, shot)` returns a plan whose `entities` list is **empty** and whose `suggestions` list contains `{"name": "Arda", "kind": "character", ...}`.
+   - The snapshot used here must not contain an entity named `Arda` — otherwise `_fallback_name` treats the word as an edit of a known entity and creates one.
 3. `test_fallback_does_not_suggest_stopwords_colors_or_existing_entities`:
    - For the message `"The Bright ışık Kırmızı tişört Arda"` with a snapshot that already contains an entity named `Arda`, the suggestions contain no `The`, `Bright`, `Kırmızı` or `Arda`.
 4. `test_fallback_suggestions_are_capped_at_three`:
    - A message with five capitalized names yields at most three suggestions, in first-mention order.
 5. `test_fallback_suggestions_are_empty_for_a_message_without_candidates`:
    - `"telefonu açık"` yields no suggestions.
+6. `test_a_configured_planner_also_gets_advisory_suggestions`:
+   - Call `build_plan_or_fallback(message="Arda bahçede duruyor", snapshot=<empty>, shot=shot, user=user)` with `settings.FILM_PLANNER` set to a callable that returns a valid plan **without** a `suggestions` key; assert the returned plan carries the `Arda` suggestion.
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
@@ -1186,7 +1256,21 @@ def build_fallback_suggestions(message, snapshot):
 - [ ] **Step 5: Return the suggestions from the fallback and from `apply_plan`**
 
 1. In `build_fallback_plan`, add `"suggestions": build_fallback_suggestions(message, snapshot)` to the dict passed to `validate_plan`.
-2. In `apply_plan`, add `"suggestions": copy.deepcopy(clean.get("suggestions") or [])` to the returned result dict. `apply_plan` must **not** write anything for a suggestion.
+2. In `build_plan_or_fallback`, attach the same advisory suggestions when a **configured** planner is used, so the composer shows them no matter which planner produced the plan. A planner that already returned its own `suggestions` keeps them:
+
+   ```python
+       plan = build_fallback_plan(message, snapshot, shot)
+       ...
+       plan = validate_plan(plan)
+       if not plan.get("suggestions"):
+           suggestions = build_fallback_suggestions(message, snapshot)
+           if suggestions:
+               plan = validate_plan({**plan, "suggestions": suggestions})
+       return plan
+   ```
+
+   The suggestions stay **advisory**: they are returned to the caller and never written into the canonical world.
+3. In `apply_plan`, add `"suggestions": copy.deepcopy(clean.get("suggestions") or [])` to the returned result dict. `apply_plan` must **not** write anything for a suggestion.
 
 - [ ] **Step 6: Run the planner tests to verify they pass**
 
