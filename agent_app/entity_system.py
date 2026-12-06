@@ -253,12 +253,61 @@ def _box_mesh_data(cx, cy, cz, sx, sy, sz):
     return positions, normals
 
 
+def _normalize_gltf_color(color):
+    """Return an RGBA color in the 0..1 range accepted by glTF.
+
+    A color whose components all sit in 0..1 is used as is. A color whose
+    components all sit in 0..255 and where at least one is above 1 is a byte
+    color and is divided by 255. Anything else (a negative component, a value
+    above 255, a non-numeric component) is garbage and is clamped component
+    by component instead of being rescaled.
+    """
+    values = []
+    for value in list(color or [])[:4]:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = 0.0
+        values.append(number)
+    while len(values) < 3:
+        values.append(0.0)
+    if len(values) == 3:
+        values.append(1.0)
+    if all(0.0 <= value <= 1.0 for value in values):
+        return [min(1.0, max(0.0, value)) for value in values]
+    if all(0.0 <= value <= 255.0 for value in values) and any(value > 1.0 for value in values):
+        return [min(1.0, max(0.0, value / 255.0)) for value in values]
+    return [min(1.0, max(0.0, value)) for value in values]
+
+
 def _make_gltf(primitive_boxes, name="Model", skeleton=None, rigged=False, scale_y=1.0):
     if not primitive_boxes:
         primitive_boxes = [{"center": [0, 0.5, 0], "size": [1, 1, 1], "name": "box"}]
 
     bin_chunks = bytearray()
     buffer_views, accessors, meshes = [], [], []
+    materials = []
+    material_index_by_color = {}
+
+    def material_index_for(color):
+        normalized = _normalize_gltf_color(color or [0.8, 0.8, 0.85, 1.0])
+        key = tuple(round(value, 6) for value in normalized)
+        existing = material_index_by_color.get(key)
+        if existing is not None:
+            return existing
+        index = len(materials)
+        materials.append(
+            {
+                "name": "material_%d" % index,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": normalized,
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.85,
+                },
+            }
+        )
+        material_index_by_color[key] = index
+        return index
 
     def add_mesh_for_box(box, center_local):
         c = center_local
@@ -286,7 +335,18 @@ def _make_gltf(primitive_boxes, name="Model", skeleton=None, rigged=False, scale
         accessors.append({"bufferView": bv_nor, "componentType": 5126, "count": vcount, "type": "VEC3"})
 
         mesh_idx = len(meshes)
-        meshes.append({"name": box.get("name", f"mesh_{mesh_idx}"), "primitives": [{"attributes": {"POSITION": acc_pos, "NORMAL": acc_nor}, "mode": 4}]})
+        meshes.append(
+            {
+                "name": box.get("name", "mesh_%d" % mesh_idx),
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": acc_pos, "NORMAL": acc_nor},
+                        "material": material_index_for(box.get("color")),
+                        "mode": 4,
+                    }
+                ],
+            }
+        )
         return mesh_idx
 
     # Rigid bone hierarchy mode for humanoid procedural models:
@@ -389,10 +449,20 @@ def _make_gltf(primitive_boxes, name="Model", skeleton=None, rigged=False, scale
         "scenes": [{"name": name, "nodes": scene_nodes}],
         "nodes": nodes,
         "meshes": meshes,
+        "materials": materials,
         "accessors": accessors,
         "bufferViews": buffer_views,
         "buffers": [{"byteLength": len(bin_chunks), "uri": uri}],
     }
+
+
+def build_boxes_gltf(boxes, name="Model"):
+    """Build a glTF 2.0 dict from explicit box primitives.
+
+    Each box is ``{"center": [x,y,z], "size": [sx,sy,sz], "color": [r,g,b,a],
+    "name": str}``; ``color`` and ``name`` are optional.
+    """
+    return _make_gltf(list(boxes or []), name=name or "Model")
 
 
 def humanoid_boxes_from_skeleton(skeleton, params=None):
