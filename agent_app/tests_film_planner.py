@@ -392,6 +392,41 @@ class FilmPlannerValidationTests(SimpleTestCase):
         self.assertEqual(first, expected)
         self.assertEqual(second, expected)
 
+    def test_fallback_negation_does_not_cross_clause_boundaries(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        for message in (
+            "Arda telefonu açık, mesaj yok",
+            "Arda telefonu açık ve mesaj yok",
+        ):
+            with self.subTest(message=message):
+                plan = build_fallback_plan(message, self._snapshot_with("Arda"), None)
+                self.assertEqual(len(plan["entities"]), 1)
+                self.assertEqual(
+                    plan["entities"][0]["state_patch"],
+                    {"props": {"phone_01": {"state": "on"}}},
+                )
+
+        plan = build_fallback_plan(
+            "telefonu yok, Arda kırmızı tişört giyiyor",
+            self._snapshot_with("Arda"),
+            None,
+        )
+        self.assertEqual(len(plan["entities"]), 1)
+        self.assertEqual(
+            plan["entities"][0]["state_patch"],
+            {"appearance": {"outfit": {"tshirt": "red"}}},
+        )
+
+    def test_fallback_hayir_negates_a_phone_edit(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        plan = build_fallback_plan(
+            "Arda telefonu açık hayır", self._snapshot_with("Arda"), None
+        )
+
+        self.assertEqual(plan["entities"], [])
+
     def test_fallback_phone_text_does_not_mistake_neredesin_for_red(self):
         from agent_app.film_planner import build_fallback_plan
 

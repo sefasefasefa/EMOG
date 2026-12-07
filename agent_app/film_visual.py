@@ -120,6 +120,8 @@ def build_entity_boxes(entity):
         return []
     outfit, skin = resolve_entity_colors(entity)
     if entity.kind == "character":
+        # Default procedural mannequin dimensions: deliberately fixed, and
+        # replaced by the user's real asset when one is bound to the entity.
         specifications = (
             ("head", [0.0, 1.70, 0.0], [0.22, 0.24, 0.22], skin),
             ("torso", [0.0, 1.20, 0.0], [0.34, 0.28, 0.20], outfit),
@@ -158,13 +160,14 @@ def build_entity_gltf(entity):
     return entity_system.build_boxes_gltf(boxes, name=entity.canonical_name)
 
 
-def ensure_entity_representation(entity, scene, project, user):
+def ensure_entity_representation(entity, scene, project, user, notes=None):
     """Return the stand-in WorldAsset for the entity, or None.
 
     Returns the entity's existing generated stand-in when it already has
     one, otherwise creates the SceneAsset + WorldAsset pair. Returns None
     when the entity already has a primary asset, has no visual form, or
-    the representation cannot be written. Never raises for a write failure.
+    the representation cannot be written. Never raises for a write failure;
+    a supplied notes list makes that failure visible to the caller.
     """
     state = entity.state if isinstance(entity.state, dict) else {}
     model = state.get("model")
@@ -216,4 +219,9 @@ def ensure_entity_representation(entity, scene, project, user):
             getattr(entity, "canonical_name", "Film entity"),
             exc_info=True,
         )
+        if notes is not None:
+            notes.append(
+                f"{entity.canonical_name} için görsel temsil yazılamadı; "
+                "planın kalanı uygulandı."
+            )
         return None

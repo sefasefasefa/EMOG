@@ -788,7 +788,11 @@ _COLOR_TARGETS = (
 _PHONE_TOKENS = ("telefon", "phone")
 _MESSAGE_TOKENS = ("mesaj", "message")
 _NEGATION_RE = re.compile(
-    r"(?<!\w)(yok|yoktur|değil|deyil|olmıyor|olmuyor|not|never|no)(?!\w)",
+    r"(?<!\w)(yok|yoktur|değil|deyil|olmıyor|olmuyor|hayır|not|never|no)(?!\w)",
+    re.IGNORECASE,
+)
+_CLAUSE_BOUNDARY_RE = re.compile(
+    r"[,;]|(?<!\w)(?:ve|veya|and|or|but|ama|fakat|ancak|ya\s+da)(?!\w)",
     re.IGNORECASE,
 )
 _PHONE_OPEN_RE = re.compile(
@@ -826,9 +830,16 @@ def _find_token(text, tokens):
 
 
 def _is_negated(text, start, end, window=16):
-    """True when a negation appears right before or after a matched phrase."""
-    before = text[max(0, start - window):start]
-    after = text[end:end + window]
+    """True when a same-clause negation appears near a matched phrase."""
+    previous_boundary = None
+    for boundary in _CLAUSE_BOUNDARY_RE.finditer(text, 0, start):
+        previous_boundary = boundary
+    clause_start = previous_boundary.end() if previous_boundary else 0
+    next_boundary = _CLAUSE_BOUNDARY_RE.search(text, end)
+    clause_end = next_boundary.start() if next_boundary else len(text)
+
+    before = text[max(clause_start, start - window):start]
+    after = text[end:min(clause_end, end + window)]
     return bool(_NEGATION_RE.search(before) or _NEGATION_RE.search(after))
 
 
@@ -1238,7 +1249,7 @@ def _grid_slot(scene):
     ]
 
 
-def _upsert_entity_node(scene, entity, *, project, user):
+def _upsert_entity_node(scene, entity, *, project, user, notes=None):
     model = entity.state.get("model", {})
     world_asset = _asset_from_reference(
         model.get("primary_asset_id"), project=project, entity=entity, user=user
@@ -1267,7 +1278,7 @@ def _upsert_entity_node(scene, entity, *, project, user):
         # stand-in so the viewport can draw it, and record the stand-in as a
         # real asset pair. The canonical primary asset stays untouched.
         world_asset = film_visual.ensure_entity_representation(
-            entity, scene, project=project, user=user
+            entity, scene, project=project, user=user, notes=notes
         )
 
     if world_asset is not None and world_asset.world_entity_id is None:
@@ -1543,6 +1554,7 @@ def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
         scene.settings = settings_data
         scene.save()
 
+        notes = copy.deepcopy(clean["notes"])
         updated_entity_ids = []
         for spec in clean["entities"]:
             locks = list(spec.get("locked_fields", []))
@@ -1577,7 +1589,7 @@ def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
                 actor_user=user,
             )
             entity.refresh_from_db()
-            _upsert_entity_node(scene, entity, project=project, user=user)
+            _upsert_entity_node(scene, entity, project=project, user=user, notes=notes)
             entity_id = str(entity.id)
             if entity_id not in updated_entity_ids:
                 updated_entity_ids.append(entity_id)
@@ -1619,7 +1631,7 @@ def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
             "camera": copy.deepcopy(scene.settings.get("camera", _DEFAULT_CAMERA)),
             "continuity": continuity,
             "updated_entity_ids": updated_entity_ids,
-            "notes": copy.deepcopy(clean["notes"]),
+            "notes": notes,
             "suggestions": copy.deepcopy(clean.get("suggestions") or []),
         }
 

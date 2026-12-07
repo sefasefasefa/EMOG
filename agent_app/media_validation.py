@@ -489,7 +489,8 @@ def validate_uploaded_media(upload: UploadedFile, *, allowed_exts: set[str], kin
     if kind == "scene":
         if ext in IMAGE_EXTS:
             fmt = sniff_image_format(upload)
-            if not fmt:
+            expected = IMAGE_EXTS.get(ext)
+            if not fmt or (expected and fmt != expected):
                 raise InvalidMediaError("File content is not a valid image")
             return fmt
         if ext in GLTF_EXTS:

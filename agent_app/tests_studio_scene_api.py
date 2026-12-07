@@ -876,6 +876,76 @@ const scenarios = {
     return { describe_url: describeCall.url, active_shot: filmState.shot.id, scene_id: state.currentScene.id, timeline_marker: state.timeline.marker };
   },
 
+  async finding1_suggestion_response_is_bound_to_captured_shot() {
+    const shotA = { id: 'shot-a', order: 1, title: 'Shot A', scene_id: 'scene-a', prompt: '' };
+    const shotB = {
+      id: 'shot-b', order: 2, title: 'Shot B', scene_id: 'scene-b', prompt: '',
+      continuity_snapshot: { marker: 'continuity-b', entities: [], recent_shots: [] },
+    };
+    filmState.active = true;
+    filmState.project = { id: 'project-1', title: 'Film One' };
+    filmState.shots = [shotA, shotB];
+    filmState.shot = shotA;
+    state.filmProjectId = 'project-1';
+    state.filmShotId = 'shot-a';
+    const pending = deferred();
+    apiHandler = (url) => {
+      if (url === '/api/scenes/scene-b/') return { scene: { id: 'scene-b', name: 'Scene B', nodes: [], assets: [] } };
+      if (url === '/api/scenes/scene-b/timeline/') return { timeline: { fps: 30, duration: 6, marker: 'timeline-b', tracks: [], keyframes: [] } };
+      if (url === '/api/film/shots/shot-a/suggestions/apply/') return pending.promise;
+      throw new Error('unexpected api call: ' + url);
+    };
+    filmRenderSuggestions([{
+      name: 'Arda', kind: 'character', label: 'Arda karakterini sahneye ekle',
+    }]);
+    const button = filmEl('film-suggestions').children.find(child => child.dataset.name === 'Arda');
+    assert(button, 'the suggestion must render an Arda approval button');
+    button.dispatch('click', { preventDefault() {} });
+    await tick();
+    const applyCall = apiCalls.find(call => call.url.endsWith('/suggestions/apply/'));
+    assert(applyCall, 'the approval button must issue a suggestion apply request');
+    assert(applyCall.url === '/api/film/shots/shot-a/suggestions/apply/', 'the apply request must use the captured shot id, got ' + applyCall.url);
+    const selection = selectFilmShot('shot-b');
+    await tick();
+    pending.resolve({
+      ok: true,
+      shot: shotA,
+      scene: {
+        id: 'scene-a', name: 'Scene A', assets: [],
+        nodes: [{ id: 'node-arda', name: 'Arda', visible: true, components: { identity: { kind: 'character' }, transform: {} } }],
+      },
+      timeline: { fps: 30, duration: 4, marker: 'timeline-a', tracks: [], keyframes: [] },
+      camera: { position: [3, 2, 4], target: [0, 1, 0], fov: 50 },
+      continuity: { entities: [], recent_shots: [] },
+      updated_entity_ids: ['entity-arda'],
+      notes: ['stale suggestion note'],
+      suggestions: [],
+    });
+    await selection;
+    for (let index = 0; index < 10 && filmState.suggestionPending; index++) await tick();
+    assert(!filmState.suggestionPending, 'the stale suggestion apply path must finish');
+    assert(filmState.shot && filmState.shot.id === 'shot-b', 'a late suggestion response must not replace the active shot');
+    assert(state.selectedId === 'scene-b', 'shot B scene selection must survive a late suggestion response');
+    assert(state.currentScene?.id === 'scene-b', 'a late suggestion response must not replace shot B scene');
+    assert(state.timeline?.marker === 'timeline-b', 'a late suggestion response must not replace shot B timeline');
+    assert(state.timelineSceneId === 'scene-b', 'a late suggestion response must not change the timeline scene identity');
+    assert(!state.scenes.some(scene => scene.id === 'scene-a'), 'a stale suggestion scene must not enter the shared scene list');
+    assert(filmState.continuity?.marker === 'continuity-b', 'a late suggestion response must not change shot B continuity');
+    assert(!text('film-status').includes('Arda sahneye eklendi'), 'a late suggestion response must not report success');
+    const entityRequests = apiCalls.filter(call => call.url.includes('/entities/')).length;
+    assert(entityRequests === 0, 'a late suggestion response must not refresh entities for the new shot');
+    return {
+      apply_url: applyCall.url,
+      apply_body: applyCall.body,
+      active_shot: filmState.shot.id,
+      scene_id: state.currentScene.id,
+      timeline_marker: state.timeline.marker,
+      timeline_scene_id: state.timelineSceneId,
+      continuity_marker: filmState.continuity.marker,
+      entity_requests: entityRequests,
+    };
+  },
+
   async finding1_upload_response_is_bound_to_captured_project() {
     filmState.active = true;
     filmState.projects = [{ id: 'project-1', title: 'One' }, { id: 'project-2', title: 'Two' }];
@@ -2021,6 +2091,9 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
         "finding1_composer_response_is_bound_to_captured_shot": (
             "test_finding1_composer_response_is_bound_to_captured_shot"
         ),
+        "finding1_suggestion_response_is_bound_to_captured_shot": (
+            "test_finding1_suggestion_response_is_bound_to_captured_shot"
+        ),
         "finding1_upload_response_is_bound_to_captured_project": (
             "test_finding1_upload_response_is_bound_to_captured_project"
         ),
@@ -2109,6 +2182,21 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
         self.assertEqual(details.get("active_shot"), "shot-b")
         self.assertEqual(details.get("scene_id"), "scene-b")
         self.assertEqual(details.get("timeline_marker"), "timeline-b")
+
+    def test_finding1_suggestion_response_is_bound_to_captured_shot(self):
+        details = self._run_scenario("finding1_suggestion_response_is_bound_to_captured_shot")
+        self.assertEqual(
+            details.get("apply_url"),
+            "/api/film/shots/shot-a/suggestions/apply/",
+        )
+        body = json.loads(details.get("apply_body") or "{}")
+        self.assertEqual(body, {"name": "Arda", "kind": "character"})
+        self.assertEqual(details.get("active_shot"), "shot-b")
+        self.assertEqual(details.get("scene_id"), "scene-b")
+        self.assertEqual(details.get("timeline_marker"), "timeline-b")
+        self.assertEqual(details.get("timeline_scene_id"), "scene-b")
+        self.assertEqual(details.get("continuity_marker"), "continuity-b")
+        self.assertEqual(details.get("entity_requests"), 0)
 
     def test_finding1_upload_response_is_bound_to_captured_project(self):
         details = self._run_scenario("finding1_upload_response_is_bound_to_captured_project")
@@ -2250,7 +2338,7 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
 
     def test_every_finding_has_a_committed_behavioural_scenario(self):
         """Each Important finding owns at least one committed scenario."""
-        self.assertEqual(len(self.SCENARIOS), 17)
+        self.assertEqual(len(self.SCENARIOS), 18)
         for scenario, test_name in self.SCENARIOS.items():
             with self.subTest(scenario=scenario):
                 self.assertTrue(hasattr(self, test_name), test_name)

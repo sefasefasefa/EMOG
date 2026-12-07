@@ -1106,6 +1106,35 @@ class FilmDescribeEditApiTests(TransactionTestCase):
         revision = self.entity.revisions.get(shot=self.shot)
         self.assertEqual(revision.source, "prompt")
 
+    def test_representation_write_failure_is_visible_without_failing_the_plan(self):
+        message = "Karakter Elif kırmızı tişört giyiyor"
+
+        with mock.patch(
+            "agent_app.film_visual.entity_system.write_gltf_asset",
+            side_effect=OSError("disk full"),
+        ), self.assertLogs("agent_app.film_visual", level="WARNING") as logs:
+            response = self._post("describe", {"message": message})
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            response.json()["notes"],
+            ["Elif için görsel temsil yazılamadı; planın kalanı uygulandı."],
+        )
+        self.assertTrue(
+            any("Could not create a visual representation for Elif" in line for line in logs.output)
+        )
+        entity = WorldEntity.objects.get(project=self.project, canonical_name="Elif")
+        self.assertIsNone(entity.state.get("model", {}).get("primary_asset_id"))
+        binding = SceneBinding.objects.get(scene=self.scene, world_entity=entity)
+        self.assertIsNone(binding.node.asset_id)
+        self.shot.refresh_from_db()
+        self.assertEqual(self.shot.prompt, message)
+        self.assertEqual(self.shot.status, "ready")
+        self.assertIn(
+            str(entity.id),
+            [item["id"] for item in self.shot.continuity_snapshot["entities"]],
+        )
+
     def test_edit_reuses_entity_and_records_distinct_source_label(self):
         describe = self._post(
             "describe", {"message": "Arda kırmızı tişört giyiyor"}
@@ -1149,6 +1178,17 @@ class FilmDescribeEditApiTests(TransactionTestCase):
         self.assertEqual(
             binding.node.components["identity"]["stable_id"], str(self.entity.id)
         )
+
+    def test_edit_creates_a_new_entity_with_edit_revision_provenance(self):
+        response = self._post(
+            "edit", {"message": "Karakter Elif kırmızı tişört giyiyor"}
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        entity = WorldEntity.objects.get(project=self.project, canonical_name="Elif")
+        self.assertEqual(entity.created_from.get("source"), "edit")
+        revision = entity.revisions.get(shot=self.shot)
+        self.assertEqual(revision.source, "edit")
 
     def test_invalid_free_form_and_failed_planners_never_mutate(self):
         baseline = self._mutation_state()
@@ -1831,6 +1871,14 @@ class FilmAssetApiTests(TransactionTestCase):
         return buffer.getvalue()
 
     @staticmethod
+    def _jpeg_bytes():
+        from PIL import Image
+
+        buffer = BytesIO()
+        Image.new("RGB", (2, 2), (12, 34, 56)).save(buffer, format="JPEG")
+        return buffer.getvalue()
+
+    @staticmethod
     def _valid_glb_bytes():
         import struct
 
@@ -2003,12 +2051,23 @@ class FilmAssetApiTests(TransactionTestCase):
         project = self._project()
 
         cases = (
-            ("bad.png", b"not a png", "image/png"),
-            ("evil.py", b"print(1)", "text/x-python"),
-            ("bad.glb", b"not glb", "model/gltf-binary"),
-            ("buffer.bin", b"\x00" * 32, "application/octet-stream"),
+            ("bad.png", b"not a png", "image/png", "invalid_file_content"),
+            (
+                "mismatch.png",
+                self._jpeg_bytes(),
+                "image/png",
+                "invalid_file_content",
+            ),
+            ("evil.py", b"print(1)", "text/x-python", "unsupported_file_type"),
+            ("bad.glb", b"not glb", "model/gltf-binary", "invalid_file_content"),
+            (
+                "buffer.bin",
+                b"\x00" * 32,
+                "application/octet-stream",
+                "unsupported_file_type",
+            ),
         )
-        for filename, content, content_type in cases:
+        for filename, content, content_type, error_code in cases:
             with self.subTest(filename=filename):
                 resp = self.client.post(
                     f"/api/film/projects/{project.id}/assets/",
@@ -2020,6 +2079,7 @@ class FilmAssetApiTests(TransactionTestCase):
                 )
                 self.assertEqual(resp.status_code, 400, resp.content)
                 self.assertFalse(resp.json().get("ok"))
+                self.assertEqual(resp.json().get("code"), error_code)
 
         self.assertEqual(SceneAsset.objects.count(), 0)
         self.assertEqual(WorldAsset.objects.count(), 0)
