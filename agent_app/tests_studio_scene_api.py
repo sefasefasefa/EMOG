@@ -1430,6 +1430,51 @@ const scenarios = {
     };
   },
 
+  async finding8_zero_asset_scene_draws_only_visual_placeholders() {
+    const scene = {
+      id: 'scene-zero-assets',
+      name: 'Zero Asset Scene',
+      assets: [],
+      nodes: [
+        {
+          id: 'node-normal', name: 'Asset-less Character', visible: true,
+          components: { identity: { kind: 'character' }, transform: { position: [1, 2, 3] } },
+        },
+        {
+          id: 'node-camera', name: 'Camera', node_type: 'camera', visible: true,
+          components: { identity: { kind: 'camera' }, transform: {} },
+        },
+        {
+          id: 'node-light', name: 'Light', node_type: 'light', visible: true,
+          components: { identity: { kind: 'light' }, transform: {} },
+        },
+        {
+          id: 'node-sound', name: 'Sound', visible: true,
+          components: { identity: { kind: 'sound' }, transform: {} },
+        },
+        {
+          id: 'node-image', name: 'Image', visible: true,
+          components: { identity: { kind: 'image' }, transform: {} },
+        },
+        { id: 'node-missing-components', name: 'Missing Components', visible: true },
+      ],
+    };
+    const loaded = await loadAssetsForScene(scene);
+    assert(loaded === true, 'the real zero-asset scene load must complete');
+    const placeholder = state.placeholderObjectMap['node-normal'];
+    return {
+      placeholder_count: Object.keys(state.placeholderObjectMap).length,
+      placeholder_ids: Object.keys(state.placeholderObjectMap),
+      root_placeholder_count: currentRoot.children.filter(child => child.userData?.placeholder).length,
+      camera_placeholder: Boolean(state.placeholderObjectMap['node-camera']),
+      light_placeholder: Boolean(state.placeholderObjectMap['node-light']),
+      sound_placeholder: Boolean(state.placeholderObjectMap['node-sound']),
+      image_placeholder: Boolean(state.placeholderObjectMap['node-image']),
+      missing_components_placeholder: Boolean(state.placeholderObjectMap['node-missing-components']),
+      default_scale: placeholder ? [placeholder.scale.x, placeholder.scale.y, placeholder.scale.z] : null,
+    };
+  },
+
   async finding6_background_film_load_preserves_the_3d_viewer() {
     filmState.active = true;
     filmState.projects = [{ id: 'project-empty', title: 'Empty Film' }];
@@ -1941,6 +1986,9 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
         "finding8_assetless_nodes_get_a_placeholder_mesh": (
             "test_finding8_assetless_nodes_get_a_placeholder_mesh"
         ),
+        "finding8_zero_asset_scene_draws_only_visual_placeholders": (
+            "test_finding8_zero_asset_scene_draws_only_visual_placeholders"
+        ),
     }
 
     def _run_scenario(self, scenario: str) -> dict:
@@ -2087,9 +2135,27 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
         self.assertEqual(details.get("placeholder_color"), [0.2, 0.4, 0.9, 1.0])
         self.assertEqual(details.get("placeholder_position"), [1.5, 0.0, -2.0])
 
+    def test_finding8_zero_asset_scene_draws_only_visual_placeholders(self):
+        details = self._run_scenario(
+            "finding8_zero_asset_scene_draws_only_visual_placeholders"
+        )
+        self.assertEqual(details.get("placeholder_count"), 1)
+        self.assertEqual(details.get("placeholder_ids"), ["node-normal"])
+        self.assertEqual(details.get("root_placeholder_count"), 1)
+        for field in (
+            "camera_placeholder",
+            "light_placeholder",
+            "sound_placeholder",
+            "image_placeholder",
+            "missing_components_placeholder",
+        ):
+            with self.subTest(exclusion=field):
+                self.assertEqual(details.get(field), False)
+        self.assertEqual(details.get("default_scale"), [0.6, 0.6, 0.6])
+
     def test_every_finding_has_a_committed_behavioural_scenario(self):
         """Each Important finding owns at least one committed scenario."""
-        self.assertEqual(len(self.SCENARIOS), 15)
+        self.assertEqual(len(self.SCENARIOS), 16)
         for scenario, test_name in self.SCENARIOS.items():
             with self.subTest(scenario=scenario):
                 self.assertTrue(hasattr(self, test_name), test_name)
