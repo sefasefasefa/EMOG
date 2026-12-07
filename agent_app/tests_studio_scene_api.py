@@ -623,6 +623,7 @@ const filmStateSrc = extractConstObject(raw, 'filmState');
 const selectSceneSrc = extractFunction(raw, 'async function selectScene(');
 const loadTimelineSrc = extractFunction(raw, 'async function loadTimeline(');
 const loadAssetsForSceneSrc = extractFunction(raw, 'async function loadAssetsForScene(');
+const buildScenePlaceholderSrc = extractFunction(raw, 'function buildScenePlaceholder(');
 const filmMarkerIndex = raw.indexOf('// ===== Film world');
 if (filmMarkerIndex < 0) throw new Error('missing Film script block');
 const filmStart = raw.indexOf('\n', filmMarkerIndex) + 1;
@@ -636,6 +637,7 @@ ${filmStateSrc}
 ${selectSceneSrc}
 ${loadTimelineSrc}
 ${loadAssetsForSceneSrc}
+${buildScenePlaceholderSrc}
 
 class StubClassList {
   constructor() { this.names = new Set(); }
@@ -747,11 +749,43 @@ function renderTimelineUI() { filmRenderTimelineUI(); }
 async function previewTimelineAt() {}
 // Only the rendering dependencies are stubbed.  The scene/timeline functions
 // above are the production implementations extracted from the template.
-class StubGroup {
-  constructor() { this.name = ''; this.children = []; }
+class StubVector3 {
+  constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+  fromArray(arr) { if (Array.isArray(arr)) { this.x = Number(arr[0] || 0); this.y = Number(arr[1] || 0); this.z = Number(arr[2] || 0); } return this; }
+  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+}
+class StubEuler {
+  constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+}
+class StubObject3D {
+  constructor() {
+    this.name = '';
+    this.position = new StubVector3();
+    this.rotation = new StubEuler();
+    this.scale = new StubVector3(1, 1, 1);
+    this.children = [];
+    this.userData = {};
+  }
   add(...nodes) { this.children.push(...nodes); }
 }
-const THREE = { Group: StubGroup };
+class StubGroup extends StubObject3D {}
+class StubBoxGeometry { constructor(...args) { this.args = args; this.type = 'BoxGeometry'; } }
+class StubMaterial { constructor(params = {}) { Object.assign(this, params); this.type = 'MeshStandardMaterial'; } }
+class StubMesh extends StubObject3D {
+  constructor(geometry, material) { super(); this.geometry = geometry; this.material = material; this.type = 'Mesh'; }
+}
+class StubColor {
+  constructor(r = 0, g = 0, b = 0) { this.r = r; this.g = g; this.b = b; }
+}
+const THREE = {
+  Group: StubGroup,
+  Object3D: StubObject3D,
+  BoxGeometry: StubBoxGeometry,
+  MeshStandardMaterial: StubMaterial,
+  Mesh: StubMesh,
+  Color: StubColor,
+};
 const scene3d = { children: [], add(...nodes) { this.children.push(...nodes); } };
 let gltfHandler = null;
 class GLTFLoader {
@@ -1350,6 +1384,52 @@ const scenarios = {
     return { asset_ids: Object.keys(state.assetObjectMap), root_children: currentRoot.children.length };
   },
 
+  async finding8_assetless_nodes_get_a_placeholder_mesh() {
+    const scene = {
+      id: 'scene-placeholders',
+      name: 'Placeholder Scene',
+      assets: [{ id: 'asset-character', name: 'Character.glb', file_type: 'gltf', url: '/character.glb' }],
+      nodes: [
+        {
+          id: 'node-asset', name: 'Loaded Character', asset_id: 'asset-character', visible: true,
+          components: { identity: { kind: 'character' }, transform: { position: [4, 0, 0] } },
+        },
+        {
+          id: 'node-visible', name: 'Visible Character', visible: true,
+          components: {
+            identity: { kind: 'character' },
+            transform: { position: [1.5, 0, -2], rotation: [0, 0, 0], scale: [1, 1, 1] },
+            render: { material: { color: [0.2, 0.4, 0.9, 1.0] } },
+          },
+        },
+        {
+          id: 'node-hidden', name: 'Hidden Character', visible: false,
+          components: { identity: { kind: 'character' }, transform: { position: [0, 0, 0] } },
+        },
+        {
+          id: 'node-sound', name: 'Ambient Sound', visible: true,
+          components: { identity: { kind: 'sound' }, transform: { position: [0, 1, 0] } },
+        },
+      ],
+    };
+    gltfHandler = (url) => {
+      assert(url === '/character.glb', 'the real loader must receive the asset-backed node URL');
+      return { scene: new StubObject3D() };
+    };
+    const loaded = await loadAssetsForScene(scene);
+    assert(loaded === true, 'the real scene asset loader must complete');
+    const placeholder = state.placeholderObjectMap['node-visible'];
+    return {
+      placeholder_count: Object.keys(state.placeholderObjectMap).length,
+      placeholder_color: placeholder?.userData.placeholderColor || null,
+      placeholder_position: placeholder ? [placeholder.position.x, placeholder.position.y, placeholder.position.z] : null,
+      hidden_placeholder: Boolean(state.placeholderObjectMap['node-hidden']),
+      sound_placeholder: Boolean(state.placeholderObjectMap['node-sound']),
+      assetless_placeholder_ids: Object.keys(state.placeholderObjectMap),
+      asset_node_has_placeholder: Boolean(state.placeholderObjectMap['node-asset']),
+    };
+  },
+
   async finding6_background_film_load_preserves_the_3d_viewer() {
     filmState.active = true;
     filmState.projects = [{ id: 'project-empty', title: 'Empty Film' }];
@@ -1779,6 +1859,21 @@ class StudioFilmConsoleRound3GuardTests(SimpleTestCase):
                 self.assertIn(scenario, FILM_BEHAVIOUR_HARNESS)
 
 
+class StudioFilmConsoleRound4GuardTests(SimpleTestCase):
+    """Node-independent guard for asset-less viewer placeholders."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.source = STUDIO_TEMPLATE.read_text(encoding="utf-8")
+
+    def test_assetless_nodes_get_viewer_placeholders(self):
+        self.assertIn("function buildScenePlaceholder(", self.source)
+        self.assertIn("placeholderObjectMap", self.source)
+        assets = _js_function(self.source, "async function loadAssetsForScene(")
+        self.assertIn("buildScenePlaceholder(node)", assets)
+
+
 @unittest.skipUnless(
     shutil.which("node"),
     "node is required for the Studio Film console behavioural harness",
@@ -1842,6 +1937,9 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
         # Fix Round 3 - the 3D tab must not show a foreign scene timeline.
         "finding7_3d_tab_timeline_follows_the_current_scene": (
             "test_finding7_3d_tab_timeline_follows_the_current_scene"
+        ),
+        "finding8_assetless_nodes_get_a_placeholder_mesh": (
+            "test_finding8_assetless_nodes_get_a_placeholder_mesh"
         ),
     }
 
@@ -1979,9 +2077,19 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
         self.assertEqual(details.get("root"), "3d-root")
         self.assertEqual(details.get("film_entities"), 0)
 
+    def test_finding8_assetless_nodes_get_a_placeholder_mesh(self):
+        details = self._run_scenario("finding8_assetless_nodes_get_a_placeholder_mesh")
+        self.assertEqual(details.get("placeholder_count"), 1)
+        self.assertEqual(details.get("assetless_placeholder_ids"), ["node-visible"])
+        self.assertEqual(details.get("hidden_placeholder"), False)
+        self.assertEqual(details.get("sound_placeholder"), False)
+        self.assertEqual(details.get("asset_node_has_placeholder"), False)
+        self.assertEqual(details.get("placeholder_color"), [0.2, 0.4, 0.9, 1.0])
+        self.assertEqual(details.get("placeholder_position"), [1.5, 0.0, -2.0])
+
     def test_every_finding_has_a_committed_behavioural_scenario(self):
         """Each Important finding owns at least one committed scenario."""
-        self.assertEqual(len(self.SCENARIOS), 14)
+        self.assertEqual(len(self.SCENARIOS), 15)
         for scenario, test_name in self.SCENARIOS.items():
             with self.subTest(scenario=scenario):
                 self.assertTrue(hasattr(self, test_name), test_name)

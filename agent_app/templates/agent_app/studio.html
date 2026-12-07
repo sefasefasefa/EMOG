@@ -539,7 +539,7 @@ function syncPhysicsBodiesFromScene() {
     const comps = node.components || {};
     const phys = comps.physics || {};
     const enabled = !!phys.enabled && String(phys.body || 'dynamic').toLowerCase() !== 'static-only-ignore';
-    const obj = state.assetObjectMap[node.asset_id] || (node.asset_id ? state.assetObjectMap[node.asset_id] : null);
+    const obj = (node.asset_id ? state.assetObjectMap[node.asset_id] : null) || state.placeholderObjectMap[node.id] || null;
     if (!enabled || !obj) continue;
     seen.add(node.id);
     let entry = physicsBodies.get(node.id);
@@ -637,6 +637,7 @@ const state = {
   tlTimer: null,
   tlPreviewActive: false,
   assetObjectMap: {}, // assetId -> THREE.Object3D
+  placeholderObjectMap: {}, // nodeId -> THREE.Object3D
   jobs: [],
   jobPollTimer: null,
   _jobsLoading: false,
@@ -789,6 +790,7 @@ function clearCurrentRoot() {
     }
   });
   currentRoot = null;
+  state.placeholderObjectMap = {};
 }
 
 function frameObject(obj) {
@@ -849,8 +851,7 @@ function applyNodeTransformToViewer(nodeId, components) {
   const node = (state.currentScene.nodes || []).find(n => n.id === nodeId);
   if (!node) return;
   const aid = node.asset_id || components?.mesh?.asset_id;
-  if (!aid) return;
-  const obj = state.assetObjectMap[aid];
+  const obj = (aid ? state.assetObjectMap[aid] : null) || state.placeholderObjectMap[nodeId] || null;
   if (!obj) return;
   const comps = components || node.components || {};
   const t = comps.transform;
@@ -873,22 +874,51 @@ function resetViewerToSceneTransforms() {
   }
 }
 
+function buildScenePlaceholder(node) {
+  if (!node || node.visible === false) return null;
+  const nodeType = String(node.node_type || 'object').toLowerCase();
+  if (nodeType === 'camera' || nodeType === 'light') return null;
+  if (!node.components) return null;
+  const comps = node.components;
+  const identity = comps.identity || {};
+  const entityKind = String(identity.kind || '').toLowerCase();
+  if (entityKind === 'sound' || entityKind === 'image') return null;
+  const render = comps.render || {};
+  const material = render.material || {};
+  const raw = Array.isArray(material.color) ? material.color : null;
+  const color = raw && raw.length >= 3
+    ? [Number(raw[0]) || 0, Number(raw[1]) || 0, Number(raw[2]) || 0, raw.length > 3 ? Number(raw[3]) : 1]
+    : [0x8a / 255, 0x8f / 255, 0x98 / 255, 1];
+  const geometry = new THREE.BoxGeometry(1, 1, 1);
+  const mesh = new THREE.Mesh(
+    geometry,
+    new THREE.MeshStandardMaterial({ color: new THREE.Color(color[0], color[1], color[2]), roughness: 0.85, metalness: 0 })
+  );
+  mesh.name = node.name || 'Node';
+  mesh.userData.nodeId = node.id;
+  mesh.userData.placeholder = true;
+  mesh.userData.placeholderColor = color;
+  const transform = comps.transform || {};
+  if (Array.isArray(transform.position)) mesh.position.fromArray(transform.position);
+  if (Array.isArray(transform.rotation)) mesh.rotation.set(transform.rotation[0] || 0, transform.rotation[1] || 0, transform.rotation[2] || 0);
+  const scale = Array.isArray(transform.scale) ? transform.scale : null;
+  if (scale) mesh.scale.fromArray(scale);
+  else mesh.scale.set(0.6, 0.6, 0.6);
+  return mesh;
+}
+
 async function loadAssetsForScene(sceneData, guard=null) {
   const sceneId = sceneData?.id || null;
   if (typeof guard === 'function' && !guard(sceneId)) return false;
   clearCurrentRoot();
   state.assetObjectMap = {};
+  state.placeholderObjectMap = {};
   const group = new THREE.Group();
   group.name = 'SceneRoot';
   scene3d.add(group);
   currentRoot = group;
 
   const assets = (sceneData.assets || []).filter(a => a.file_type === 'gltf' && a.url);
-  if (!assets.length) {
-    setStatus('Sahne yüklendi (glTF varlık yok). Bir glTF/glb yükleyin.');
-    return true;
-  }
-
   const loader = new GLTFLoader();
   let loaded = 0;
   for (const asset of assets) {
@@ -916,11 +946,26 @@ async function loadAssetsForScene(sceneData, guard=null) {
     }
   }
   if (typeof guard === 'function' && !guard(sceneId)) return false;
+
+  // Every node that has no loaded glTF still gets a visible stand-in.
+  let placeholderCount = 0;
+  for (const node of (sceneData.nodes || [])) {
+    const aid = node.asset_id || node.components?.mesh?.asset_id;
+    if (aid && state.assetObjectMap[aid]) continue;
+    const placeholder = buildScenePlaceholder(node);
+    if (!placeholder) continue;
+    state.placeholderObjectMap[node.id] = placeholder;
+    group.add(placeholder);
+    placeholderCount++;
+  }
+
   if (loaded > 0) {
     frameObject(group);
-    setStatus(`Sahne yüklendi: ${loaded} glTF varlık görüntüleniyor.`);
-  } else {
+    setStatus(`Sahne yüklendi: ${loaded} glTF varlık görüntüleniyor` + (placeholderCount ? `, ${placeholderCount} geçici temsil` : '') + '.');
+  } else if (assets.length) {
     setStatus('glTF varlıkları yüklenemedi (dosya erişimi/CORS/format kontrol edin).');
+  } else {
+    setStatus('Sahne yüklendi (glTF varlık yok). Bir glTF/glb yükleyin.');
   }
   return true;
 }
