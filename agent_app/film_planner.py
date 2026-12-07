@@ -800,9 +800,26 @@ _PHONE_OPEN_RE = re.compile(
     r"açildi|turned on|turns on|is on|opens|opened|open|aç)(?!\w)"
 )
 _QUOTED_RE = re.compile(r'"([^"\n]+)"|“([^”\n]+)”|\'([^\'\n]+)\'|«([^»\n]+)»')
+# Words that introduce a character ("Karakter Arda ...") rather than naming
+# one.  The entity detector uses them as context, and the advisory suggestion
+# detector must never offer them as a character name: "Karakter" is the
+# Turkish word for "character", not a person's name.  The list is the single
+# source of truth for both the context regex and the suggestion stoplist, so
+# the two can never drift apart.
+_CHARACTER_CONTEXT_WORDS = (
+    "karakter",
+    "character",
+    "kişi",
+    "kisi",
+    "person",
+    "actor",
+    "oyuncu",
+)
 _CHARACTER_CONTEXT_RE = re.compile(
-    r"(?<!\w)(?i:karakter|character|kişi|kisi|person|actor|oyuncu)(?!\w)\s+"
-    r"([A-ZÇĞİÖŞÜ][\wÇĞİÖŞÜçğıöşü-]*)"
+    r"(?<!\w)(?i:%s)(?!\w)\s+" % "|".join(
+        re.escape(word) for word in _CHARACTER_CONTEXT_WORDS
+    )
+    + r"([A-ZÇĞİÖŞÜ][\wÇĞİÖŞÜçğıöşü-]*)"
 )
 # Turkish possessive/case suffixes may follow a canonical name.  The bare
 # suffix forms are deliberately excluded: "Ar" must not match the "Arda" of
@@ -976,6 +993,8 @@ def build_fallback_suggestions(message, snapshot):
         return []
     existing = {name.casefold() for name in _snapshot_entity_names(snapshot)}
     blocked = set(_SUGGESTION_STOPWORDS)
+    # A context word is never a character name, so it is never suggested.
+    blocked.update(_CHARACTER_CONTEXT_WORDS)
     blocked.update(str(key).casefold() for key in _COLORS)
     blocked.update(str(value).casefold() for value in _COLORS.values())
     blocked.update(str(target).casefold() for target in _COLOR_TARGETS)

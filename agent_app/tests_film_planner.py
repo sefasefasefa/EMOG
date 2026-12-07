@@ -599,6 +599,59 @@ class FilmPlannerValidationTests(SimpleTestCase):
 
         self.assertEqual(plan["suggestions"], [])
 
+    def test_fallback_does_not_suggest_a_character_context_word_as_a_name(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        # "Karakter" is the Turkish word for "character", not a person's name.
+        # Offering it would let the user create a canonical entity literally
+        # called "Karakter", which is exactly what the advisory channel is
+        # meant to prevent.
+        cases = (
+            ("Karakter Arda kırmızı tişört giyiyor", ["Arda"]),
+            ("Character Elif masada oturuyor", ["Elif"]),
+            ("Kisi Zeynep kapıyı kapatıyor", ["Zeynep"]),
+            ("Kişi Zeynep kapıyı kapatıyor", ["Zeynep"]),
+            ("Oyuncu Can sahneye çıkıyor", ["Can"]),
+            ("Actor Deniz yüzüyor", ["Deniz"]),
+            ("Person Ada parkta yürüyor", ["Ada"]),
+        )
+        for message, expected_names in cases:
+            with self.subTest(message=message):
+                plan = build_fallback_plan(message, {"entities": []}, None)
+                names = [
+                    suggestion["name"] for suggestion in plan["suggestions"]
+                ]
+                self.assertEqual(names, expected_names)
+
+    def test_character_context_words_drive_the_regex_and_the_suggestion_stoplist(self):
+        from agent_app.film_planner import (
+            _CHARACTER_CONTEXT_RE,
+            _CHARACTER_CONTEXT_WORDS,
+            build_fallback_suggestions,
+        )
+
+        # The context regex and the suggestion stoplist must agree on the
+        # vocabulary; otherwise a context word can drift into being offered
+        # as a character name.
+        alternation = (
+            _CHARACTER_CONTEXT_RE.pattern.split("(?i:", 1)[1].split(")", 1)[0]
+        )
+        self.assertEqual(tuple(alternation.split("|")), _CHARACTER_CONTEXT_WORDS)
+
+        for word in _CHARACTER_CONTEXT_WORDS:
+            with self.subTest(word=word):
+                self.assertIsNotNone(
+                    _CHARACTER_CONTEXT_RE.search("%s Arda" % word.title())
+                )
+                names = [
+                    suggestion["name"]
+                    for suggestion in build_fallback_suggestions(
+                        "%s Arda" % word.title(), {"entities": []}
+                    )
+                ]
+                self.assertNotIn(word.title(), names)
+                self.assertEqual(names, ["Arda"])
+
     def test_fallback_suggestions_are_capped_at_three(self):
         from agent_app.film_planner import build_fallback_plan
 
@@ -668,12 +721,9 @@ class FilmPlannerValidationTests(SimpleTestCase):
             "scene_updates": {},
             "timeline_actions": [],
             "notes": [],
+            # "Karakter" is the context word, not a name: it is never offered
+            # as a character.  The whole plan is still pinned exactly.
             "suggestions": [
-                {
-                    "name": "Karakter",
-                    "kind": "character",
-                    "label": "Karakter karakterini sahneye ekle",
-                },
                 {
                     "name": "Arda",
                     "kind": "character",
