@@ -1074,6 +1074,7 @@ class FilmDescribeEditApiTests(TransactionTestCase):
                 "continuity",
                 "updated_entity_ids",
                 "notes",
+                "suggestions",
             },
         )
         self.assertTrue(body["ok"])
@@ -1594,6 +1595,175 @@ class FilmDescribeEditApiTests(TransactionTestCase):
         self.assertEqual(snapshot["last_n_shots"], 5)
         self.assertEqual(len(snapshot["recent_shots"]), 5)
         self.assertEqual(planner.call_args.kwargs["message"], message)
+
+
+class FilmSuggestionApplyApiTests(TransactionTestCase):
+    """Approved suggestions create canonical entities only on explicit POST."""
+
+    def setUp(self):
+        self.user = User.objects.create(
+            email="film-suggestions@example.com", username="film-suggestions"
+        )
+        self.other = User.objects.create(
+            email="film-suggestions-other@example.com",
+            username="film-suggestions-other",
+        )
+        self.project = FilmProject.objects.create(user=self.user, title="Film")
+        self.sequence = FilmSequence.objects.create(
+            project=self.project, name="Sequence", order=1
+        )
+        self.scene = Scene.objects.create(user=self.user, name="Suggestion scene")
+        self.shot = FilmShot.objects.create(
+            project=self.project,
+            sequence=self.sequence,
+            scene=self.scene,
+            order=1,
+            title="Shot 1",
+            prompt="original prompt",
+            summary="original summary",
+            status="draft",
+        )
+        self.client.defaults["HTTP_HOST"] = "testserver"
+        self._auth()
+
+    def _auth(self, user=None):
+        self.client.cookies["emog_at"] = tokens.create_access_token(
+            user or self.user
+        )
+
+    def _post_suggestion(self, payload, shot=None):
+        shot = shot or self.shot
+        return self.client.post(
+            f"/api/film/shots/{shot.id}/suggestions/apply/",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+
+    def test_suggestion_apply_creates_the_entity_node_and_representation(self):
+        response = self._post_suggestion({"name": "Arda", "kind": "character"})
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertTrue(response.json()["ok"])
+        self.assertEqual(
+            WorldEntity.objects.filter(
+                project=self.project, canonical_name="Arda"
+            ).count(),
+            1,
+        )
+        nodes = SceneNode.objects.filter(scene=self.scene, name="Arda")
+        self.assertEqual(nodes.count(), 1)
+        node = nodes.get()
+        self.assertIsNotNone(node.asset_id)
+        self.assertTrue(
+            SceneAsset.objects.filter(id=node.asset_id, scene=self.scene).exists()
+        )
+
+    def test_suggestion_apply_rejects_an_unknown_kind(self):
+        response = self._post_suggestion({"name": "Arda", "kind": "dragon"})
+
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertFalse(
+            WorldEntity.objects.filter(
+                project=self.project, canonical_name="Arda"
+            ).exists()
+        )
+
+    def test_suggestion_apply_requires_auth(self):
+        self.client.cookies.pop("emog_at")
+
+        response = self._post_suggestion({"name": "Arda", "kind": "character"})
+
+        self.assertEqual(response.status_code, 401, response.content)
+        self.assertFalse(WorldEntity.objects.exists())
+
+    def test_suggestion_apply_returns_404_for_a_foreign_shot(self):
+        foreign_project = FilmProject.objects.create(user=self.other, title="Foreign")
+        foreign_sequence = FilmSequence.objects.create(
+            project=foreign_project, name="Foreign sequence", order=1
+        )
+        foreign_scene = Scene.objects.create(user=self.other, name="Foreign scene")
+        foreign_shot = FilmShot.objects.create(
+            project=foreign_project,
+            sequence=foreign_sequence,
+            scene=foreign_scene,
+            order=1,
+            title="Foreign shot",
+        )
+
+        response = self._post_suggestion(
+            {"name": "Arda", "kind": "character"}, shot=foreign_shot
+        )
+
+        self.assertEqual(response.status_code, 404, response.content)
+        self.assertFalse(WorldEntity.objects.exists())
+
+    def test_suggestion_apply_is_idempotent_for_the_same_name(self):
+        first = self._post_suggestion({"name": "Arda", "kind": "character"})
+        second = self._post_suggestion({"name": "Arda", "kind": "character"})
+
+        self.assertEqual(first.status_code, 200, first.content)
+        self.assertEqual(second.status_code, 200, second.content)
+        self.assertEqual(
+            WorldEntity.objects.filter(
+                project=self.project, canonical_name="Arda"
+            ).count(),
+            1,
+        )
+        self.assertEqual(SceneNode.objects.filter(scene=self.scene, name="Arda").count(), 1)
+        self.assertEqual(SceneAsset.objects.filter(scene=self.scene).count(), 1)
+
+    def test_describe_response_carries_suggestions_without_creating_entities(self):
+        response = self.client.post(
+            f"/api/film/shots/{self.shot.id}/describe/",
+            data=json.dumps({"message": "Arda bahçede duruyor"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        suggestions = response.json()["suggestions"]
+        self.assertIn(
+            {
+                "name": "Arda",
+                "kind": "character",
+                "label": "Arda karakterini sahneye ekle",
+            },
+            suggestions,
+        )
+        self.assertFalse(
+            WorldEntity.objects.filter(
+                project=self.project, canonical_name="Arda"
+            ).exists()
+        )
+
+    def test_suggestion_apply_reuses_an_existing_same_kind_entity(self):
+        entity = WorldEntity.objects.create(
+            project=self.project, canonical_name="Arda", kind="character"
+        )
+
+        response = self._post_suggestion({"name": "Arda", "kind": "character"})
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            WorldEntity.objects.filter(
+                project=self.project, canonical_name="Arda"
+            ).count(),
+            1,
+        )
+        self.assertEqual(response.json()["updated_entity_ids"], [str(entity.id)])
+        self.assertTrue(
+            SceneNode.objects.filter(scene=self.scene, name="Arda").exists()
+        )
+
+    def test_suggestion_apply_rejects_an_existing_entity_of_a_different_kind(self):
+        entity = WorldEntity.objects.create(
+            project=self.project, canonical_name="Arda", kind="prop"
+        )
+
+        response = self._post_suggestion({"name": "Arda", "kind": "character"})
+
+        self.assertEqual(response.status_code, 400, response.content)
+        entity.refresh_from_db()
+        self.assertEqual(entity.kind, "prop")
 
 
 class FilmAssetApiTests(TransactionTestCase):

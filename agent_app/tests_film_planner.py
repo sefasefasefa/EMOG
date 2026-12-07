@@ -69,6 +69,26 @@ class FilmPlannerValidationTests(SimpleTestCase):
         validated["notes"].append("changed")
         self.assertEqual(plan["notes"], [])
 
+    def test_plan_schema_accepts_a_closed_optional_suggestions_array(self):
+        from agent_app.film_planner import validate_plan
+
+        valid = {
+            **empty_plan(),
+            "suggestions": [
+                {"name": "Arda", "kind": "character", "label": "x"}
+            ],
+        }
+        self.assertEqual(validate_plan(valid), valid)
+        invalid_suggestions = (
+            [{"name": "Arda", "kind": "character", "extra": 1}],
+            [{"name": "Arda", "kind": "nope"}],
+        )
+        for suggestions in invalid_suggestions:
+            with self.subTest(suggestions=suggestions), self.assertRaises(ValueError):
+                validate_plan({**empty_plan(), "suggestions": suggestions})
+        with self.assertRaises(ValueError):
+            validate_plan({**empty_plan(), "surprise": []})
+
     def test_validate_plan_rejects_free_form_missing_and_extra_root_fields(self):
         from agent_app.film_planner import validate_plan
 
@@ -347,6 +367,13 @@ class FilmPlannerValidationTests(SimpleTestCase):
             "scene_updates": {},
             "timeline_actions": [],
             "notes": [],
+            "suggestions": [
+                {
+                    "name": "Neredesin",
+                    "kind": "character",
+                    "label": "Neredesin karakterini sahneye ekle",
+                }
+            ],
         }
         first = build_fallback_plan(message, self._snapshot_with("Arda"), None)
         second = build_fallback_plan(message, self._snapshot_with("Arda"), None)
@@ -388,18 +415,24 @@ class FilmPlannerValidationTests(SimpleTestCase):
     def test_fallback_unsupported_or_negated_text_returns_empty_plan(self):
         from agent_app.film_planner import build_fallback_plan
 
-        for message in (
-            "Mesaj yok",
-            "Arda",
-            "Hello world",
-            "Arda kırmızı",
-            "Arda telefonunda mesaj yok",
-            "Arda telefonu açmıyor",
-        ):
+        cases = (
+            ("Mesaj yok", ["Mesaj"]),
+            ("Arda", ["Arda"]),
+            ("Hello world", ["Hello"]),
+            ("Arda kırmızı", ["Arda"]),
+            ("Arda telefonunda mesaj yok", ["Arda"]),
+            ("Arda telefonu açmıyor", ["Arda"]),
+        )
+        for message, expected_names in cases:
             with self.subTest(message=message):
+                plan = build_fallback_plan(message, {"entities": []}, None)
+                body = {
+                    key: value for key, value in plan.items() if key != "suggestions"
+                }
+                self.assertEqual(body, empty_plan())
                 self.assertEqual(
-                    build_fallback_plan(message, {"entities": []}, None),
-                    empty_plan(),
+                    [suggestion["name"] for suggestion in plan["suggestions"]],
+                    expected_names,
                 )
 
     def test_fallback_name_matching_is_boundary_safe(self):
@@ -408,10 +441,10 @@ class FilmPlannerValidationTests(SimpleTestCase):
         # A shorter snapshot name must not be selected for a longer, different
         # word, and the longer word must not be turned into a new entity.
         cases = [
-            (["Ar", "Arda", "Ley"], "Ardahan'ın tişörtü mavi olsun"),
-            (["Ley"], "Leyla'nın tişörtü mavi olsun"),
+            (["Ar", "Arda", "Ley"], "Ardahan'ın tişörtü mavi olsun", "Ardahan"),
+            (["Ley"], "Leyla'nın tişörtü mavi olsun", "Leyla"),
         ]
-        for names, message in cases:
+        for names, message, expected_suggestion in cases:
             snapshot = {
                 "entities": [
                     {"id": f"entity-{index}", "name": name, "state": {}}
@@ -419,9 +452,14 @@ class FilmPlannerValidationTests(SimpleTestCase):
                 ]
             }
             with self.subTest(message=message):
+                plan = build_fallback_plan(message, snapshot, None)
+                body = {
+                    key: value for key, value in plan.items() if key != "suggestions"
+                }
+                self.assertEqual(body, empty_plan())
                 self.assertEqual(
-                    build_fallback_plan(message, snapshot, None),
-                    empty_plan(),
+                    [suggestion["name"] for suggestion in plan["suggestions"]],
+                    [expected_suggestion],
                 )
 
     def test_fallback_existing_snapshot_name_edit_uses_the_exact_name(self):
@@ -448,7 +486,11 @@ class FilmPlannerValidationTests(SimpleTestCase):
         ):
             with self.subTest(message=message):
                 plan = build_fallback_plan(message, {"entities": []}, None)
-                self.assertEqual(plan, empty_plan())
+                body = {
+                    key: value for key, value in plan.items() if key != "suggestions"
+                }
+                self.assertEqual(body, empty_plan())
+                self.assertEqual(plan.get("suggestions"), [])
                 names = [entity["name"] for entity in plan["entities"]]
                 self.assertNotIn("The", names)
                 self.assertNotIn("Bright", names)
@@ -480,6 +522,81 @@ class FilmPlannerValidationTests(SimpleTestCase):
             [{"name": "Arda", "kind": "character", "state_patch": {}}],
         )
 
+    def test_fallback_suggests_a_candidate_name_without_creating_an_entity(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        plan = build_fallback_plan(
+            "Arda bahçede duruyor", {"entities": []}, None
+        )
+
+        self.assertEqual(plan["entities"], [])
+        self.assertEqual(
+            plan["suggestions"],
+            [
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "label": "Arda karakterini sahneye ekle",
+                }
+            ],
+        )
+
+    def test_fallback_does_not_suggest_stopwords_colors_or_existing_entities(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        plan = build_fallback_plan(
+            "The Bright ışık Kırmızı tişört Arda",
+            self._snapshot_with("Arda"),
+            None,
+        )
+
+        self.assertEqual(plan["suggestions"], [])
+
+    def test_fallback_suggestions_are_capped_at_three(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        plan = build_fallback_plan(
+            "Arda Bora Cem Deniz Ege", {"entities": []}, None
+        )
+
+        self.assertEqual(
+            [suggestion["name"] for suggestion in plan["suggestions"]],
+            ["Arda", "Bora", "Cem"],
+        )
+
+    def test_fallback_suggestions_are_empty_for_a_message_without_candidates(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        plan = build_fallback_plan("telefonu açık", {"entities": []}, None)
+
+        self.assertEqual(plan["suggestions"], [])
+
+    def test_a_configured_planner_also_gets_advisory_suggestions(self):
+        from agent_app.film_planner import build_plan_or_fallback
+
+        def planner(**kwargs):
+            return empty_plan()
+
+        with override_settings(FILM_PLANNER=planner):
+            plan = build_plan_or_fallback(
+                message="Arda bahçede duruyor",
+                snapshot={"entities": []},
+                shot=None,
+                user=None,
+            )
+
+        self.assertEqual(plan["entities"], [])
+        self.assertEqual(
+            plan["suggestions"],
+            [
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "label": "Arda karakterini sahneye ekle",
+                }
+            ],
+        )
+
     @override_settings(FILM_PLANNER=None)
     def test_build_plan_or_fallback_defaults_to_deterministic_offline_plan(self):
         from agent_app.film_planner import build_plan_or_fallback
@@ -504,6 +621,18 @@ class FilmPlannerValidationTests(SimpleTestCase):
             "scene_updates": {},
             "timeline_actions": [],
             "notes": [],
+            "suggestions": [
+                {
+                    "name": "Karakter",
+                    "kind": "character",
+                    "label": "Karakter karakterini sahneye ekle",
+                },
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "label": "Arda karakterini sahneye ekle",
+                },
+            ],
         }
         self.assertEqual(first, expected)
         self.assertEqual(second, expected)
@@ -521,15 +650,24 @@ class FilmPlannerValidationTests(SimpleTestCase):
             raise RuntimeError("planner unavailable")
 
         with override_settings(FILM_PLANNER=valid_planner):
-            self.assertEqual(
-                build_plan_or_fallback(
-                    message="Arda",
-                    snapshot={"entities": []},
-                    shot=None,
-                    user=None,
-                ),
-                empty_plan(),
+            result = build_plan_or_fallback(
+                message="Arda",
+                snapshot={"entities": []},
+                shot=None,
+                user=None,
             )
+        body = {key: value for key, value in result.items() if key != "suggestions"}
+        self.assertEqual(body, empty_plan())
+        self.assertEqual(
+            result["suggestions"],
+            [
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "label": "Arda karakterini sahneye ekle",
+                }
+            ],
+        )
         for configured in (free_form_planner, failing_planner, "not-callable"):
             with self.subTest(configured=configured):
                 with override_settings(FILM_PLANNER=configured):
@@ -561,7 +699,18 @@ class FilmPlannerValidationTests(SimpleTestCase):
                 attachment_asset_ids=[asset_id.upper()],
             )
 
-        self.assertEqual(result, empty_plan())
+        body = {key: value for key, value in result.items() if key != "suggestions"}
+        self.assertEqual(body, empty_plan())
+        self.assertEqual(
+            result.get("suggestions"),
+            [
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "label": "Arda karakterini sahneye ekle",
+                }
+            ],
+        )
         self.assertEqual(captured.get("attachment_asset_ids"), [asset_id])
 
     def test_build_plan_or_fallback_keeps_legacy_planners_working(self):
@@ -582,7 +731,18 @@ class FilmPlannerValidationTests(SimpleTestCase):
                 attachment_asset_ids=["3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"],
             )
 
-        self.assertEqual(result, empty_plan())
+        body = {key: value for key, value in result.items() if key != "suggestions"}
+        self.assertEqual(body, empty_plan())
+        self.assertEqual(
+            result.get("suggestions"),
+            [
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "label": "Arda karakterini sahneye ekle",
+                }
+            ],
+        )
         self.assertEqual(seen["message"], "Arda")
 
     def test_build_plan_or_fallback_rejects_unvalidated_attachment_ids(self):
@@ -705,8 +865,17 @@ class FilmPlannerApplyTests(TestCase):
         self.assertEqual(second["continuity"], self.shot2.continuity_snapshot)
         self.assertEqual(
             set(second),
-            {"scene", "timeline", "camera", "continuity", "updated_entity_ids", "notes"},
+            {
+                "scene",
+                "timeline",
+                "camera",
+                "continuity",
+                "updated_entity_ids",
+                "notes",
+                "suggestions",
+            },
         )
+        self.assertEqual(second["suggestions"], [])
 
     def test_apply_plan_preserves_identity_locks_and_canonical_revision(self):
         from agent_app.film_planner import apply_plan

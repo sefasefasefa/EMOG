@@ -347,6 +347,7 @@
             <button type="submit" class="btn btn-primary" id="film-send" disabled>Gönder</button>
           </div>
           <p id="film-status" class="film-inline-status" role="status" aria-live="polite">Bir proje, sekans ve shot seçin veya oluşturun.</p>
+          <div id="film-suggestions" class="film-suggestions" aria-live="polite"></div>
           <div id="film-notes" class="film-notes" role="status" aria-live="polite"></div>
         </form>
       </section>
@@ -672,7 +673,10 @@ const filmState = {
   inspectorRequest: 0,
   uploadRequest: 0,
   convertRequest: 0,
+  suggestions: [],
+  suggestionRequest: 0,
   composerPending: false,
+  suggestionPending: false,
   inspectorPending: false,
   uploadPending: false,
   conversionPending: false,
@@ -2008,6 +2012,7 @@ function filmClearProjectSelection() {
   filmState.sequenceRequest++;
   filmState.shotRequest++;
   filmInvalidateComposer();
+  filmRenderSuggestions([]);
   filmState.inspectorRequest++;
   filmState.uploadRequest++;
   filmState.convertRequest++;
@@ -2044,6 +2049,7 @@ function filmClearSequenceSelection() {
   filmState.shotRequest++;
   filmState.convertRequest++;
   filmInvalidateComposer();
+  filmRenderSuggestions([]);
   stopTimelinePlayback();
   stopFilmConversionPolling(true);
   clearTimeout(filmState.scrubTimer);
@@ -2068,6 +2074,7 @@ function filmClearShotSelection() {
   filmState.shotRequest++;
   filmState.convertRequest++;
   filmInvalidateComposer();
+  filmRenderSuggestions([]);
   stopTimelinePlayback();
   stopFilmConversionPolling(true);
   clearTimeout(filmState.scrubTimer);
@@ -2095,6 +2102,7 @@ async function selectFilmProject(id) {
   filmState.sequenceRequest++;
   filmState.shotRequest++;
   filmInvalidateComposer();
+  filmRenderSuggestions([]);
   filmState.inspectorRequest++;
   filmState.uploadRequest++;
   filmState.convertRequest++;
@@ -2172,6 +2180,7 @@ async function selectFilmSequence(id) {
   filmState.shotRequest++;
   filmState.convertRequest++;
   filmInvalidateComposer();
+  filmRenderSuggestions([]);
   filmState.sequence = sequence;
   filmState.shot = null;
   filmState.shots = [];
@@ -2241,6 +2250,7 @@ async function selectFilmShot(id) {
   // A composer/conversion request started for the previous shot is stale now.
   filmState.convertRequest++;
   filmInvalidateComposer();
+  filmRenderSuggestions([]);
   filmState.shot = shot;
   filmState.selectedAssetKey = null;
   filmState.continuity = shot.continuity_snapshot || null;
@@ -2884,6 +2894,61 @@ function filmRenderNotes(notes) {
   const clean = Array.isArray(notes) ? notes.map(note => String(note)).filter(Boolean) : [];
   filmSetText('film-notes', clean.length ? 'Director notları\n• ' + clean.join('\n• ') : '');
 }
+function filmRenderSuggestions(suggestions) {
+  const host = filmEl('film-suggestions');
+  if (!host) return;
+  const clean = Array.isArray(suggestions) ? suggestions.filter(item => item && item.name) : [];
+  filmState.suggestions = clean;
+  host.replaceChildren();
+  if (!clean.length) return;
+  const label = document.createElement('span');
+  label.className = 'film-suggestions-label';
+  label.textContent = 'Sahnede olabilir:';
+  host.appendChild(label);
+  for (const suggestion of clean) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-secondary btn-sm';
+    button.textContent = suggestion.label || (suggestion.name + ' karakterini sahneye ekle');
+    button.dataset.name = suggestion.name;
+    button.dataset.kind = suggestion.kind || 'character';
+    button.addEventListener('click', () => applyFilmSuggestion(suggestion.name, suggestion.kind || 'character'));
+    host.appendChild(button);
+  }
+}
+async function applyFilmSuggestion(name, kind) {
+  if (!filmState.shot || filmState.suggestionPending) return;
+  const shotId = filmState.shot.id;
+  const projectId = filmState.project?.id || null;
+  const shotRequest = filmState.shotRequest;
+  const request = ++filmState.suggestionRequest;
+  const guard = () => request === filmState.suggestionRequest
+    && shotRequest === filmState.shotRequest
+    && filmState.shot?.id === shotId
+    && (!projectId || filmState.project?.id === projectId);
+  filmState.suggestionPending = true;
+  filmStatus('film-status', name + ' sahneye ekleniyor…', 'pending');
+  try {
+    const data = await filmApi('/api/film/shots/' + encodeURIComponent(shotId) + '/suggestions/apply/', {
+      method: 'POST',
+      body: { name, kind },
+    });
+    if (!guard()) return;
+    filmRenderSuggestions([]);
+    const applied = await applyFilmPlayableResponse(data, guard);
+    if (!applied || !guard()) return;
+    await refreshFilmEntities((data.updated_entity_ids || [])[0] || null, guard);
+    if (!guard()) return;
+    filmRenderShot();
+    filmRenderAssets();
+    filmRenderContinuity();
+    filmStatus('film-status', name + ' sahneye eklendi; sahne ve continuity güncellendi.', 'success');
+  } catch (error) {
+    if (guard()) filmStatus('film-status', 'Öneri uygulanamadı: ' + filmError(error), 'error');
+  } finally {
+    if (request === filmState.suggestionRequest) filmState.suggestionPending = false;
+  }
+}
 async function submitFilmComposer(event) {
   event.preventDefault();
   if (!filmState.shot || filmState.composerPending) return;
@@ -2926,6 +2991,7 @@ async function submitFilmComposer(event) {
     filmRenderAssets();
     filmRenderContinuity();
     filmRenderNotes(data.notes);
+    filmRenderSuggestions(data.suggestions || []);
     textarea.value = '';
     filmStatus('film-status', (useEdit ? 'Shot düzenlendi' : 'Sahne oluşturuldu') + '; scene, timeline, camera ve continuity canlı API yanıtından güncellendi.', 'success');
   } catch (error) {

@@ -930,6 +930,52 @@ def film_shot_edit_api(request, shot_id):
     return _describe_edit_shot_api(request, shot_id, source="edit")
 
 
+@require_http_methods(["POST"])
+def film_shot_suggestion_apply_api(request, shot_id):
+    """Apply one approved entity suggestion to an owned shot."""
+    user, err = _require_user(request)
+    if err:
+        return err
+    shot = _shot_for_user(shot_id, user)
+
+    data, err = _read_json(request, error_code="invalid_request")
+    if err:
+        return err
+    if not isinstance(data, dict):
+        return _json_error("suggestion must be a JSON object", status=400, code="invalid_request")
+    name = data.get("name")
+    kind = data.get("kind") or "character"
+    if not isinstance(name, str) or not name.strip():
+        return _json_error("suggestion name must be a non-empty string", status=400, code="invalid_request")
+    name = name.strip()[:200]
+    if kind not in {choice[0] for choice in WorldEntity.KIND_CHOICES}:
+        return _json_error("unsupported suggestion kind", status=400, code="invalid_request")
+
+    plan = {
+        "entities": [{"name": name, "kind": kind, "state_patch": {}}],
+        "scene_updates": {},
+        "timeline_actions": [],
+        "notes": [],
+    }
+    try:
+        with transaction.atomic():
+            result = apply_plan(
+                plan,
+                project=shot.project,
+                shot=shot,
+                user=user,
+                source="edit",
+                message=None,
+            )
+            shot.refresh_from_db()
+            payload = {"ok": True, "shot": _serialize_shot(shot), **result}
+            response = JsonResponse(payload)
+    except ValueError as exc:
+        logger.info("Film suggestion could not be applied: %s", exc)
+        return _json_error("Suggestion could not be applied", status=400, code="invalid_plan")
+    return response
+
+
 def _parse_bool_flag(value, field, default=True):
     """Strictly parse a boolean execution flag.
 

@@ -228,6 +228,7 @@ urlpatterns = [
     path('api/film/sequences/<str:sequence_id>/shots/', film_views.film_shots_api, name='film_shots_api'),
     path('api/film/shots/<str:shot_id>/describe/', film_views.film_shot_describe_api, name='film_shot_describe_api'),
     path('api/film/shots/<str:shot_id>/edit/', film_views.film_shot_edit_api, name='film_shot_edit_api'),
+    path('api/film/shots/<str:shot_id>/suggestions/apply/', film_views.film_shot_suggestion_apply_api, name='film_shot_suggestion_apply_api'),
     path('api/film/projects/<str:project_id>/assets/', film_views.film_project_assets_api, name='film_project_assets_api'),
     path('api/film/assets/<str:asset_id>/analyze/', film_views.film_asset_analyze_api, name='film_asset_analyze_api'),
     path('api/film/assets/<str:asset_id>/convert/', film_views.film_asset_convert_api, name='film_asset_convert_api'),

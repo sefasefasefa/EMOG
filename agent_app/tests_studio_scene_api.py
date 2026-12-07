@@ -1475,6 +1475,61 @@ const scenarios = {
     };
   },
 
+  async finding9_suggestion_button_creates_the_entity() {
+    const shot = { id: 'shot-1', order: 1, title: 'Shot 1', scene_id: 'scene-1', prompt: 'Arda bahçede duruyor' };
+    const entity = {
+      id: 'entity-arda', canonical_name: 'Arda', kind: 'character',
+      state: { identity: { name: 'Arda' } }, components: {}, identity_lock: [],
+    };
+    filmState.active = true;
+    filmState.project = { id: 'project-1', title: 'Film One' };
+    filmState.shots = [shot];
+    filmState.shot = shot;
+    state.filmProjectId = 'project-1';
+    state.filmShotId = 'shot-1';
+    apiHandler = (url, opts) => {
+      if (url === '/api/film/shots/shot-1/suggestions/apply/' && opts.method === 'POST') {
+        return {
+          ok: true,
+          shot,
+          scene: {
+            id: 'scene-1', name: 'Scene 1', assets: [],
+            nodes: [{
+              id: 'node-arda', name: 'Arda', visible: true,
+              components: { identity: { kind: 'character' }, transform: { position: [0, 0, 0] } },
+            }],
+          },
+          timeline: { fps: 30, duration: 4, tracks: [], keyframes: [] },
+          camera: { position: [3, 2, 4], target: [0, 1, 0], fov: 50 },
+          continuity: { entities: [entity], recent_shots: [] },
+          updated_entity_ids: ['entity-arda'],
+          notes: [],
+          suggestions: [],
+        };
+      }
+      if (url === '/api/film/projects/project-1/entities/') return { entities: [entity] };
+      if (url === '/api/film/entities/entity-arda/revisions/?limit=1') return { revisions: [] };
+      throw new Error('unexpected api call: ' + url);
+    };
+    filmRenderSuggestions([{
+      name: 'Arda', kind: 'character', label: 'Arda karakterini sahneye ekle',
+    }]);
+    const button = filmEl('film-suggestions').children.find(child => child.dataset.name === 'Arda');
+    assert(button, 'the suggestion must render an Arda approval button');
+    button.dispatch('click', { preventDefault() {} });
+    for (let index = 0; index < 10 && filmState.suggestionPending; index++) await tick();
+    assert(!filmState.suggestionPending, 'the suggestion apply path must finish');
+    const call = apiCalls.find(item => item.url.endsWith('/suggestions/apply/'));
+    assert(call, 'the approval button must call the suggestion apply endpoint');
+    return {
+      url: call.url,
+      method: call.method,
+      body: call.body,
+      scene_nodes: state.currentScene?.nodes?.length || 0,
+      suggestions_after: filmEl('film-suggestions').children.length,
+    };
+  },
+
   async finding6_background_film_load_preserves_the_3d_viewer() {
     filmState.active = true;
     filmState.projects = [{ id: 'project-empty', title: 'Empty Film' }];
@@ -1919,6 +1974,20 @@ class StudioFilmConsoleRound4GuardTests(SimpleTestCase):
         self.assertIn("buildScenePlaceholder(node)", assets)
 
 
+class StudioFilmConsoleSuggestionGuardTests(SimpleTestCase):
+    """Node-independent guards for the advisory suggestion composer."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.source = STUDIO_TEMPLATE.read_text(encoding="utf-8")
+
+    def test_suggestion_composer_has_an_explicit_approval_control(self):
+        self.assertIn("film-suggestions", self.source)
+        self.assertIn("suggestions/apply/", self.source)
+        self.assertIn("function filmRenderSuggestions(", self.source)
+
+
 @unittest.skipUnless(
     shutil.which("node"),
     "node is required for the Studio Film console behavioural harness",
@@ -1988,6 +2057,9 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
         ),
         "finding8_zero_asset_scene_draws_only_visual_placeholders": (
             "test_finding8_zero_asset_scene_draws_only_visual_placeholders"
+        ),
+        "finding9_suggestion_button_creates_the_entity": (
+            "test_finding9_suggestion_button_creates_the_entity"
         ),
     }
 
@@ -2153,9 +2225,18 @@ class StudioFilmConsoleBehaviourTests(SimpleTestCase):
                 self.assertEqual(details.get(field), False)
         self.assertEqual(details.get("default_scale"), [0.6, 0.6, 0.6])
 
+    def test_finding9_suggestion_button_creates_the_entity(self):
+        details = self._run_scenario("finding9_suggestion_button_creates_the_entity")
+        self.assertEqual(details.get("method"), "POST")
+        self.assertTrue(details.get("url", "").endswith("/suggestions/apply/"))
+        body = json.loads(details.get("body") or "{}")
+        self.assertEqual(body.get("name"), "Arda")
+        self.assertEqual(details.get("scene_nodes"), 1)
+        self.assertEqual(details.get("suggestions_after"), 0)
+
     def test_every_finding_has_a_committed_behavioural_scenario(self):
         """Each Important finding owns at least one committed scenario."""
-        self.assertEqual(len(self.SCENARIOS), 16)
+        self.assertEqual(len(self.SCENARIOS), 17)
         for scenario, test_name in self.SCENARIOS.items():
             with self.subTest(scenario=scenario):
                 self.assertTrue(hasattr(self, test_name), test_name)

@@ -514,6 +514,20 @@ PLAN_SCHEMA = {
             "type": "array",
             "items": {"type": "string", "maxLength": 2000},
         },
+        "suggestions": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "kind"],
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "kind": {"type": "string", "enum": [choice[0] for choice in WorldEntity.KIND_CHOICES]},
+                    "label": {"type": "string", "maxLength": 200},
+                },
+            },
+        },
     },
 }
 
@@ -932,6 +946,48 @@ def _fallback_name(message, folded, snapshot):
     return None, False
 
 
+_SUGGESTION_STOPWORDS = frozenset({
+    "the", "a", "an", "in", "on", "at", "i", "im", "my", "and", "but", "then",
+    "when", "while", "after", "before", "bright", "light", "dark", "camera",
+    "scene", "shot", "film", "studio", "render", "model", "asset", "ok",
+    "hayir", "evet", "bir", "bu", "su", "ve", "ile", "icin", "da", "de",
+    "dolayi", "sonra", "once", "yani", "gibi", "kadar", "hangi", "her",
+    "bazi", "tamam", "lutfen", "istersen",
+})
+
+
+def build_fallback_suggestions(message, snapshot):
+    """Return advisory entity suggestions for names the offline fallback saw.
+
+    A suggestion is never applied on its own: the user has to approve it.
+    """
+    if not isinstance(message, str) or not isinstance(snapshot, dict):
+        return []
+    existing = {name.casefold() for name in _snapshot_entity_names(snapshot)}
+    blocked = set(_SUGGESTION_STOPWORDS)
+    blocked.update(str(key).casefold() for key in _COLORS)
+    blocked.update(str(value).casefold() for value in _COLORS.values())
+    blocked.update(str(target).casefold() for target in _COLOR_TARGETS)
+    blocked.discard("")
+    suggestions = []
+    seen = set()
+    for token in re.findall(r"[^\W\d_]+", message, flags=re.UNICODE):
+        if len(token) < 3 or not token[0].isupper():
+            continue
+        if len(token) > 1 and token.isupper():
+            continue
+        folded = token.casefold()
+        if folded in blocked or folded in existing or folded in seen:
+            continue
+        seen.add(folded)
+        suggestions.append(
+            {"name": token, "kind": "character", "label": "%s karakterini sahneye ekle" % token}
+        )
+        if len(suggestions) >= 3:
+            break
+    return suggestions
+
+
 def build_fallback_plan(message, snapshot, shot):
     """Build a small offline plan for common name/color/phone instructions."""
     del shot  # The fallback intentionally needs no database or external service.
@@ -967,6 +1023,7 @@ def build_fallback_plan(message, snapshot, shot):
             "scene_updates": {},
             "timeline_actions": [],
             "notes": [],
+            "suggestions": build_fallback_suggestions(message, snapshot),
         }
     )
 
@@ -1053,7 +1110,12 @@ def build_plan_or_fallback(
         raise
     except Exception as exc:
         raise ValueError("film planner failed") from exc
-    return validate_plan(plan)
+    plan = validate_plan(plan)
+    if not plan.get("suggestions"):
+        suggestions = build_fallback_suggestions(message, snapshot)
+        if suggestions:
+            plan = validate_plan({**plan, "suggestions": suggestions})
+    return plan
 
 
 def _ownership_and_scene(project, shot, user, scene_updates):
@@ -1558,6 +1620,7 @@ def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
             "continuity": continuity,
             "updated_entity_ids": updated_entity_ids,
             "notes": copy.deepcopy(clean["notes"]),
+            "suggestions": copy.deepcopy(clean.get("suggestions") or []),
         }
 
 
