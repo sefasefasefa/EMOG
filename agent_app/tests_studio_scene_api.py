@@ -1987,6 +1987,20 @@ class StudioFilmConsoleSuggestionGuardTests(SimpleTestCase):
         self.assertIn("suggestions/apply/", self.source)
         self.assertIn("function filmRenderSuggestions(", self.source)
 
+    def test_suggestions_clear_for_every_selection_transition(self):
+        signatures = (
+            "function filmClearProjectSelection(",
+            "async function selectFilmProject(",
+            "function filmClearSequenceSelection(",
+            "async function selectFilmSequence(",
+            "function filmClearShotSelection(",
+            "async function selectFilmShot(",
+        )
+        for signature in signatures:
+            with self.subTest(signature=signature):
+                function = _js_function(self.source, signature)
+                self.assertIn("filmRenderSuggestions([]);", function)
+
 
 @unittest.skipUnless(
     shutil.which("node"),

@@ -89,6 +89,18 @@ class FilmPlannerValidationTests(SimpleTestCase):
         with self.assertRaises(ValueError):
             validate_plan({**empty_plan(), "surprise": []})
 
+    def test_plan_schema_rejects_more_than_three_suggestions(self):
+        from agent_app.film_planner import validate_plan
+
+        suggestions = [
+            {"name": f"Arda{index}", "kind": "character", "label": "x"}
+            for index in range(4)
+        ]
+        valid = {**empty_plan(), "suggestions": suggestions[:3]}
+        self.assertEqual(validate_plan(valid), valid)
+        with self.assertRaises(ValueError):
+            validate_plan({**empty_plan(), "suggestions": suggestions})
+
     def test_validate_plan_rejects_free_form_missing_and_extra_root_fields(self):
         from agent_app.film_planner import validate_plan
 

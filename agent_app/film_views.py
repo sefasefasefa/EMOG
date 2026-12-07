@@ -944,9 +944,11 @@ def film_shot_suggestion_apply_api(request, shot_id):
     if not isinstance(data, dict):
         return _json_error("suggestion must be a JSON object", status=400, code="invalid_request")
     name = data.get("name")
-    kind = data.get("kind") or "character"
+    kind = data.get("kind", "character")
     if not isinstance(name, str) or not name.strip():
         return _json_error("suggestion name must be a non-empty string", status=400, code="invalid_request")
+    if not isinstance(kind, str):
+        return _json_error("suggestion kind must be a string", status=400, code="invalid_request")
     name = name.strip()[:200]
     if kind not in {choice[0] for choice in WorldEntity.KIND_CHOICES}:
         return _json_error("unsupported suggestion kind", status=400, code="invalid_request")
@@ -957,8 +959,8 @@ def film_shot_suggestion_apply_api(request, shot_id):
         "timeline_actions": [],
         "notes": [],
     }
-    try:
-        with transaction.atomic():
+    with transaction.atomic():
+        try:
             result = apply_plan(
                 plan,
                 project=shot.project,
@@ -967,12 +969,14 @@ def film_shot_suggestion_apply_api(request, shot_id):
                 source="edit",
                 message=None,
             )
-            shot.refresh_from_db()
-            payload = {"ok": True, "shot": _serialize_shot(shot), **result}
-            response = JsonResponse(payload)
-    except ValueError as exc:
-        logger.info("Film suggestion could not be applied: %s", exc)
-        return _json_error("Suggestion could not be applied", status=400, code="invalid_plan")
+        except ValueError as exc:
+            logger.info("Film suggestion could not be applied: %s", exc)
+            return _json_error(
+                "Suggestion could not be applied", status=400, code="invalid_plan"
+            )
+        shot.refresh_from_db()
+        payload = {"ok": True, "shot": _serialize_shot(shot), **result}
+        response = JsonResponse(payload)
     return response
 
 

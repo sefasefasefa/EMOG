@@ -1657,16 +1657,40 @@ class FilmSuggestionApplyApiTests(TransactionTestCase):
         self.assertTrue(
             SceneAsset.objects.filter(id=node.asset_id, scene=self.scene).exists()
         )
+        self.shot.refresh_from_db()
+        self.assertEqual(self.shot.prompt, "original prompt")
+        self.assertEqual(self.shot.summary, "original summary")
+        self.assertEqual(self.shot.status, "draft")
 
     def test_suggestion_apply_rejects_an_unknown_kind(self):
-        response = self._post_suggestion({"name": "Arda", "kind": "dragon"})
+        invalid_kinds = ("", [], {}, False, None, ["character"], "dragon")
+        for kind in invalid_kinds:
+            with self.subTest(kind=kind):
+                response = self._post_suggestion({"name": "Arda", "kind": kind})
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertFalse(
+                    WorldEntity.objects.filter(
+                        project=self.project, canonical_name="Arda"
+                    ).exists()
+                )
 
-        self.assertEqual(response.status_code, 400, response.content)
-        self.assertFalse(
-            WorldEntity.objects.filter(
-                project=self.project, canonical_name="Arda"
-            ).exists()
+    def test_suggestion_apply_defaults_an_omitted_kind_to_character(self):
+        response = self._post_suggestion({"name": "Arda"})
+
+        self.assertEqual(response.status_code, 200, response.content)
+        entity = WorldEntity.objects.get(
+            project=self.project, canonical_name="Arda"
         )
+        self.assertEqual(entity.kind, "character")
+
+    def test_suggestion_apply_serialization_failure_propagates_and_rolls_back(self):
+        with mock.patch.object(
+            film_views, "_serialize_shot", side_effect=ValueError("boom")
+        ):
+            with self.assertRaisesRegex(ValueError, "boom"):
+                self._post_suggestion({"name": "Arda", "kind": "character"})
+
+        self.assertFalse(WorldEntity.objects.exists())
 
     def test_suggestion_apply_requires_auth(self):
         self.client.cookies.pop("emog_at")
@@ -1764,6 +1788,7 @@ class FilmSuggestionApplyApiTests(TransactionTestCase):
         self.assertEqual(response.status_code, 400, response.content)
         entity.refresh_from_db()
         self.assertEqual(entity.kind, "prop")
+        self.assertEqual(WorldEntity.objects.count(), 1)
 
 
 class FilmAssetApiTests(TransactionTestCase):
