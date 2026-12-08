@@ -1,0 +1,23 @@
+[package]
+name = "storyboard-engine"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "storyboard_engine"
+[[bin]]
+name = "storyboard-engine"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = "0.12"
+ab_glyph = "0.2"
+image = { version = "0.25", features = ["png"] }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tower-http = { version = "0.7", features = ["trace"] }
