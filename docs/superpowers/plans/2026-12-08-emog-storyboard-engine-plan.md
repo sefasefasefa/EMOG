@@ -150,6 +150,7 @@ git commit -m "fix(llm): treat HTTP 410 as unavailable model and use a live mode
 
 **Files:**
 - Create: `services/storyboard-engine/Cargo.toml`, `.gitignore`, `src/main.rs`, `src/lib.rs`, `src/config.rs`, `src/api.rs`
+- `.gitignore` (proje-yerel) içeriği tam olarak: `target/` ve `vendor/` — Rust derleme çıktısı ve Piper indirmeleri (21 MB + 60 MB) repoya **giremez**; kök `.gitignore` bu görevde değiştirilmez.
 - Test: `services/storyboard-engine/src/config.rs` içine `#[cfg(test)] mod tests`
 
 **Interfaces:**
@@ -162,8 +163,10 @@ git commit -m "fix(llm): treat HTTP 410 as unavailable model and use a live mode
 - [ ] **Step 1: Cargo projesini oluştur**
 
 ```bash
-cargo new --lib services/storyboard-engine
+cargo new --lib --vcs none services/storyboard-engine
 ```
+`--vcs none` zorunludur: iç içe git deposu oluşturulmaz (worktree içinde ayrı repo, commit'leri bozar).
+Ayrıca `services/storyboard-engine/.gitignore` dosyası oluştur ve içine tam olarak `target/` ve `vendor/` yaz.
 Sonra `Cargo.toml`'u şu bağımlılıklarla sabitle (sürümler canlı crates.io'dan doğrulandı):
 `axum = "0.8"`, `tokio = { version = "1", features = ["full"] }`, `serde = { version = "1", features = ["derive"] }`, `serde_json = "1"`, `tiny-skia = "0.12"`, `ab_glyph = "0.2"`, `image = { version = "0.25", features = ["png"] }`, `anyhow = "1"`, `thiserror = "2"`, `tracing = "0.1"`, `tracing-subscriber = "0.3"`, `tower-http = { version = "0.7", features = ["trace"] }`.
 `[lib] name = "storyboard_engine"`, `[[bin]] name = "storyboard-engine"`, `edition = "2021"`.
@@ -474,6 +477,8 @@ git commit -m "feat(engine): deterministic 2D storyboard frame renderer"
 - Video: `ffmpeg -y -framerate {fps} -i {frames_dir}/%06d.png -c:v libx264 -pix_fmt yuv420p -movflags +faststart {out}`
 - Ses: `ffmpeg -y -i {video} -i {wav} -c:a aac -shortest {out}`
 
+**Kare dosyası adlandırma (sözleşme):** kareler `{frames_dir}/%06d.png` biçiminde **sıfır dolgulu 6 hane** adla yazılır (`000000.png`, `000001.png`, …). `encode_video` bu adlandırmayı varsayar; test de kareleri bu adla yazmalıdır.
+
 - [ ] **Step 1: Failing test yaz**
 
 ```rust
@@ -650,7 +655,7 @@ Expected: `piper.exe` + `tr_TR-dfki-medium.onnx` indirilir; "Piper kurulumu tama
 Run: `& 'services/storyboard-engine/vendor/piper/piper.exe' --model 'services/storyboard-engine/vendor/piper/models/tr_TR-dfki-medium.onnx' --output_file "$env:TEMP\emog-piper-test.wav"` (stdin: "Merhaba, bu bir sestir.")
 Expected: WAV dosyası oluşur (> 10 KB).
 
-- [ ] **Step 4: `.gitignore` güncelle** — kök `.gitignore`'a `services/storyboard-engine/target/` ve `services/storyboard-engine/vendor/` ekle (21 MB + 60 MB dosyalar repoya girmesin).
+- [ ] **Step 4: Ignore kurallarını doğrula** — `services/storyboard-engine/.gitignore` (Task 2'de oluşturuldu) `target/` ve `vendor/` satırlarını içermelidir. Kök `.gitignore` **değiştirilmez**. Doğrulama: `git status --short` çıktısında `services/storyboard-engine/target` veya `vendor` görünmemeli.
 
 - [ ] **Step 5: Commit**
 
@@ -695,11 +700,13 @@ git commit -m "build(engine): add piper installation script for Turkish narratio
     - `"providers"` / `"provider_order` default → `"storyboard,openai,stability,replicate,nvidia,local"`
 
 **`StoryboardProvider.generate` akışı ve döndürdüğü `result`:**
-1. `job.meta`'daki `storyboard` varsa onu kullan; yoksa `job.meta["storyboard_script"]` / `job.prompt` ile Task 12'deki `plan_storyboard` çağrılır.
+1. `job.meta["storyboard"]` **önceden hazırlanmış** storyboard varsa onu kullan. Yoksa `VideoProviderNotConfigured("storyboard planı hazır değil")` yükselt — **planner bağlama Task 12'de eklenir** (Task 11 tek başına test edilebilir kalsın diye bilinçli olarak ertelenmiştir).
 2. `client.health()` → başarısızsa **`EngineUnavailable` yakalanır ve `VideoProviderNotConfigured("storyboard motoru erişilebilir değil ...")` olarak yeniden yükseltilir** (istisna dönüşümü **sağlayıcı katmanındadır**; `_run_generation_impl` yalnızca `VideoProviderNotConfigured` tanır, `agent_app.storyboard.client` bağımlılığı kurmaz).
 3. `client.render(storyboard, fps=job.fps or 24, width=job.width, height=job.height)` → job_id; 2 sn aralıkla `client.status()` polling (maksimum 900 sn); `failed` → `RuntimeError(engine error)`.
 4. `client.fetch_video(job_id, media_root/"videos"/f"{job.id}.mp4")`.
 5. Dönen sözlük: `{"provider": "storyboard", "output": "<abs yol>", "relative_output": "videos/<job.id>.mp4", "renderer": "storyboard-2d", "fps": 24, "frames": N, "duration": D, "audio": {"engine": "piper|sapi|none", "enabled": true}, "storyboard": {...}, "engine_job_id": "...", "plan": {...}}`
+
+**Import biçimi (sözleşme):** `provider.py` istemciyi `from agent_app.storyboard.client import EngineClient` biçiminde **modül seviyesinde** adla içe aktarır; testler `patch("agent_app.storyboard.provider.EngineClient.health", ...)` ile değiştireceği için bu yazım zorunludur. `StoryboardProvider.available()` **bağlantı hatasında istisna fırlatmaz**, `False` döner (motor kapalıyken sağlayıcı seçimi sessizce devam etmelidir).
 
 - [ ] **Step 1: Failing test yaz** — `agent_app/tests_storyboard_engine.py`:
 
@@ -760,6 +767,7 @@ git commit -m "feat(video): storyboard provider talking to the Rust engine"
   - `agent_app/storyboard/prompts.py`:
     - `SYSTEM_PROMPT: str` — "Sen bir senaryo yazarsın. Yalnızca JSON döndür..." + kapalı şema alan listesi
     - `def build_user_prompt(prompt: str, *, duration: int, style: str, language: str, research: list[dict]) -> str`
+  - **Task 12 ayrıca `agent_app/storyboard/provider.py`'yi bağlar**: `StoryboardProvider.generate` artık `job.meta["storyboard"]` yoksa `plan_storyboard(prompt=job.prompt, duration=job.duration, user_script=job.meta.get("storyboard_script"), research=bool(job.meta.get("research")), style=job.meta.get("style") or "cinematic-2d")` çağırır ve dönen `meta`'yı sonuç sözlüğünün `plan` alanına yazar. `job.meta["storyboard"]` önceden hazırsa **planner hiç çağrılmaz** (birebir aynı senaryo yeniden kullanılır).
 
 **Kurallar:**
 - `user_script` verilirse: JSON ise doğrudan `validate_storyboard` → kaynak `user_script`; değilse `structure_user_script` → kaynak `user_script`. **Hiçbir durumda LLM çağrısı yapılmaz.**
@@ -862,7 +870,12 @@ class VideoHonestyTests(TestCase):
         # openai sağlayıcısı RuntimeError fırlatsın → meta["fallback_from"] == "openai"
 
     def test_not_configured_job_fails_without_local_fallback(self):
-        # nvidia → job.status == "failed", meta["not_configured"] True, output_path boş
+        # provider'ı AÇIKÇA "nvidia" ver (otomatik seçim test ortamında openai'ye düşer)
+        job = vg._generate_video_impl(prompt="x", user=self.user, duration=5, resolution=(160,120), provider="nvidia")
+        vg._run_generation_impl(str(job.id)); job.refresh_from_db()
+        self.assertEqual(job.status, "failed")
+        self.assertTrue(job.meta.get("not_configured"))
+        self.assertEqual(job.output_path, "")
 
     def test_storyboard_provider_is_preferred_when_engine_is_healthy(self):
         with patch("agent_app.storyboard.provider.EngineClient.health", return_value={"ok": True}):
@@ -931,7 +944,7 @@ Expected: `ok=true`, `renderer="storyboard-2d"`, `ffmpeg=true`, `tts` içinde `p
 
 - [ ] **Step 3: Django üzerinden gerçek video üret**
 
-Run: `& '.venv\Scripts\python.exe' manage.py shell -c "..."` ile `vg._generate_video_impl(prompt='bir bakkalcinin filmini yap', user=<kullanıcı>, duration=12, resolution=(1280,720), provider='storyboard')` + `vg._run_generation_impl(...)`.
+Worktree'de `db.sqlite3` **gitignore'lıdır** ve canlı geliştirme veritabanıyla paylaşılmaz; bu yüzden worktree'ye **kendi** veritabanını kur: `manage.py migrate --noinput` (yeni, boş `db.sqlite3`), ardından `manage.py shell` ile bir kullanıcı oluştur. Sonra `vg._generate_video_impl(prompt='bir bakkalcinin filmini yap', user=<kullanıcı>, duration=12, resolution=(1280,720), provider='storyboard')` + `vg._run_generation_impl(...)`.
 Expected: job `completed`, `job.meta["renderer"] == "storyboard-2d"`, `job.meta["audio"]["engine"]` (`piper`), `media/videos/<id>.mp4` dosyası var.
 
 - [ ] **Step 4: Çıktıyı görsel olarak doğrula**
