@@ -457,7 +457,7 @@ NVIDIA_TASK_MODELS = {
     "research": os.environ.get("NVIDIA_RESEARCH_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
     "coding": os.environ.get("NVIDIA_CODING_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
     "agent": os.environ.get("NVIDIA_AGENT_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
-    "fastest": os.environ.get("NVIDIA_FASTEST_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+    "fastest": os.environ.get("NVIDIA_FASTEST_MODEL", "nvidia/nemotron-3.5-bolt-e4b"),
     "multimodal": os.environ.get("NVIDIA_MULTIMODAL_MODEL", "meta/muse-glimmer-30b"),
     "glm_flash": os.environ.get("NVIDIA_GLM_MODEL", "z-ai/glm-5.3-flash"),
     "super_vl": os.environ.get("NVIDIA_SUPER_VL_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
