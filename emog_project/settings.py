@@ -453,11 +453,11 @@ OMNIROUTE = {
 # NOT: 550B artik 400 hatasi donuyor, lightning-30b 42s yavas.
 # Super 120B bu hesapta 404 donebilir. Cagrilabilen modeller: python manage.py check_provider --probe
 NVIDIA_TASK_MODELS = {
-    "default": os.environ.get("NVIDIA_DEFAULT_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
-    "research": os.environ.get("NVIDIA_RESEARCH_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
-    "coding": os.environ.get("NVIDIA_CODING_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
-    "agent": os.environ.get("NVIDIA_AGENT_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
-    "fastest": os.environ.get("NVIDIA_FASTEST_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
+    "default": os.environ.get("NVIDIA_DEFAULT_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+    "research": os.environ.get("NVIDIA_RESEARCH_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+    "coding": os.environ.get("NVIDIA_CODING_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+    "agent": os.environ.get("NVIDIA_AGENT_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+    "fastest": os.environ.get("NVIDIA_FASTEST_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
     "multimodal": os.environ.get("NVIDIA_MULTIMODAL_MODEL", "meta/muse-glimmer-30b"),
     "glm_flash": os.environ.get("NVIDIA_GLM_MODEL", "z-ai/glm-5.3-flash"),
     "super_vl": os.environ.get("NVIDIA_SUPER_VL_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
@@ -473,7 +473,7 @@ NVIDIA_TASK_MODELS = {
 NVIDIA_INTENT_MODEL = os.environ.get("NVIDIA_INTENT_MODEL", NVIDIA_TASK_MODELS.get("default"))
 
 # Chat fast-path icin dusuk TTFT modeli (sadece chat; build/execute'a dokunmaz)
-CHAT_FAST_MODEL = os.environ.get("CHAT_FAST_MODEL", os.environ.get("NVIDIA_FASTEST_MODEL", NVIDIA_TASK_MODELS.get("fastest", "nvidia/nemotron-3.5-lightning-30b-a3b")))
+CHAT_FAST_MODEL = os.environ.get("CHAT_FAST_MODEL", os.environ.get("NVIDIA_FASTEST_MODEL", "nvidia/nemotron-3.5-bolt-e4b"))
 _chat_fast_models_raw = os.environ.get("CHAT_FAST_MODELS", "") or ""
 CHAT_FAST_MODELS = [m.strip() for m in _chat_fast_models_raw.split(",") if m.strip()] or [CHAT_FAST_MODEL]
 
