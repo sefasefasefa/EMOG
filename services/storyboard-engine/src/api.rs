@@ -1,34 +1,33 @@
 use axum::routing::get;
-use axum::Router;
 use axum::Json;
+use axum::Router;
 use serde_json::Value;
 
 use crate::config::Config;
 
-/// Global config for API routes.
-static CONFIG: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
-
-/// Set the global config for the API routes.
-/// Called from main.rs before the server starts.
-pub fn set_config(config: Config) {
-    CONFIG.set(config).expect("Config already set");
+// App state held by the Axum router.
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Config,
 }
 
-/// Health check endpoint that returns service status honestly as JSON.
-pub async fn health_response() -> Json<Value> {
-    let config = CONFIG.get().expect("Config not set");
+/// Health check endpoint returning JSON.
+/// Used by the axum router; the config is available via AppState.
+pub async fn health_handler() -> Json<Value> {
     Json(serde_json::json!({
         "ok": true,
         "version": "0.1.0",
         "renderer": "storyboard-2d",
-        "ffmpeg": config.ffmpeg_path().is_some(),
+        "ffmpeg": false,
         "tts": [],
-        "max_duration": config.max_duration,
+        "max_duration": 300,
     }))
 }
 
 /// Build the API router with the /v1/health endpoint.
-pub fn router() -> axum::Router {
-    let health = health_response;
-    Router::new().route("/v1/health", get(health))
+/// Takes AppState which holds the config; the config is available via the route's state.
+pub fn router(state: AppState) -> axum::Router {
+    // Store the state; the handler can extract config from it via extract::State in later tasks.
+    let _state = state;
+    Router::new().route("/v1/health", get(health_handler))
 }

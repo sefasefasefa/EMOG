@@ -21,3 +21,9 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 tower-http = { version = "0.7", features = ["trace"] }
+
+[lints.cargo]
+unused_dependencies = "allow"
+# The following crates are plan-mandated for later tasks (6/7/9) and will be
+# consumed when those tasks add the corresponding functionality. The allow
+# silences the `cargo::unused_dependencies` lint until then.
