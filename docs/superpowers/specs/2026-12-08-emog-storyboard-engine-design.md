@@ -288,3 +288,71 @@ EMOG_STORYBOARD_MAX_DURATION=300
 | Faz 1 TTS arka ucu | **Piper Türkçe dahil**: `piper.exe` + `tr_TR` ses modeli kurulum adımı Faz 1'in parçası (indirme kullanıcı onayıyla; onay bu kararla verildi). SAPI yedek arka uç olarak kalır; `none` her zaman mümkündür. |
 
 Piper kurulumu tek seferlik bir adımdır: `piper.exe` (Windows build) + `tr_TR-fairvox-medium.onnx` (+ `.onnx.json`) indirilir ve `services/storyboard-engine/vendor/piper/` altına yerleştirilir. Motor Piper'ı **CLI olarak** çağırır (stdin → WAV); ses modeli/kurulum eksikse motor SAPI'ye düşer ve sonuçta `audio.engine` ile hangisinin kullanıldığı **dürüstçe** raporlanır. Altyazı her durumda üretilir.
+
+---
+
+## 12. Uygulama notları
+
+Uygulamadaki kurulum betiği repo kökündeki `scripts/setup_piper.ps1` dosyasıdır ve
+gerçek model adı `tr_TR-dfki-medium.onnx`'dir. Ayrıntılı kurulum, API ve lisans
+notları `services/storyboard-engine/README.md` içindedir.
+
+### Motoru başlatma
+
+Release derleme ve yerel motor başlatma, repo kökünden:
+
+```powershell
+& 'C:\Program Files\Git\bin\bash.exe' -lc "cargo build --release --manifest-path services/storyboard-engine/Cargo.toml"
+$env:EMOG_STORYBOARD_BIND = '127.0.0.1:8787'
+$env:EMOG_STORYBOARD_ENGINE_TOKEN = 'test-engine-token-local'
+$env:EMOG_STORYBOARD_FFMPEG = 'C:\Users\Administrator\Desktop\emog\.venv\Lib\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe'
+$proc = Start-Process -FilePath 'services/storyboard-engine/target/release/storyboard-engine.exe' `
+  -WorkingDirectory (Get-Location) `
+  -RedirectStandardOutput "$env:TEMP\storyboard-engine-stdout.log" `
+  -RedirectStandardError "$env:TEMP\storyboard-engine-stderr.log" `
+  -PassThru -WindowStyle Hidden
+$proc.Id
+```
+
+Piper başarılı çağrılarda da stderr'e yazabildiği için Windows PowerShell'de
+stdout/stderr'i ayrı dosyalara yönlendiren `Start-Process` yolu kullanılır. Aynı
+bind adresinde ikinci motor örneği başlatılmamalıdır.
+
+### Örnek HTTP çağrıları
+
+Health token gerektirmez. Diğer uçlar, motorda token ayarlı olduğundan aynı token'ı
+`X-Engine-Token` header'ında ister:
+
+```powershell
+curl.exe -sS http://127.0.0.1:8787/v1/health
+
+$storyboard = Get-Content 'services/storyboard-engine/tests/fixtures/storyboard_valid.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+$json = @{ storyboard = $storyboard; fps = 24; width = 640; height = 360 } | ConvertTo-Json -Depth 100 -Compress
+$requestPath = Join-Path $env:TEMP 'storyboard-render-request.json'
+[IO.File]::WriteAllText($requestPath, $json, (New-Object Text.UTF8Encoding($false)))
+$render = curl.exe -sS -X POST 'http://127.0.0.1:8787/v1/render' `
+  -H 'Content-Type: application/json' `
+  -H "X-Engine-Token: $env:EMOG_STORYBOARD_ENGINE_TOKEN" `
+  --data-binary "@$requestPath" | ConvertFrom-Json
+$render.job_id
+
+curl.exe -sS -H "X-Engine-Token: $env:EMOG_STORYBOARD_ENGINE_TOKEN" `
+  "http://127.0.0.1:8787/v1/render/$($render.job_id)"
+```
+
+### Django'nun motora bağlanması
+
+Django sürecinin ortamında şu gerçek settings anahtarları kullanılır:
+
+```powershell
+$env:EMOG_STORYBOARD_ENGINE_URL = 'http://127.0.0.1:8787'
+$env:EMOG_STORYBOARD_ENGINE_TOKEN = 'test-engine-token-local'
+$env:EMOG_STORYBOARD_TIMEOUT = '30'
+$env:EMOG_STORYBOARD_VIDEO_TIMEOUT = '300'
+```
+
+`EMOG_STORYBOARD_TIMEOUT` render/durum gibi genel HTTP çağrılarına,
+`EMOG_STORYBOARD_VIDEO_TIMEOUT` yalnızca MP4 indirmeye uygulanır. Sağlık probu
+`agent_app/storyboard/provider.py` içinde 2 saniyedir ve sağlık sonucu 5 saniye
+önbelleklenir. Django ile motor aynı `EMOG_STORYBOARD_ENGINE_TOKEN` değerini
+paylaşmalıdır; üretimde boş token bırakılmamalıdır.
