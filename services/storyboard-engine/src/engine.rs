@@ -12,6 +12,20 @@ use crate::timeline::build_timeline;
 
 const MEASUREMENT_CAP_SECONDS: f32 = 120.0;
 
+/// The storyboard's natural duration in seconds (sum of scene durations).
+pub(crate) fn natural_seconds(storyboard: &Storyboard) -> f64 {
+    storyboard
+        .scenes
+        .iter()
+        .map(|scene| f64::from(scene.duration))
+        .sum()
+}
+
+/// The authoritative frame count for a storyboard at a given fps.
+pub(crate) fn total_frames(storyboard: &Storyboard, fps: u32) -> usize {
+    (natural_seconds(storyboard) * f64::from(fps)).ceil() as usize
+}
+
 #[derive(Debug)]
 pub struct NarrationPlan {
     pub clips: Vec<TtsClip>,
@@ -212,13 +226,8 @@ fn render_blocking(
     let config = &state.config;
     let ffmpeg = config
         .ffmpeg_path()
-        .ok_or_else(|| "ffmpeg bulunamadı; configure EMOG_STORYBOARD_FFMPEG".to_owned())?;
-    let natural_seconds = storyboard
-        .scenes
-        .iter()
-        .map(|scene| f64::from(scene.duration))
-        .sum::<f64>();
-    let total_frames = (natural_seconds * f64::from(fps)).ceil() as usize;
+        .ok_or_else(|| "ffmpeg not found; configure EMOG_STORYBOARD_FFMPEG".to_owned())?;
+    let total_frames = total_frames(&storyboard, fps);
     if total_frames == 0 {
         return Err("render requires at least one frame".to_owned());
     }
@@ -324,13 +333,30 @@ fn render_blocking(
     Ok(())
 }
 
+/// Convert a measured duration to f32 without rounding below the measurement.
+///
+/// `ceil()` is insufficient: it rounds in f64, and the subsequent f32 cast can
+/// still round down. The audio builder truncates `(duration * sample_rate)` to
+/// a sample count, so such a downward conversion can lose the final sample and
+/// cut off the end of a sentence. Advancing by one f32 ULP when the cast rounds
+/// down keeps the declared duration at or above the measured duration and its
+/// sample count intact. A cast beyond the f32 range can produce infinity, so
+/// clamp that case and never advance f32::MAX to a non-finite value.
 fn seconds_at_least(seconds: f64) -> f32 {
     if !seconds.is_finite() || seconds <= 0.0 {
         return 0.0;
     }
     let value = seconds as f32;
-    if value.is_finite() && f64::from(value) < seconds {
-        f32::from_bits(value.to_bits() + 1)
+    if !value.is_finite() {
+        return f32::MAX;
+    }
+    if f64::from(value) < seconds {
+        let next = f32::from_bits(value.to_bits() + 1);
+        if next.is_finite() {
+            next
+        } else {
+            value
+        }
     } else {
         value
     }
@@ -341,6 +367,10 @@ fn wav_duration_seconds(wav: &[u8]) -> Result<f64, String> {
     Ok((data.pcm.len() / 2) as f64 / f64::from(data.sample_rate))
 }
 
+// `audio::parse_wav_pcm16_mono` is private (audio.rs:291) and `audio.rs` must not
+// be modified by this task, so the parser is mirrored here. Keep the validation
+// strictness identical to audio.rs:325-335 (byte_rate / block_align consistency);
+// otherwise measurement would accept a WAV that the final synthesis rejects.
 fn parse_wav_pcm16_mono(bytes: &[u8]) -> Result<WavData<'_>, String> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("invalid RIFF/WAVE header".to_owned());
@@ -365,11 +395,29 @@ fn parse_wav_pcm16_mono(bytes: &[u8]) -> Result<WavData<'_>, String> {
                 let channels = u16::from_le_bytes(bytes[start + 2..start + 4].try_into().unwrap());
                 let sample_rate =
                     u32::from_le_bytes(bytes[start + 4..start + 8].try_into().unwrap());
-                let bits = u16::from_le_bytes(bytes[start + 14..start + 16].try_into().unwrap());
-                if audio_format != 1 || channels != 1 || bits != 16 || sample_rate == 0 {
+                let byte_rate =
+                    u32::from_le_bytes(bytes[start + 8..start + 12].try_into().unwrap());
+                let block_align =
+                    u16::from_le_bytes(bytes[start + 12..start + 14].try_into().unwrap());
+                let bits_per_sample =
+                    u16::from_le_bytes(bytes[start + 14..start + 16].try_into().unwrap());
+                if audio_format != 1 || channels != 1 || bits_per_sample != 16 || sample_rate == 0 {
                     return Err(
                         "WAV must be mono 16-bit PCM with a non-zero sample rate".to_owned()
                     );
+                }
+                // Match audio.rs:325-335: reject internally inconsistent fmt chunks.
+                let expected_byte_rate = sample_rate
+                    .checked_mul(channels as u32)
+                    .and_then(|value| value.checked_mul(bits_per_sample as u32))
+                    .and_then(|value| value.checked_div(8))
+                    .ok_or_else(|| "WAV fmt chunk overflows".to_owned())?;
+                let expected_block_align = channels
+                    .checked_mul(bits_per_sample)
+                    .and_then(|value| value.checked_div(8))
+                    .ok_or_else(|| "WAV fmt chunk overflows".to_owned())?;
+                if byte_rate != expected_byte_rate || block_align != expected_block_align {
+                    return Err("WAV format is internally inconsistent".to_owned());
                 }
                 format = Some(sample_rate);
             }
@@ -394,8 +442,46 @@ fn parse_wav_pcm16_mono(bytes: &[u8]) -> Result<WavData<'_>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::mark_failed;
+    use super::{mark_failed, seconds_at_least};
     use crate::job::{JobStore, RenderJob};
+
+    #[test]
+    fn seconds_at_least_preserves_samples_and_stays_finite() {
+        for seconds in [
+            f64::MIN_POSITIVE,
+            0.1,
+            1.0,
+            1.000_000_000_000_000_2,
+            16_777_217.0,
+            f64::from(f32::MAX),
+        ] {
+            let rounded = seconds_at_least(seconds);
+            assert!(
+                f64::from(rounded) >= seconds,
+                "{rounded:?} must not be below {seconds:?}"
+            );
+        }
+
+        let sample_rate = 48_000_f64;
+        let speech_samples = 12_345_usize;
+        let measured = speech_samples as f64 / sample_rate;
+        let duration = seconds_at_least(measured);
+        assert!((f64::from(duration) * sample_rate) as usize >= speech_samples);
+
+        let extreme = seconds_at_least(f64::MAX);
+        assert!(
+            extreme.is_finite(),
+            "seconds_at_least(f64::MAX) produced {extreme}"
+        );
+        assert_eq!(extreme, f32::MAX);
+    }
+
+    #[test]
+    fn seconds_at_least_maps_invalid_inputs_to_zero() {
+        for seconds in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -1.0] {
+            assert_eq!(seconds_at_least(seconds), 0.0, "input: {seconds}");
+        }
+    }
 
     #[test]
     fn failed_job_errors_never_expose_the_output_path() {

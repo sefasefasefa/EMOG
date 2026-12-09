@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -509,29 +509,115 @@ async fn manifest_reports_real_audio_engine() {
     assert!(audio["truncated"].is_boolean());
 }
 
+fn has_absolute_path_pattern(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let windows_drive = bytes.windows(3).any(|window| {
+        window[0].is_ascii_alphabetic() && window[1] == b':' && matches!(window[2], b'\\' | b'/')
+    });
+    let posix_root = bytes.iter().enumerate().any(|(index, byte)| {
+        *byte == b'/'
+            && (index == 0
+                || matches!(
+                    bytes[index - 1],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'=' | b'(' | b'[' | b'{' | b'\'' | b'"'
+                ))
+            && bytes
+                .get(index + 1)
+                .is_some_and(|next| !next.is_ascii_whitespace())
+    });
+    windows_drive || posix_root || text.starts_with(r"\\")
+}
+
+fn find_path_leak(value: &Value, job_dir: &Path, output: &Path) -> Option<String> {
+    fn normalize(text: &str) -> String {
+        text.replace('\\', "/").to_ascii_lowercase()
+    }
+
+    fn inspect_text(text: &str, forbidden: &[String]) -> Option<String> {
+        let normalized = normalize(text);
+        if forbidden.iter().any(|part| normalized.contains(part)) || has_absolute_path_pattern(text)
+        {
+            Some(text.to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn scan(value: &Value, forbidden: &[String]) -> Option<String> {
+        match value {
+            Value::Object(object) => object.iter().find_map(|(key, value)| {
+                inspect_text(key, forbidden).or_else(|| scan(value, forbidden))
+            }),
+            Value::Array(array) => array.iter().find_map(|value| scan(value, forbidden)),
+            Value::String(text) => inspect_text(text, forbidden),
+            _ => None,
+        }
+    }
+
+    let mut forbidden = vec![
+        normalize(&job_dir.to_string_lossy()),
+        normalize(&output.to_string_lossy()),
+    ];
+    if let Some(file_name) = output.file_name() {
+        forbidden.push(normalize(&file_name.to_string_lossy()));
+    }
+    scan(value, &forbidden)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manifest_never_exposes_output_path() {
     let (server, jobs) = spawn_server(test_config()).await;
+    let job_dir = PathBuf::from(r"C:\secret");
+    let output = job_dir.join("server-output.mp4");
     let mut job = manual_job("private-output", "running");
-    job.output = Some(PathBuf::from(r"C:\secret\server-output.mp4"));
-    job.manifest = Some(json!({"renderer": "storyboard-2d"}));
+    job.output = Some(output.clone());
+    job.manifest = Some(json!({
+        "renderer": "storyboard-2d",
+        "fps": 2,
+        "frames": 2,
+        "duration": 1.0,
+        "audio": {"engine": "none", "enabled": false, "truncated": false},
+        "storyboard": storyboard(false),
+    }));
     jobs.insert(job);
     let response = get(&server, "/v1/render/private-output", None).await;
     assert_eq!(response.status, 200);
     let payload = response.json();
     let object = payload.as_object().unwrap();
     assert_eq!(
-        object
-            .keys()
-            .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>(),
+        object.keys().map(String::as_str).collect::<BTreeSet<_>>(),
         ["error", "manifest", "progress", "status"]
             .into_iter()
             .collect()
     );
-    let serialized = payload.to_string();
-    assert!(!serialized.contains("secret"));
-    assert!(!serialized.contains("server-output.mp4"));
+    assert_eq!(
+        payload["manifest"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        [
+            "audio",
+            "duration",
+            "fps",
+            "frames",
+            "renderer",
+            "storyboard"
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert!(payload["error"].is_null() || payload["error"].is_string());
+    assert_eq!(find_path_leak(&payload, &job_dir, &output), None);
+
+    assert!(find_path_leak(&json!({"error": "server-output.mp4"}), &job_dir, &output).is_some());
+    assert!(find_path_leak(
+        &json!({"manifest": {"nested": [{"detail": "write /var/private/other.bin"}]}}),
+        &job_dir,
+        &output
+    )
+    .is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -614,9 +700,10 @@ async fn missing_ffmpeg_marks_job_failed_instead_of_running_forever() {
     let job_id = submit_render(&server, &render_body(false)).await;
     let status = wait_for_terminal(&server, &job_id).await;
     assert_eq!(status["status"], "failed");
-    assert!(status["error"]
-        .as_str()
-        .is_some_and(|message| message.contains("ffmpeg")));
+    assert_eq!(
+        status["error"],
+        "ffmpeg not found; configure EMOG_STORYBOARD_FFMPEG"
+    );
     assert!(jobs.get(&job_id).unwrap().output.is_none());
     let video = get(&server, &format!("/v1/render/{job_id}/video"), None).await;
     assert_eq!(video.status, 409);
@@ -677,6 +764,41 @@ fn wav_measurement_walks_riff_chunks() {
 }
 
 #[test]
+fn wav_measurement_rejects_inconsistent_byte_rate_and_block_align() {
+    for (field, byte_rate, block_align) in [
+        ("byte_rate", 44_100_u32, 2_u16),
+        ("block_align", 88_200_u32, 1_u16),
+    ] {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&0_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&44_100_u32.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4_u32.to_le_bytes());
+        wav.extend_from_slice(&1_000_i16.to_le_bytes());
+        wav.extend_from_slice(&0_i16.to_le_bytes());
+        let riff_size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+        let error = match measure_speech_seconds(&wav) {
+            Ok(measured) => {
+                panic!("WAV with inconsistent {field} was accepted: measured {measured} seconds")
+            }
+            Err(error) => error,
+        };
+        assert_eq!(error, "WAV format is internally inconsistent");
+    }
+}
+
+#[test]
 fn narration_is_measured_shifted_and_padded_without_overlap() {
     let config = test_config();
     assert!(available_engines(&config).contains(&TtsEngine::Piper));
@@ -693,6 +815,7 @@ fn narration_is_measured_shifted_and_padded_without_overlap() {
     assert_eq!(plan.clips.len(), 2);
     assert_eq!(plan.measured_durations.len(), 2);
     assert_eq!(plan.clips[0].start, 0.0);
+    // The measured 5.375 s narration leaves a 10x margin over this 0.5 s slot.
     assert!(plan.measured_durations[0] > 0.5, "test must force a shift");
     for (clip, measured) in plan.clips.iter().zip(&plan.measured_durations) {
         assert!(clip.duration + 0.000_01 >= *measured);

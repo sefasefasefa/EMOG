@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::audio::available_engines;
 use crate::config::Config;
-use crate::engine::run_render;
+use crate::engine::{natural_seconds, run_render, total_frames};
 use crate::job::{JobStore, RenderJob};
 use crate::schema::parse_storyboard;
 
@@ -197,25 +197,22 @@ fn validate_render_limits(
         }
     }
 
-    let natural_seconds = storyboard
-        .scenes
-        .iter()
-        .map(|scene| f64::from(scene.duration))
-        .sum::<f64>();
+    let natural_seconds = natural_seconds(storyboard);
     if natural_seconds > f64::from(config.max_duration) {
         return Err(format!(
             "storyboard duration {natural_seconds:.3}s exceeds the configured duration limit of {}s",
             config.max_duration
         ));
     }
-    let total_frames = (natural_seconds * f64::from(fps)).ceil();
-    if total_frames > f64::from(config.max_frames) {
+    let total_frames = total_frames(storyboard, fps);
+    // Validation compares in f64; rendering consumes the same count as usize.
+    if (total_frames as f64) > f64::from(config.max_frames) {
         return Err(format!(
             "render requires {total_frames} frames, exceeding the configured frame limit of {}",
             config.max_frames
         ));
     }
-    Ok(total_frames as usize)
+    Ok(total_frames)
 }
 
 fn new_job_id() -> String {
@@ -291,8 +288,9 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::health_response;
+    use super::{health_response, validate_render_limits};
     use crate::config::test_config;
+    use crate::engine::{natural_seconds, total_frames};
     use serde_json::{json, Value};
     use std::fs;
     use std::path::PathBuf;
@@ -309,6 +307,48 @@ mod tests {
         ));
         fs::create_dir(&dir).expect("test temp directory must be created");
         dir
+    }
+
+    #[test]
+    fn validation_uses_the_shared_frame_budget() {
+        let scenes = [1.25, 2.5]
+            .iter()
+            .enumerate()
+            .map(|(index, duration)| {
+                json!({
+                    "id": format!("scene-{index}"),
+                    "location": "Bakkal",
+                    "time": "dawn",
+                    "mood": "dingin",
+                    "shot": "wide",
+                    "duration": duration,
+                    "background": {"kind": "shop", "palette": ["#f2c14e"]},
+                    "camera": {"move": "static", "intensity": 0.0},
+                    "beats": []
+                })
+            })
+            .collect::<Vec<_>>();
+        let input = json!({
+            "version": 1,
+            "title": "Frame budget",
+            "logline": "Validation and rendering must agree",
+            "language": "tr",
+            "style": "cinematic-2d",
+            "characters": [],
+            "scenes": scenes,
+            "audio": {"tts": false, "voice": null, "rate": 1.0, "music": false}
+        });
+        let storyboard = crate::schema::parse_storyboard(&input.to_string()).unwrap();
+        let mut config = test_config();
+        config.max_duration = 4;
+        config.max_frames = 8;
+
+        assert_eq!(natural_seconds(&storyboard), 3.75);
+        assert_eq!(total_frames(&storyboard, 2), 8);
+        assert_eq!(
+            validate_render_limits(&storyboard, 2, 64, 64, &config),
+            Ok(8)
+        );
     }
 
     #[test]
