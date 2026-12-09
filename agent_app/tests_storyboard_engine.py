@@ -1,3 +1,4 @@
+import copy
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,22 +10,8 @@ from agent_app import views
 from agent_app.storyboard.schema import StoryboardError, validate_storyboard
 
 
-FIXTURE_DIR = (
-    Path(__file__).resolve().parents[2]
-    / "services"
-    / "storyboard-engine"
-    / "tests"
-    / "fixtures"
-)
-if not FIXTURE_DIR.is_dir():
-    # Bu checkout'ta test dosyasi depo kokunun dogrudan bir altindadir.
-    FIXTURE_DIR = (
-        Path(__file__).resolve().parents[1]
-        / "services"
-        / "storyboard-engine"
-        / "tests"
-        / "fixtures"
-    )
+# agent_app/tests_storyboard_engine.py -> parents[0]=agent_app, parents[1]=depo koku
+FIXTURE_DIR = Path(__file__).resolve().parents[1] / "services" / "storyboard-engine" / "tests" / "fixtures"
 
 
 class LlmModelAvailabilityTests(SimpleTestCase):
@@ -129,6 +116,8 @@ class StoryboardSchemaTests(SimpleTestCase):
 
     def test_valid_fixture_is_returned_unchanged(self):
         data = self.load_fixture("storyboard_valid.json")
+        snapshot = copy.deepcopy(data)
         result = validate_storyboard(data)
-        self.assertEqual(result, data)
-        self.assertEqual(result["scenes"][0]["duration"], data["scenes"][0]["duration"])
+        self.assertEqual(result, snapshot)
+        self.assertEqual(data, snapshot)
+        self.assertIs(result, data)
