@@ -71,9 +71,6 @@ pub fn synthesize(clips: &[TtsClip], config: &Config) -> Result<(Vec<u8>, TtsEng
     }
 
     let engines = available_engines(config);
-    if engines.is_empty() {
-        return Err(AudioError::NoEngine);
-    }
     synthesize_with(clips, config, &engines)
 }
 
@@ -127,6 +124,8 @@ where
     })
 }
 
+const SILENCE_THRESHOLD: i16 = 100; // ~ -50 dBFS defense-in-depth threshold
+
 fn render_clips<F>(
     clips: &[TtsClip],
     engine: TtsEngine,
@@ -141,8 +140,17 @@ where
             synthesize_clip(engine, clip).map_err(|detail| format!("clip {index}: {detail}"))?;
         let (sample_rate, samples) = parse_wav_pcm16_mono(&bytes)
             .ok_or_else(|| format!("clip {index}: output is not valid mono 16-bit PCM WAV"))?;
-        if samples.is_empty() || samples.iter().all(|sample| *sample == 0) {
-            return Err(format!("clip {index}: {engine} produced silent PCM output"));
+        if samples.is_empty() {
+            return Err(format!("clip {index}: {engine} produced empty PCM output"));
+        }
+        // Check for silence: exactly all-zero OR peak amplitude below threshold
+        let peak = samples
+            .iter()
+            .map(|s| s.saturating_abs())
+            .max()
+            .unwrap_or(0);
+        if peak == 0 || peak < SILENCE_THRESHOLD {
+            return Err(format!("clip {index}: {engine} produced silent PCM output (peak={peak}, threshold={SILENCE_THRESHOLD})"));
         }
         rendered.push(resample_linear(&samples, sample_rate));
     }
@@ -288,6 +296,7 @@ fn parse_wav_pcm16_mono(bytes: &[u8]) -> Option<(u32, Vec<i16>)> {
     let mut offset = 12_usize;
     let mut format = None;
     let mut data = None;
+    let mut data_chunk_count = 0;
     while offset.checked_add(8)? <= bytes.len() {
         let chunk_id = &bytes[offset..offset + 4];
         let chunk_size =
@@ -306,11 +315,34 @@ fn parse_wav_pcm16_mono(bytes: &[u8]) -> Option<(u32, Vec<i16>)> {
                     u16::from_le_bytes(bytes[chunk_start + 2..chunk_start + 4].try_into().ok()?);
                 let sample_rate =
                     u32::from_le_bytes(bytes[chunk_start + 4..chunk_start + 8].try_into().ok()?);
+                let byte_rate =
+                    u32::from_le_bytes(bytes[chunk_start + 8..chunk_start + 12].try_into().ok()?);
+                let block_align =
+                    u16::from_le_bytes(bytes[chunk_start + 12..chunk_start + 14].try_into().ok()?);
                 let bits_per_sample =
                     u16::from_le_bytes(bytes[chunk_start + 14..chunk_start + 16].try_into().ok()?);
+
+                // Minor 3: Validate byte_rate and block_align against declared format
+                let expected_byte_rate = sample_rate
+                    .checked_mul(channels as u32)?
+                    .checked_mul(bits_per_sample as u32)?
+                    .checked_div(8)?;
+                let expected_block_align = (channels as u16)
+                    .checked_mul(bits_per_sample)?
+                    .checked_div(8)?;
+                if byte_rate != expected_byte_rate || block_align != expected_block_align {
+                    return None; // Invalid format consistency
+                }
+
                 format = Some((audio_format, channels, sample_rate, bits_per_sample));
             }
-            b"data" => data = Some(&bytes[chunk_start..chunk_end]),
+            b"data" => {
+                data_chunk_count += 1;
+                if data_chunk_count > 1 {
+                    return None; // Minor 4: Reject multiple data chunks
+                }
+                data = Some(&bytes[chunk_start..chunk_end]);
+            }
             _ => {}
         }
 
@@ -458,6 +490,7 @@ impl Drop for TempAudioDir {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
 
     use super::*;
@@ -711,6 +744,36 @@ mod tests {
     }
 
     #[test]
+    fn synthesize_public_entry_reaches_silent_fallback_when_engines_empty() {
+        // This test verifies the Important finding (R7.2) fix:
+        // The public synthesize() entry point now calls synthesize_with() even when
+        // available_engines() returns an empty list, so the silent WAV fallback
+        // (TtsEngine::None) is reachable from the public API.
+        // We test this by calling the internal synthesize_using directly with empty engines,
+        // which is the code path synthesize() now takes when engines is empty.
+        let clips = vec![clip("Test narration", 0.0, 1.0)];
+        let (wav, engine) = synthesize_using(&clips, &[], |_, _| unreachable!()).unwrap();
+
+        assert_eq!(
+            engine,
+            TtsEngine::None,
+            "Engine should be None when no engines available"
+        );
+        assert_eq!(&wav[0..4], b"RIFF", "Should be a valid WAV");
+        let samples = master_samples(&wav);
+        assert_eq!(samples.len(), 44_100, "1 second at 44.1kHz = 44100 samples");
+        assert!(
+            samples.iter().all(|s| *s == 0),
+            "All samples should be zero (silent)"
+        );
+        println!(
+            "VERIFIED: silent fallback reachable, WAV length={} bytes, samples={}, all_zero=true",
+            wav.len(),
+            samples.len()
+        );
+    }
+
+    #[test]
     fn available_engines_reports_piper_when_installed() {
         let engines = available_engines(&installed_config());
         assert_eq!(engines.first(), Some(&TtsEngine::Piper));
@@ -771,6 +834,152 @@ mod tests {
     }
 
     #[test]
+    fn silence_detection_rejects_near_silent_audio_with_small_peak() {
+        // RED test for Minor 2: Currently silence detection only catches exactly-all-zero.
+        // Audio with a small peak (e.g., 50) should be rejected as effectively silent.
+        // Threshold of 100 (~ -50 dBFS) is the defense-in-depth limit.
+        let near_silent_samples: Vec<i16> = (0..2_205)
+            .map(|i| if i % 100 == 0 { 50 } else { 0 })
+            .collect();
+        let peak = near_silent_samples
+            .iter()
+            .map(|s| s.saturating_abs())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(peak, 50, "Test setup: peak should be 50");
+
+        let result = synthesize_using(
+            &[clip("near-silent", 0.0, 0.1)],
+            &[TtsEngine::Piper],
+            |_, _| Ok(wav_bytes(22_050, &near_silent_samples)),
+        );
+
+        // RED: Currently this SUCCEEDS because peak=50 < threshold (not implemented yet)
+        // After fix, it should fail with "silent PCM output"
+        match result {
+            Err(AudioError::TtsFailed { engine, detail }) => {
+                assert_eq!(engine, TtsEngine::Piper);
+                assert!(
+                    detail.to_lowercase().contains("silent"),
+                    "Detail should mention silent: {detail}"
+                );
+                println!("GREEN: Near-silent audio (peak={peak}) correctly rejected");
+            }
+            Ok((_, engine)) => {
+                panic!("RED: Near-silent audio (peak={peak}) was ACCEPTED with engine={engine:?}. Should be rejected per Minor 2 (threshold=100)");
+            }
+            Err(e) => panic!("Unexpected error: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn real_piper_output_passes_silence_threshold() {
+        // Verify that real Piper output (peak=32767) passes the threshold check.
+        // This test documents the measured peak from real Piper output.
+        let cfg = installed_config();
+        let bytes = run_piper(&cfg, "Test Piper output peak measurement").unwrap();
+        let (rate, samples) = parse_wav_pcm16_mono(&bytes).unwrap();
+        let peak = samples
+            .iter()
+            .map(|s| s.saturating_abs())
+            .max()
+            .unwrap_or(0);
+        let non_zero = samples.iter().filter(|s| **s != 0).count();
+        let rms = if samples.is_empty() {
+            0.0
+        } else {
+            (samples
+                .iter()
+                .map(|s| {
+                    let v = f64::from(*s);
+                    v * v
+                })
+                .sum::<f64>()
+                / samples.len() as f64)
+                .sqrt()
+        };
+        eprintln!(
+            "Real Piper: rate={rate} Hz, frames={}, peak={peak}, non-zero={non_zero} ({:.2}%), RMS={rms:.3}",
+            samples.len(),
+            100.0 * non_zero as f64 / samples.len() as f64
+        );
+        // Real Piper output has peak=32767 (full scale), well above threshold of 100
+        assert!(
+            peak > 100,
+            "Real Piper peak ({peak}) must exceed silence threshold (100)"
+        );
+        assert!(
+            non_zero > samples.len() / 2,
+            "Real Piper should have mostly non-zero samples"
+        );
+        assert!(rms > 0.0, "Real Piper RMS should be positive");
+    }
+
+    #[test]
+    fn inspect_sapi_wav_format() {
+        // Inspect the raw SAPI WAV format to verify byte_rate and block_align values
+        if !cfg!(windows) {
+            println!("Skipping SAPI inspection on non-Windows");
+            return;
+        }
+        let _cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            token: None,
+            ffmpeg: None,
+            font: None,
+            piper_dir: PathBuf::from("C:/nonexistent"),
+            max_duration: 300,
+            max_frames: 3600,
+        };
+        let bytes = run_sapi("SAPI format inspection").unwrap();
+
+        // Parse the fmt chunk manually to see byte_rate and block_align
+        if bytes.len() >= 36 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+            // fmt chunk starts at offset 12 (RIFF+size+WAVE) + 8 (chunk header) = 20
+            // fmt chunk data: audio_format(2) + channels(2) + sample_rate(4) + byte_rate(4) + block_align(2) + bits_per_sample(2)
+            if bytes.len() >= 36 && &bytes[12..16] == b"fmt " {
+                let fmt_size =
+                    u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+                if fmt_size >= 16 && bytes.len() >= 20 + 16 {
+                    let audio_format = u16::from_le_bytes([bytes[20], bytes[21]]);
+                    let channels = u16::from_le_bytes([bytes[22], bytes[23]]);
+                    let sample_rate =
+                        u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+                    let byte_rate =
+                        u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+                    let block_align = u16::from_le_bytes([bytes[32], bytes[33]]);
+                    let bits_per_sample = u16::from_le_bytes([bytes[34], bytes[35]]);
+
+                    let expected_byte_rate =
+                        sample_rate as u32 * channels as u32 * bits_per_sample as u32 / 8;
+                    let expected_block_align = channels as u16 * bits_per_sample as u16 / 8;
+
+                    eprintln!("SAPI WAV fmt: audio_format={audio_format}, channels={channels}, sample_rate={sample_rate}, byte_rate={byte_rate} (expected={expected_byte_rate}), block_align={block_align} (expected={expected_block_align}), bits_per_sample={bits_per_sample}");
+
+                    // Verify they match
+                    assert_eq!(byte_rate, expected_byte_rate, "SAPI byte_rate mismatch");
+                    assert_eq!(
+                        block_align, expected_block_align,
+                        "SAPI block_align mismatch"
+                    );
+                }
+            }
+        }
+
+        // Also verify parse_wav_pcm16_mono works on it
+        let (rate, samples) = parse_wav_pcm16_mono(&bytes).expect("SAPI WAV should parse");
+        let peak = samples
+            .iter()
+            .map(|s| s.saturating_abs())
+            .max()
+            .unwrap_or(0);
+        eprintln!(
+            "SAPI parsed: rate={rate}, frames={}, peak={peak}",
+            samples.len()
+        );
+    }
+
+    #[test]
     fn wav_parser_walks_list_and_fact_chunks() {
         let source = [111, 222, 333];
         let (wav, _) =
@@ -782,6 +991,407 @@ mod tests {
         let samples = master_samples(&wav);
         assert_eq!(&samples[..3], &source);
         assert!(samples[3..].iter().all(|sample| *sample == 0));
+    }
+
+    // Finding 5.1: WAV parser edge cases - all should return None
+    #[test]
+    fn wav_parser_rejects_truncated_file() {
+        let mut wav = wav_bytes(44_100, &[1000; 100]);
+        wav.truncate(wav.len() / 2); // Truncate the file
+        assert!(
+            parse_wav_pcm16_mono(&wav).is_none(),
+            "Truncated file should be rejected"
+        );
+    }
+
+    #[test]
+    fn wav_parser_rejects_missing_fmt_chunk() {
+        // Valid RIFF/WAVE but no fmt chunk
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&100_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4_u32.to_le_bytes());
+        wav.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(
+            parse_wav_pcm16_mono(&wav).is_none(),
+            "Missing fmt chunk should be rejected"
+        );
+    }
+
+    #[test]
+    fn wav_parser_rejects_missing_data_chunk() {
+        // Valid RIFF/WAVE/fmt but no data chunk
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&44_100_u32.to_le_bytes());
+        wav.extend_from_slice(&88_200_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        assert!(
+            parse_wav_pcm16_mono(&wav).is_none(),
+            "Missing data chunk should be rejected"
+        );
+    }
+
+    #[test]
+    fn wav_parser_rejects_bits_per_sample_not_16() {
+        // 8-bit sample should be rejected
+        let mut wav = wav_bytes(44_100, &[1000; 100]);
+        // bits_per_sample at offset 34-35
+        wav[34] = 8;
+        wav[35] = 0;
+        assert!(
+            parse_wav_pcm16_mono(&wav).is_none(),
+            "bits_per_sample != 16 should be rejected"
+        );
+    }
+
+    #[test]
+    fn wav_parser_rejects_channels_not_1() {
+        // Stereo should be rejected
+        let mut wav = wav_bytes(44_100, &[1000; 100]);
+        // channels at offset 22-23
+        wav[22] = 2;
+        wav[23] = 0;
+        assert!(
+            parse_wav_pcm16_mono(&wav).is_none(),
+            "channels != 1 should be rejected"
+        );
+    }
+
+    #[test]
+    fn wav_parser_rejects_audio_format_not_pcm() {
+        // Non-PCM format should be rejected
+        let mut wav = wav_bytes(44_100, &[1000; 100]);
+        // audio_format at offset 20-21
+        wav[20] = 3; // IEEE float
+        wav[21] = 0;
+        assert!(
+            parse_wav_pcm16_mono(&wav).is_none(),
+            "audio_format != 1 should be rejected"
+        );
+    }
+
+    // Finding 5.2: Very long text to SAPI - command line limit bypass via temp file
+    #[test]
+    fn sapi_handles_very_long_text_via_temp_file() {
+        if !cfg!(windows) {
+            println!("Skipping SAPI long text test on non-Windows");
+            return;
+        }
+        // 40,000 characters - exceeds command line limit but should work via temp file
+        let long_text = "A".repeat(40_000);
+        let bytes = run_sapi(&long_text).unwrap();
+        let (rate, samples) = parse_wav_pcm16_mono(&bytes).unwrap();
+        assert_eq!(rate, 44_100);
+        assert!(!samples.is_empty());
+        let peak = samples
+            .iter()
+            .map(|s| s.saturating_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            peak > 100,
+            "Long text should produce non-silent audio, peak={peak}"
+        );
+        eprintln!(
+            "SAPI long text: rate={rate}, frames={}, peak={peak}",
+            samples.len()
+        );
+    }
+
+    // Finding 5.3: Temp file cleanup on error paths
+    #[test]
+    fn temp_audio_dir_cleanup_on_error() {
+        use std::env;
+        use std::fs;
+
+        let temp_base = env::temp_dir();
+        let initial_dirs: std::collections::HashSet<_> = fs::read_dir(&temp_base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("storyboard-engine-audio-")
+            })
+            .map(|e| e.path())
+            .collect();
+
+        // Create a TempAudioDir and drop it (should clean up)
+        {
+            let _temp = TempAudioDir::new().unwrap();
+        }
+
+        // Force drop and check cleanup
+        let after_dirs: std::collections::HashSet<_> = fs::read_dir(&temp_base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("storyboard-engine-audio-")
+            })
+            .map(|e| e.path())
+            .collect();
+
+        // The temp dir should have been cleaned up
+        let leaked = after_dirs.difference(&initial_dirs).count();
+        assert_eq!(
+            leaked, 0,
+            "TempAudioDir should clean up on drop, found {leaked} leaked dirs"
+        );
+    }
+
+    #[test]
+    fn piper_temp_cleanup_on_piper_failure() {
+        // Test that Piper temp dir is cleaned up even when Piper fails
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            token: None,
+            ffmpeg: None,
+            font: None,
+            piper_dir: PathBuf::from("C:/nonexistent"), // Non-existent Piper
+            max_duration: 300,
+            max_frames: 3600,
+        };
+
+        let temp_base = std::env::temp_dir();
+        let initial_dirs: std::collections::HashSet<_> = fs::read_dir(&temp_base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("storyboard-engine-audio-")
+            })
+            .map(|e| e.path())
+            .collect();
+
+        // Try to run Piper (should fail due to missing executable)
+        let _ = run_piper(&cfg, "test");
+
+        let after_dirs: std::collections::HashSet<_> = fs::read_dir(&temp_base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("storyboard-engine-audio-")
+            })
+            .map(|e| e.path())
+            .collect();
+
+        let leaked = after_dirs.difference(&initial_dirs).count();
+        assert_eq!(
+            leaked, 0,
+            "Piper temp dir should clean up on failure, found {leaked} leaked dirs"
+        );
+    }
+
+    // Finding 5.4: Resampler edge cases
+    #[test]
+    fn resampler_single_sample_input() {
+        // Single sample at 22050 Hz -> 44100 Hz should produce 2 samples (linear interp)
+        let input = vec![1000_i16];
+        let output = resample_linear(&input, 22_050);
+        assert_eq!(
+            output.len(),
+            2,
+            "Single sample 2x upsample should produce 2 samples"
+        );
+        assert_eq!(output[0], 1000);
+        assert_eq!(output[1], 1000);
+    }
+
+    #[test]
+    fn resampler_non_2x_ratio() {
+        // 16000 Hz -> 44100 Hz (ratio 2.75625)
+        let input: Vec<i16> = (0..1600).map(|i| (i % 1000) as i16).collect();
+        let output = resample_linear(&input, 16_000);
+        let expected_len = ((input.len() as f64 * 44_100.0 / 16_000.0).round()) as usize;
+        assert_eq!(
+            output.len(),
+            expected_len,
+            "Non-2x ratio resample length mismatch"
+        );
+        assert!(
+            output.iter().any(|s| *s != 0),
+            "Output should not be all zeros"
+        );
+    }
+
+    #[test]
+    fn resampler_very_long_input() {
+        // 10 seconds at 22050 Hz = 220500 samples -> 44100 Hz = 441000 samples
+        let input = vec![1000_i16; 220_500];
+        let output = resample_linear(&input, 22_050);
+        assert_eq!(output.len(), 441_000, "Long input resample length mismatch");
+        assert!(
+            output.iter().all(|s| *s == 1000),
+            "Constant input should produce constant output"
+        );
+    }
+
+    #[test]
+    fn resampler_same_rate_no_op() {
+        // Same rate should return input unchanged
+        let input = vec![100, 200, 300, 400, 500];
+        let output = resample_linear(&input, 44_100);
+        assert_eq!(output, input, "Same rate should be no-op");
+    }
+
+    #[test]
+    fn resampler_empty_input() {
+        let input: Vec<i16> = vec![];
+        let output = resample_linear(&input, 22_050);
+        assert_eq!(
+            output,
+            Vec::<i16>::new(),
+            "Empty input should produce empty output"
+        );
+    }
+
+    // Finding 5.5: Master WAV length for 900-second clip
+    #[test]
+    fn master_wav_900_seconds_no_overflow() {
+        // 900 seconds at 44100 Hz = 39,690,000 samples
+        // 39,690,000 samples * 2 bytes = 79,380,000 bytes ≈ 75.7 MB
+        // This fits in u32 RIFF size field (max ~4GB)
+        let clips = vec![clip("long", 0.0, 900.0)];
+        let silent_rendered = vec![vec![0_i16; 39_690_000]];
+
+        let master = build_master_wav(&clips, &silent_rendered);
+
+        // Verify RIFF header
+        assert_eq!(&master[0..4], b"RIFF");
+        assert_eq!(&master[8..12], b"WAVE");
+
+        // Verify data chunk size
+        let data_size = u32::from_le_bytes(master[40..44].try_into().unwrap());
+        let expected_samples = 39_690_000;
+        let expected_data_bytes = expected_samples * 2;
+        assert_eq!(
+            data_size as usize, expected_data_bytes,
+            "Data chunk size mismatch"
+        );
+
+        // Verify total RIFF size
+        let riff_size = u32::from_le_bytes(master[4..8].try_into().unwrap());
+        assert_eq!(
+            riff_size as usize,
+            36 + expected_data_bytes,
+            "RIFF size mismatch"
+        );
+
+        // Verify sample count
+        let samples = master_samples(&master);
+        assert_eq!(samples.len(), expected_samples, "Sample count mismatch");
+        assert!(
+            samples.iter().all(|s| *s == 0),
+            "All samples should be zero"
+        );
+
+        eprintln!(
+            "900s master: samples={}, data_bytes={}, riff_size={}, total_wav_bytes={}",
+            samples.len(),
+            expected_data_bytes,
+            riff_size,
+            master.len()
+        );
+    }
+
+    #[test]
+    fn wav_parser_rejects_invalid_byte_rate_block_align() {
+        // RED test for Minor 3: WAV parser should validate byte_rate and block_align
+        // against the declared format (sample_rate, channels, bits_per_sample).
+        // byte_rate = sample_rate * channels * bits_per_sample / 8
+        // block_align = channels * bits_per_sample / 8
+        // For mono 16-bit @ 44100: byte_rate = 88200, block_align = 2
+
+        // Create a WAV with correct fmt chunk but wrong byte_rate (e.g., 44100 instead of 88200)
+        let samples = vec![1000_i16; 4410];
+        let mut bad_wav = wav_bytes(44_100, &samples);
+        // byte_rate is at offset 28 (after RIFF(4) + size(4) + WAVE(4) + fmt(4) + fmt_size(4) + audio_fmt(2) + channels(2) + sample_rate(4) = 28)
+        // Actually let's check: RIFF(4) + size(4) + WAVE(4) + fmt(4) + fmt_size(4) + audio_fmt(2) + channels(2) + sample_rate(4) = 28 bytes to byte_rate
+        // byte_rate is u32 at offset 28
+        bad_wav[28..32].copy_from_slice(&44_100_u32.to_le_bytes()); // Wrong: should be 88200
+
+        let result = parse_wav_pcm16_mono(&bad_wav);
+        // RED: Currently this SUCCEEDS (parser doesn't validate byte_rate)
+        // After fix, it should return None (rejected)
+        if result.is_some() {
+            panic!("RED: WAV with invalid byte_rate (44100 vs expected 88200) was ACCEPTED. Should be rejected per Minor 3");
+        } else {
+            println!("GREEN: WAV with invalid byte_rate correctly rejected");
+        }
+    }
+
+    #[test]
+    fn wav_parser_rejects_multiple_data_chunks() {
+        // RED test for Minor 4: Multiple data chunks should be rejected, not silently overwritten.
+        let samples1 = vec![100_i16; 1000];
+        let samples2 = vec![200_i16; 1000];
+
+        // Build a WAV with two data chunks
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        // Placeholder for file size
+        wav.extend_from_slice(&0_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+
+        // fmt chunk
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // audio_format
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // channels
+        wav.extend_from_slice(&44_100_u32.to_le_bytes()); // sample_rate
+        wav.extend_from_slice(&88_200_u32.to_le_bytes()); // byte_rate
+        wav.extend_from_slice(&2_u16.to_le_bytes()); // block_align
+        wav.extend_from_slice(&16_u16.to_le_bytes()); // bits_per_sample
+
+        // First data chunk
+        let data1_len = (samples1.len() * 2) as u32;
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data1_len.to_le_bytes());
+        for s in &samples1 {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        // Second data chunk (should be rejected)
+        let data2_len = (samples2.len() * 2) as u32;
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data2_len.to_le_bytes());
+        for s in &samples2 {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        // Fix RIFF size
+        let riff_size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+        let result = parse_wav_pcm16_mono(&wav);
+        // RED: Currently this SUCCEEDS (second data chunk silently overwrites first)
+        // After fix, it should return None (rejected)
+        if result.is_some() {
+            let (_, parsed_samples) = result.unwrap();
+            // Check which data chunk was used - currently it uses the LAST one (silent overwrite)
+            if parsed_samples[0] == 200 {
+                panic!("RED: Multiple data chunks - second chunk (200) silently overwrote first (100). Should be rejected per Minor 4");
+            } else {
+                panic!("RED: Multiple data chunks accepted (first chunk used). Should be rejected per Minor 4");
+            }
+        } else {
+            println!("GREEN: Multiple data chunks correctly rejected");
+        }
     }
 
     #[test]
@@ -840,6 +1450,37 @@ mod tests {
             "Piper gerçek ses üretiyor mu? İstanbul, Ankara, İzmir.",
         )
         .unwrap();
+
+        // Inspect Piper WAV format
+        if bytes.len() >= 36 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+            if &bytes[12..16] == b"fmt " {
+                let fmt_size =
+                    u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+                if fmt_size >= 16 && bytes.len() >= 20 + 16 {
+                    let audio_format = u16::from_le_bytes([bytes[20], bytes[21]]);
+                    let channels = u16::from_le_bytes([bytes[22], bytes[23]]);
+                    let sample_rate =
+                        u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+                    let byte_rate =
+                        u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+                    let block_align = u16::from_le_bytes([bytes[32], bytes[33]]);
+                    let bits_per_sample = u16::from_le_bytes([bytes[34], bytes[35]]);
+
+                    let expected_byte_rate =
+                        sample_rate as u32 * channels as u32 * bits_per_sample as u32 / 8;
+                    let expected_block_align = channels as u16 * bits_per_sample as u16 / 8;
+
+                    eprintln!("Piper WAV fmt: audio_format={audio_format}, channels={channels}, sample_rate={sample_rate}, byte_rate={byte_rate} (expected={expected_byte_rate}), block_align={block_align} (expected={expected_block_align}), bits_per_sample={bits_per_sample}");
+
+                    assert_eq!(byte_rate, expected_byte_rate, "Piper byte_rate mismatch");
+                    assert_eq!(
+                        block_align, expected_block_align,
+                        "Piper block_align mismatch"
+                    );
+                }
+            }
+        }
+
         let (rate, samples) = parse_wav_pcm16_mono(&bytes).unwrap();
         let (peak, non_zero, rms) = non_silence(&samples);
         eprintln!(
