@@ -71,7 +71,9 @@ pub fn render_frame(
 
 fn load_font(path: &Path) -> Result<Arc<FontVec>, RenderError> {
     let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut fonts = cache.lock().map_err(|_| RenderError::DrawFailed)?;
+    let mut fonts = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(font) = fonts.get(path) {
         return Ok(Arc::clone(font));
     }
@@ -350,5 +352,134 @@ mod tests {
         let missing = Path::new(r"C:\Windows\Fonts\storyboard-font-that-does-not-exist.ttf");
 
         assert_eq!(find_font(Some(missing)), None);
+    }
+
+    // ==== Bulgu 1: Poison test - mutex recovery ====
+    #[test]
+    fn font_cache_recovers_from_poisoned_mutex() {
+        // First, populate the cache with a valid font
+        let source = config().font_path.expect("test font path");
+        let _ = load_font(&source).expect("initial font load must succeed");
+
+        // Now poison the mutex by panicking while holding the lock
+        let cache = super::FONT_CACHE.get().expect("cache must be initialized");
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.lock().expect("lock before panic");
+            panic!("deliberate panic to poison the mutex");
+        }));
+
+        // Verify the panic actually occurred
+        assert!(
+            poisoned.is_err(),
+            "panic must have been caught to poison the mutex"
+        );
+
+        // After poisoning, load_font should still work (recover from poison)
+        let recovered = load_font(&source);
+        assert!(
+            recovered.is_ok(),
+            "load_font must recover from poisoned mutex, got: {:?}",
+            recovered
+        );
+    }
+
+    // ==== Bulgu 2: NaN/infinity camera guard test ====
+    #[test]
+    fn nan_camera_progress_returns_draw_failed() {
+        let sb = storyboard();
+        let cfg = config();
+        let nan_slot = FrameSlot {
+            scene_index: 0,
+            beat_index: Some(0),
+            progress: f32::NAN,
+        };
+
+        let result = render_frame(&sb, &nan_slot, &cfg);
+        assert_eq!(
+            result,
+            Err(RenderError::DrawFailed),
+            "NaN progress must trigger DrawFailed guard"
+        );
+    }
+
+    #[test]
+    fn infinite_camera_progress_returns_draw_failed() {
+        let sb = storyboard();
+        let cfg = config();
+        let inf_slot = FrameSlot {
+            scene_index: 0,
+            beat_index: Some(0),
+            progress: f32::INFINITY,
+        };
+
+        let result = render_frame(&sb, &inf_slot, &cfg);
+        assert_eq!(
+            result,
+            Err(RenderError::DrawFailed),
+            "Infinite progress must trigger DrawFailed guard"
+        );
+    }
+
+    #[test]
+    fn negative_infinite_camera_progress_returns_draw_failed() {
+        let sb = storyboard();
+        let cfg = config();
+        let neg_inf_slot = FrameSlot {
+            scene_index: 0,
+            beat_index: Some(0),
+            progress: f32::NEG_INFINITY,
+        };
+
+        let result = render_frame(&sb, &neg_inf_slot, &cfg);
+        assert_eq!(
+            result,
+            Err(RenderError::DrawFailed),
+            "Negative infinite progress must trigger DrawFailed guard"
+        );
+    }
+
+    // ==== Bulgu 3: Edge case tests ====
+    #[test]
+    fn empty_caption_text_renders_successfully() {
+        let mut sb = storyboard();
+        // Set beat text to empty
+        sb.scenes[0].beats[1].text.clear();
+        let cfg = config();
+        let slot = FrameSlot {
+            scene_index: 0,
+            beat_index: Some(1),
+            progress: 0.5,
+        };
+
+        // Should not panic, should render successfully
+        let result = render_frame(&sb, &slot, &cfg);
+        assert!(
+            result.is_ok(),
+            "empty caption text must render successfully"
+        );
+        let png = result.unwrap();
+        assert!(!png.is_empty(), "rendered PNG must not be empty");
+    }
+
+    #[test]
+    fn overlong_caption_text_renders_successfully() {
+        let mut sb = storyboard();
+        // Set beat text to a very long string that won't fit
+        sb.scenes[0].beats[1].text = "A".repeat(500);
+        let cfg = config();
+        let slot = FrameSlot {
+            scene_index: 0,
+            beat_index: Some(1),
+            progress: 0.5,
+        };
+
+        // Should not panic, should render successfully (text gets truncated)
+        let result = render_frame(&sb, &slot, &cfg);
+        assert!(
+            result.is_ok(),
+            "overlong caption text must render successfully (truncated)"
+        );
+        let png = result.unwrap();
+        assert!(!png.is_empty(), "rendered PNG must not be empty");
     }
 }
