@@ -126,6 +126,10 @@ class ErrorTrackingMiddleware(MiddlewareMixin):
     
     def _store_error_report(self, error_data):
         """Store error report in database if available."""
+        # SQLite kilit hatası zaten DB kaynaklı: tekrar DB'ye yazmak kaskad
+        # yaratıyor (her hata yeni bir yazma denemesi). Bu durumda yazma.
+        if 'database is locked' in error_data.get('exception_message', '').lower():
+            return
         try:
             from .models import ErrorReport
             ErrorReport.objects.create(

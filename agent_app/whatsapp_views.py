@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import re
+import threading
 import time
 import uuid
 from datetime import timedelta, datetime, timezone as dt_timezone
@@ -46,6 +47,20 @@ def retry_on_db_lock(func):
                 if 'locked' not in str(exc).lower() or attempt == 7:
                     raise
                 time.sleep(0.1 * (attempt + 1) + random.random() * 0.1)
+    return wrapper
+
+
+# SQLite tek yazici destekler. Webhook + chats/contacts/messages sync aynı anda
+# yazınca "database is locked" oluyor; süreç içindeki yazımları seri hale getir.
+_whatsapp_db_write_lock = threading.RLock()
+
+
+def serialize_db_writes(func):
+    """Bu modüldeki DB yazımlarını tek thread ile sınırlandır (RLock: iç içe çağrılar güvenli)."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with _whatsapp_db_write_lock:
+            return func(*args, **kwargs)
     return wrapper
 
 
@@ -609,6 +624,7 @@ class WhatsAppSendView(WhatsAppBaseView):
 class WhatsAppChatsView(WhatsAppBaseView):
     """Get WhatsApp chats for current user."""
 
+    @serialize_db_writes
     @retry_on_db_lock
     def get(self, request):
         try:
@@ -710,6 +726,7 @@ class WhatsAppChatsView(WhatsAppBaseView):
 class WhatsAppContactsView(WhatsAppBaseView):
     """Get WhatsApp contacts for current user."""
 
+    @serialize_db_writes
     @retry_on_db_lock
     def get(self, request):
         try:
@@ -780,6 +797,7 @@ class WhatsAppContactsView(WhatsAppBaseView):
 class WhatsAppMessagesView(WhatsAppBaseView):
     """Get messages for a specific chat."""
 
+    @serialize_db_writes
     @retry_on_db_lock
     def get(self, request, chat_id):
         try:
@@ -955,7 +973,8 @@ class WhatsAppNicknameView(WhatsAppBaseView):
 @method_decorator(csrf_exempt, name='dispatch')
 class WhatsAppWebhookView(View):
     """Webhook endpoint for WhatsApp service to notify Django of events."""
-    
+
+    @serialize_db_writes
     def post(self, request):
         # Verify service token
         auth_header = request.headers.get('Authorization', '')
