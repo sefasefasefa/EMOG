@@ -299,7 +299,8 @@ git commit -m "feat(engine): closed storyboard schema with shared fixtures"
 - [ ] **Step 1: Failing test yaz** — `agent_app/tests_storyboard_engine.py`:
 
 ```python
-FIXTURE_DIR = Path(__file__).resolve().parents[2] / "services" / "storyboard-engine" / "tests" / "fixtures"
+# agent_app/tests_storyboard_engine.py -> parents[0]=agent_app, parents[1]=depo koku
+FIXTURE_DIR = Path(__file__).resolve().parents[1] / "services" / "storyboard-engine" / "tests" / "fixtures"
 
 class StoryboardSchemaTests(SimpleTestCase):
     def test_valid_fixture_is_accepted(self):
