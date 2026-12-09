@@ -329,6 +329,14 @@ Expected: FAIL — `agent_app.storyboard` modülü yok.
 
 - [ ] **Step 3: Uygula** — `agent_app/storyboard/schema.py`: `film_planner.py::_manual_schema_validate` desenini örnek alan **bağımlılıksız** elle doğrulayıcı yaz. Her nesne için izinli anahtar kümesi tanımla; kök izinli anahtarlar: `version, title, logline, language, style, characters, scenes, audio`; sahne: `id, location, time, mood, shot, duration, background, camera, beats`; beat: `kind, speaker, text, duration`; karakter: `id, name, silhouette, palette`; arka plan: `kind, palette`; kamera: `move, intensity`; audio: `tts, voice, rate, music`. Enum/aralık değerleri Task 3 ile **birebir aynı**. `bool` tipi `int` sayılmamalı (`isinstance(x, bool)` ayrı kontrol).
 
+  **Task 3 ile birebir paylaşılan ek kurallar (Task 3 incelemesinde eklendi — Python tarafı da aynı olmalı):**
+  - `version` tam olarak `1` olmalı.
+  - Gerekli **tüm metin** alanları boş/boşluk olamaz: `title`, `logline`, `language`, `style`, `characters[].id`, `characters[].name`, `scenes[].id`, `scenes[].location`, `scenes[].mood`, `scenes[].shot`, `beats[].text`.
+  - `scenes` **boş olamaz**; `characters` boş olabilir.
+  - `background.palette` **en az bir renk** içermeli; her renk `#rrggbb` biçiminde.
+  - `characters[].palette` `#rrggbb` biçiminde.
+  - Aralıklar (dahil): `scenes[].duration` ∈ [1.0, 30.0], `beats[].duration` ∈ [0.2, 30.0], `camera.intensity` ∈ [0.0, 1.0], `audio.rate` ∈ [0.5, 2.0].
+
 - [ ] **Step 4: Testin geçtiğini doğrula**
 
 Run: `& '.venv\Scripts\python.exe' manage.py test agent_app.tests_storyboard_engine.StoryboardSchemaTests -v 2`
