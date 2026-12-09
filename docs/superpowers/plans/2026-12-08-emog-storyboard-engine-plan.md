@@ -157,7 +157,7 @@ git commit -m "fix(llm): treat HTTP 410 as unavailable model and use a live mode
 - Produces:
   - `Config { bind: SocketAddr, token: Option<String>, ffmpeg: Option<PathBuf>, font: Option<PathBuf>, piper_dir: PathBuf, max_duration: u32, max_frames: u32 }`
   - `Config::from_env() -> Config`
-  - `Config::ffmpeg_path(&self) -> Option<PathBuf>` — `EMOG_STORYBOARD_FFMPEG` → PATH `ffmpeg` → Windows'ta `C:\Users\Administrator\Desktop\emog\.venv\Lib\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe` (bu yol **konuma göre** `EMOG_STORYBOARD_FFMPEG` ile verilir; kod sabit yol hard-code etmez)
+  - `Config::ffmpeg_path(&self) -> Option<PathBuf>` — **yetkili yol kuralı:** `EMOG_STORYBOARD_FFMPEG` **ayarlandıysa yetkilidir** — dosya mevcutsa o yol döner, **yoksa `None`** döner (sessizce başka bir binary'ye düşmez; Task 7 `FfmpegMissing` → net hata). `EMOG_STORYBOARD_FFMPEG` **ayarlandı değilse**: PATH'te `ffmpeg`/`ffmpeg.exe` taranır → bulunamazsa crate konumundan **türetilen** yol denenir (`<repo_root>/.venv/Lib/site-packages/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v9.0.2.exe`; kod sabit yol hard-code etmez, `CARGO_MANIFEST_DIR`'dan türetir). Bu kural, `ffmpeg_path()`'nin ortamdan bağımsız ve testlerde deterministik olmasını sağlar.
   - `storyboard_engine::api::health_response(&Config) -> serde_json::Value` → `{"ok":true,"version":"0.1.0","renderer":"storyboard-2d","ffmpeg":true,"tts":["piper","sapi"],"max_duration":300}`
 
 - [ ] **Step 1: Cargo projesini oluştur**
@@ -187,7 +187,7 @@ fn config_reads_bind_and_limits_from_env() {
 }
 
 #[test]
-fn ffmpeg_path_prefers_explicit_env() { /* EMOG_STORYBOARD_FFMPEG doluysa o yol döner */ }
+fn ffmpeg_path_prefers_explicit_env() { /* EMOG_STORYBOARD_FFMPEG doluysa o yol döner (yol mevcut değilse None) */ }
 ```
 
 - [ ] **Step 3: Testin başarısız olduğunu doğrula**

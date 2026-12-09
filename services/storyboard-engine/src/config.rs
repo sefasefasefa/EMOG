@@ -75,24 +75,27 @@ impl Config {
         Self::from_env_with(|k| std::env::var(k).ok())
     }
 
-    /// Path to ffmpeg binary, checked in resolution order:
-    /// 1. EMOG_STORYBOARD_FFMPEG if set and the path exists and is a regular file
-    /// 2. `ffmpeg` or `ffmpeg.exe` found on PATH (directory scan, no process spawn)
-    /// 3. Derived path from crate location (.venv/imageio_ffmpeg)
+    /// Path to the ffmpeg binary.
+    ///
+    /// An explicitly configured path is authoritative: an existing regular file is returned,
+    /// while a missing or non-file path returns `None` without trying another binary.
+    /// If no path is configured, detection checks in order:
+    /// 1. `ffmpeg` or `ffmpeg.exe` on PATH (directory scan, no process spawn)
+    /// 2. The derived crate-location path (.venv/imageio_ffmpeg)
     pub fn ffmpeg_path(&self) -> Option<PathBuf> {
-        // 1. EMOG_STORYBOARD_FFMPEG if set and the path exists and is a file
         if let Some(ref path) = self.ffmpeg {
             if path.exists() && path.is_file() {
                 return Some(path.clone());
             }
+            return None;
         }
 
-        // 2. `ffmpeg` found on PATH (directory scan, no process spawn)
+        // 1. `ffmpeg` found on PATH (directory scan, no process spawn)
         if let Some(path) = ffmpeg_on_path() {
             return Some(path);
         }
 
-        // 3. Derived path from crate location
+        // 2. Derived path from crate location
         let manifest_dir = std::env!("CARGO_MANIFEST_DIR");
         let binding = PathBuf::from(manifest_dir);
         let repo_root = binding.parent()?.parent()?;
@@ -200,18 +203,31 @@ mod tests {
 
     #[test]
     fn ffmpeg_path_skips_missing_file() {
-        // When EMOG_STORYBOARD_FFMPEG is set to a non-existing path, ffmpeg_path
-        // should NOT return it; should continue to PATH/derived path fallback.
         let cfg = Config::from_env_with(|k| match k {
             "EMOG_STORYBOARD_FFMPEG" => Some("C:/nonexistent/ffmpeg.exe".into()),
             _ => None,
         });
-        let path = cfg.ffmpeg_path();
-        // Must NOT be the missing path
-        assert!(
-            path.map_or(true, |p| p != PathBuf::from("C:/nonexistent/ffmpeg.exe")),
-            "ffmpeg_path must NOT return a path that does not exist"
-        );
+
+        // The configured path is authoritative: a missing file means ffmpeg is unavailable.
+        assert_eq!(cfg.ffmpeg_path(), None);
+    }
+
+    #[test]
+    fn unconfigured_ffmpeg_uses_path_scan_fallback() {
+        let cfg = Config::from_env_with(|_| None);
+        assert_eq!(cfg.ffmpeg, None);
+
+        // Exercise the PATH fallback with a synthetic PATH instead of the process-global env.
+        let dir = temp_dir("unconfigured-path-with-ffmpeg");
+        let ffmpeg = dir.join("ffmpeg.exe");
+        std::fs::write(&ffmpeg, b"test").expect("test ffmpeg file must be created");
+        let path_var = dir.to_string_lossy().into_owned();
+
+        let found = ffmpeg_on_path_in(&path_var);
+
+        std::fs::remove_file(&ffmpeg).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(found, Some(ffmpeg));
     }
 
     #[test]
