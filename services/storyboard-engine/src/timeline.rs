@@ -48,8 +48,9 @@ pub fn build_timeline(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<Fra
         total_frames
     ];
 
-    if has_beats(sb) {
-        for plan in beat_plans(sb, fps, total_frames) {
+    let beats = beat_plans(sb, fps, total_frames);
+    if !beats.is_empty() {
+        for plan in beats {
             let beat_frame_count = plan.end_frame - plan.start_frame;
             for (offset, slot) in slots[plan.start_frame..plan.end_frame]
                 .iter_mut()
@@ -74,11 +75,11 @@ pub fn build_timeline(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<Fra
 }
 
 pub fn scene_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<ScenePlan> {
-    if !has_beats(sb) {
+    let beats = beat_plans(sb, fps, total_frames);
+    if beats.is_empty() {
         return scene_only_plans(sb, fps, total_frames);
     }
 
-    let beats = beat_plans(sb, fps, total_frames);
     let mut scenes = Vec::with_capacity(sb.scenes.len());
     let mut beat_index = 0;
     let mut frame_cursor = 0;
@@ -122,10 +123,6 @@ pub fn camera_at(sb: &Storyboard, scene_index: usize, progress: f32) -> CameraSt
         }
     }
     camera
-}
-
-fn has_beats(sb: &Storyboard) -> bool {
-    sb.scenes.iter().any(|scene| !scene.beats.is_empty())
 }
 
 fn beat_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<BeatPlan> {
@@ -186,6 +183,9 @@ fn beat_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<BeatPlan> {
 
 fn scene_only_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<ScenePlan> {
     let total_scenes = sb.scenes.len();
+    if total_scenes == 0 {
+        return Vec::new();
+    }
     if fps == 0 || total_frames == 0 {
         return (0..total_scenes)
             .map(|scene_index| ScenePlan {
@@ -202,13 +202,24 @@ fn scene_only_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<Scene
         .map(|scene| f64::from(scene.duration))
         .sum();
     let budget_seconds = total_frames as f64 / f64::from(fps);
-    let scale = budget_seconds / natural_seconds;
+    let equal_weights = natural_seconds <= 0.0;
+    let allocation_seconds = if equal_weights {
+        total_scenes as f64
+    } else {
+        natural_seconds
+    };
+    let scale = budget_seconds / allocation_seconds;
     let mut plans = Vec::with_capacity(total_scenes);
     let mut cumulative_seconds = 0.0;
     let mut start_frame = 0;
 
     for (scene_index, scene) in sb.scenes.iter().enumerate() {
-        cumulative_seconds += f64::from(scene.duration) * scale;
+        let effective_seconds = if equal_weights {
+            1.0
+        } else {
+            f64::from(scene.duration)
+        };
+        cumulative_seconds += effective_seconds * scale;
         let scene_position = scene_index + 1;
         let end_frame = if scene_position == total_scenes {
             total_frames
@@ -263,6 +274,20 @@ fn rounded_intermediate_boundary(
 mod tests {
     use super::*;
     use crate::schema::parse_storyboard;
+
+    #[derive(Clone)]
+    struct SharedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn slot_runs(slots: &[FrameSlot]) -> Vec<((usize, Option<usize>), usize)> {
         let mut runs = Vec::new();
@@ -545,14 +570,98 @@ mod tests {
     }
 
     #[test]
+    fn zero_duration_scenes_still_share_the_budget() {
+        let mut sb =
+            parse_storyboard(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
+        for scene in &mut sb.scenes {
+            scene.duration = 0.0;
+            scene.beats.clear();
+        }
+
+        let slots = build_timeline(&sb, 24, 240);
+        let plans = scene_plans(&sb, 24, 240);
+        assert_eq!(slots.len(), 240);
+        assert!(slots.iter().all(|slot| slot.beat_index.is_none()));
+
+        let visible_scenes: std::collections::BTreeSet<_> =
+            slots.iter().map(|slot| slot.scene_index).collect();
+        assert!(visible_scenes.len() > 1);
+
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].start_frame, 0);
+        assert_eq!(plans[0].end_frame, 120);
+        assert_eq!(plans[1].start_frame, 120);
+        assert_eq!(plans[1].end_frame, 240);
+
+        let mut expected_start = 0;
+        for (scene_index, plan) in plans.iter().enumerate() {
+            assert_eq!(plan.scene_index, scene_index);
+            assert_eq!(plan.start_frame, expected_start);
+            for slot in &slots[plan.start_frame..plan.end_frame] {
+                assert_eq!(slot.scene_index, scene_index);
+            }
+            expected_start = plan.end_frame;
+        }
+        assert_eq!(expected_start, 240);
+    }
+
+    #[test]
+    fn zero_duration_beats_fall_back_to_scene_allocation() {
+        let mut sb =
+            parse_storyboard(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
+        for scene in &mut sb.scenes {
+            for beat in &mut scene.beats {
+                beat.duration = 0.0;
+            }
+        }
+
+        let slots = build_timeline(&sb, 24, 240);
+        let plans = scene_plans(&sb, 24, 240);
+        assert_eq!(slots.len(), 240);
+        assert!(slots.iter().all(|slot| slot.beat_index.is_none()));
+
+        let visible_scenes: std::collections::BTreeSet<_> =
+            slots.iter().map(|slot| slot.scene_index).collect();
+        assert!(visible_scenes.len() > 1);
+
+        assert_eq!(plans.len(), 2);
+        let mut expected_start = 0;
+        for (scene_index, plan) in plans.iter().enumerate() {
+            assert_eq!(plan.scene_index, scene_index);
+            assert_eq!(plan.start_frame, expected_start);
+            assert!(plan.end_frame > plan.start_frame);
+            for slot in &slots[plan.start_frame..plan.end_frame] {
+                assert_eq!(slot.scene_index, scene_index);
+            }
+            expected_start = plan.end_frame;
+        }
+        assert_eq!(expected_start, 240);
+    }
+
+    #[test]
     fn camera_warns_on_unknown_move() {
         let mut sb =
             parse_storyboard(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
         sb.scenes[0].camera.move_kind = "teleport".to_owned();
 
-        let camera = camera_at(&sb, 0, 0.5);
-        assert_eq!(camera.scale, 1.0);
-        assert_eq!(camera.offset_x, 0.0);
-        assert_eq!(camera.offset_y, 0.0);
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = SharedWriter(output.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let camera = camera_at(&sb, 0, 0.5);
+            assert_eq!(camera.scale, 1.0);
+            assert_eq!(camera.offset_x, 0.0);
+            assert_eq!(camera.offset_y, 0.0);
+        });
+
+        let bytes = output.lock().unwrap().clone();
+        let output = String::from_utf8(bytes).unwrap();
+        assert!(output.contains("teleport"), "warning was: {output}");
+        assert!(output.contains("WARN"), "warning was: {output}");
     }
 }
