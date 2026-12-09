@@ -80,8 +80,3 @@ ds.txt
 vision_test.txt
 _qa_out3.json
 run_task_output.json
-
-
-# Added by cargo
-
-/target

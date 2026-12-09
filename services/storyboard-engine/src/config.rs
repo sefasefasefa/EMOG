@@ -5,7 +5,10 @@ use std::path::PathBuf;
 // Used by Config::ffmpeg_path() in step 2 of the resolution order.
 /// Returns the full path if found, None otherwise.
 pub(crate) fn ffmpeg_on_path() -> Option<PathBuf> {
-    let path_var = std::env::var("PATH").ok()?;
+    ffmpeg_on_path_in(&std::env::var("PATH").ok()?)
+}
+
+fn ffmpeg_on_path_in(path_var: &str) -> Option<PathBuf> {
     // On Windows PATH separator is ";", on Unix it is ":"
     let sep = if cfg!(windows) { ";" } else { ":" };
     for dir in path_var.split(sep) {
@@ -141,6 +144,19 @@ pub(crate) fn test_config() -> Config {
 mod tests {
     use super::*;
 
+    fn temp_dir(test_name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock must be after the Unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "storyboard-engine-{test_name}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("test temp directory must be created");
+        dir
+    }
+
     #[test]
     fn config_reads_bind_and_limits_from_env() {
         let cfg = Config::from_env_with(|k| match k {
@@ -199,15 +215,27 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_path_uses_path_fallback() {
-        // When EMOG_STORYBOARD_FFMPEG is not set (or set to non-existent),
-        // ffmpeg_path should check PATH for ffmpeg/ffmpeg.exe.
-        // On systems where ffmpeg is on PATH, this will return Some("ffmpeg").
-        // On this system, we just verify it returns Option<PathBuf> without panicking.
-        let cfg = Config::from_env_with(|_| None);
-        let path = cfg.ffmpeg_path();
-        // It's OK if this is None or Some("ffmpeg") depending on the system
-        // The important thing is it doesn't panic and returns a valid Option
-        assert!(path.is_some() || path.is_none());
+    fn ffmpeg_on_path_in_finds_ffmpeg_exe() {
+        let dir = temp_dir("path-with-ffmpeg");
+        let ffmpeg = dir.join("ffmpeg.exe");
+        std::fs::write(&ffmpeg, b"test").expect("test ffmpeg file must be created");
+        let path_var = dir.to_string_lossy().into_owned();
+
+        let found = ffmpeg_on_path_in(&path_var);
+
+        std::fs::remove_file(&ffmpeg).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(found, Some(ffmpeg));
+    }
+
+    #[test]
+    fn ffmpeg_on_path_in_returns_none_without_ffmpeg() {
+        let dir = temp_dir("path-without-ffmpeg");
+        let path_var = dir.to_string_lossy().into_owned();
+
+        let found = ffmpeg_on_path_in(&path_var);
+
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(found, None);
     }
 }
