@@ -979,8 +979,27 @@ def maybe_handle_chat_generation(conversation, user, message: str):
         att = _job_attachment("video", job, poll_url=poll_url)
         status = getattr(job, "status", "pending")
         label = "Müzik" if mode == "song" else ("Film" if mode == "movie" else "Video")
+        meta = getattr(job, "meta", {})
+        if not isinstance(meta, dict):
+            meta = {}
+        result = getattr(job, "result", {})
+        if not isinstance(result, dict):
+            result = {}
+        renderer = meta.get("renderer") or result.get("renderer")
+        audio = meta.get("audio") or result.get("audio") or {}
         if status == "completed":
-            reply = f"{label} üretimi tamamlandı: {prompt[:120]}"
+            if renderer == "storyboard-2d":
+                reply = f"Storyboard videosu üretildi: {prompt[:120]}"
+                engine = audio.get("engine") if isinstance(audio, dict) else None
+                if engine and engine != "none":
+                    reply += f" (seslendirme: {engine})"
+            elif renderer == "placeholder-slideshow":
+                reply = (
+                    "Geçici önizleme üretildi (yalnızca renk ve metin) — "
+                    f"gerçek video üretilmedi: {prompt[:120]}"
+                )
+            else:
+                reply = f"{label} üretimi tamamlandı: {prompt[:120]}"
         elif status == "failed":
             reply = f"{label} üretimi başarısız oldu: {getattr(job, 'error', '') or 'bilinmeyen hata'}"
         else:

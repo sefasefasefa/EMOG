@@ -64,8 +64,8 @@ def _cfg() -> dict:
         "default_fps": 24,
         "formats": ["mp4", "gif", "webm"],
         "default_format": "mp4",
-        "providers": ["storyboard", "openai", "stability", "replicate", "nvidia", "local"],
-        "provider_order": ["storyboard", "openai", "stability", "replicate", "nvidia", "local"],
+        "providers": ["storyboard", "openai", "stability", "replicate", "nvidia"],
+        "provider_order": ["storyboard", "openai", "stability", "replicate", "nvidia"],
         "storyboard_engine_url": "http://127.0.0.1:8787",
         "storyboard_engine_token": "",
         "storyboard_timeout": 30,
@@ -391,8 +391,9 @@ class NvidiaProvider(VideoProvider):
         return bool(key.strip())
 
     def generate(self, job) -> dict:
-        # NVIDIA doğrudan video üretimi yapmaz; yerel slideshow fallback kullan.
-        return LocalProvider(self.config).generate(job)
+        raise VideoProviderNotConfigured(
+            "NVIDIA gerçek video üretimi bu ortamda yapılandırılmadı"
+        )
 
     def edit(self, job, instruction: str) -> dict:
         # AI düzenleme: LLM'den ffmpeg komutları iste
@@ -431,7 +432,10 @@ class LocalProvider(VideoProvider):
         return True
 
     def generate(self, job) -> dict:
-        return _local_generate(job)
+        result = _local_generate(job)
+        result["renderer"] = "placeholder-slideshow"
+        result["notice"] = "Yalnızca renk ve metin içeren geçici önizleme."
+        return result
 
     def edit(self, job, instruction: str) -> dict:
         return _local_edit(job, instruction)
@@ -503,6 +507,9 @@ def _select_provider_name(cfg: Optional[dict] = None) -> str:
     order = cfg.get("provider_order") or cfg.get("providers") or []
     for name in order:
         key = str(name).strip().lower()
+        # Yerel placeholder yalnızca offline/açık istek/etiketli fallback içindir.
+        if key == "local":
+            continue
         cls = get_provider_class(key)
         if cls is None:
             continue
@@ -512,7 +519,7 @@ def _select_provider_name(cfg: Optional[dict] = None) -> str:
                 return key
         except Exception:
             continue
-    return "local"
+    return ""
 
 
 def select_provider(preferred: Optional[str] = None, config: Optional[dict] = None):
@@ -645,13 +652,12 @@ def _local_generate(job) -> dict:
     if mode in ("song", "movie") and fmt != "mp4":
         fmt = "mp4"
         job.format = "mp4"
+    # Uzun placeholder'larda fps'i 12'nin altına düşürmeden kare sayısını sınırla.
+    max_frames = 3600
+    if duration * fps > max_frames:
+        fps = min(fps, max(12, max_frames // duration))
     n_frames = max(2, duration * fps)
-    # Performans: çok uzun videoları kare sayısını sınırla (testlerde duration küçük)
-    if n_frames > 300:
-        fps = max(1, 300 // duration)
-        n_frames = duration * fps
-    if n_frames < 2:
-        n_frames = 2
+    job.fps = fps
 
     out_dir = _output_dir()
     filename = f"{job.id}.{fmt}"
@@ -1252,26 +1258,74 @@ def _run_generation_impl(job_id, background: bool = False, **kwargs):
     job.progress = 5
     job.started_at = timezone.now()
     job.save(update_fields=["status", "progress", "started_at", "updated_at"])
+
+    def fail_not_configured(exc, requested):
+        # Motor yoksa sahte başarı yerine net hata; local placeholder'a düşülmez.
+        job.status = "failed"
+        job.error = str(exc)
+        meta = dict(job.meta or {}) if isinstance(job.meta, dict) else {}
+        meta.update({
+            "not_configured": True,
+            "provider_requested": requested,
+            "renderer": None,
+        })
+        job.meta = meta
+        job.finished_at = timezone.now()
+        job.save()
+        return job
+
     try:
-        prov_name = (job.provider or _select_provider_name(_cfg())).lower()
+        prov_name = str(job.provider or _select_provider_name(_cfg()) or "").strip().lower()
+        # get_provider("") sessizce LocalProvider döndürdüğü için önce boş adı reddet.
+        if not prov_name:
+            return fail_not_configured(
+                VideoProviderNotConfigured(
+                    "Video sağlayıcısı yapılandırılmadı: kullanılabilir motor bulunamadı"
+                ),
+                prov_name,
+            )
         provider = get_provider(prov_name)
-        if not provider.available():
-            provider = get_provider("local")
-            prov_name = "local"
+        if prov_name != "local" and not provider.available():
+            return fail_not_configured(
+                VideoProviderNotConfigured(
+                    f"Video sağlayıcısı yapılandırılmadı veya erişilebilir değil: {prov_name}"
+                ),
+                prov_name,
+            )
         job.provider = prov_name
         job.save(update_fields=["provider", "updated_at"])
         try:
             result = provider.generate(job)
-        except Exception as _exc:
-            logger.warning("Sağlayıcı başarısız, yerel fallback: %s", _exc)
+        except VideoProviderNotConfigured as exc:
+            # RuntimeError alt sınıfı olduğu için genel Exception'dan ÖNCE yakalanır.
+            return fail_not_configured(exc, prov_name)
+        except Exception as exc:
+            # Beklenmeyen hata: local placeholder'a düşülebilir, ancak etiketlenir.
+            prov_name_before_fallback = prov_name
+            logger.warning("Sağlayıcı başarısız, yerel fallback: %s", exc)
             provider = get_provider("local")
             prov_name = "local"
             job.provider = prov_name
-            job.save(update_fields=["provider", "updated_at"])
+            meta = dict(job.meta or {}) if isinstance(job.meta, dict) else {}
+            meta.update({
+                "fallback_from": prov_name_before_fallback,
+                "fallback_reason": f"{type(exc).__name__}: {exc}",
+                "renderer": "placeholder-slideshow",
+            })
+            job.meta = meta
+            job.save(update_fields=["provider", "meta", "updated_at"])
             result = provider.generate(job)
         # result işle
         if isinstance(result, dict):
             job.result = result
+            meta = dict(job.meta or {}) if isinstance(job.meta, dict) else {}
+            for key in (
+                "renderer", "audio", "storyboard", "plan", "engine_job_id",
+                "fps", "frames",
+            ):
+                if key in result:
+                    meta[key] = result[key]
+            job.meta = meta
             out = result.get("output") or result.get("relative_output") or result.get("path")
             if out:
                 # relative path'e çevir

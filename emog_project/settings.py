@@ -983,12 +983,12 @@ VIDEO_GENERATION = {
     # Saglayicilar (oncelik sirasi)
     "providers": [
         p.strip()
-        for p in os.environ.get("VIDEO_PROVIDERS", "storyboard,openai,stability,replicate,nvidia,local").split(",")
+        for p in os.environ.get("VIDEO_PROVIDERS", "storyboard,openai,stability,replicate,nvidia").split(",")
         if p.strip()
     ],
     "provider_order": [
         p.strip()
-        for p in os.environ.get("VIDEO_PROVIDERS", "storyboard,openai,stability,replicate,nvidia,local").split(",")
+        for p in os.environ.get("VIDEO_PROVIDERS", "storyboard,openai,stability,replicate,nvidia").split(",")
         if p.strip()
     ],
     # Rust storyboard motoru

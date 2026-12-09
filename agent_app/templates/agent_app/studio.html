@@ -394,6 +394,17 @@
           <form id="media-video-form" class="media-form" enctype="multipart/form-data">
             {% csrf_token %}
             <textarea id="media-video-prompt" name="prompt" placeholder="Örnek: Gün batımında deniz kenarında koşan bir at, sinematik..."></textarea>
+            <div>
+              <label for="media-video-script">Storyboard senaryosu (opsiyonel)</label>
+              <textarea id="media-video-script" name="storyboard_script" placeholder="Ali: Merhaba.&#10;Dışarıda yağmur yağıyor."></textarea>
+            </div>
+            <div class="media-row">
+              <div><label for="media-video-style">Storyboard stili</label><select id="media-video-style" name="style"><option value="cinematic-2d">Cinematic 2D</option><option value="flat">Flat</option></select></div>
+              <div>
+                <label for="media-video-research"><input id="media-video-research" name="research" type="checkbox"> Araştırma kullan</label>
+                <label for="media-video-tts"><input id="media-video-tts" name="tts" type="checkbox" checked> Seslendirme (TTS)</label>
+              </div>
+            </div>
             <div class="media-row">
               <div><label for="media-video-mode">Mod</label><select id="media-video-mode" name="mode"><option value="generate">Video</option><option value="song">Song (Müzik)</option><option value="movie">Movie (Film)</option><option value="slideshow">Slideshow</option></select></div>
               <div><label for="media-video-duration">Süre (sn)</label><input id="media-video-duration" name="duration" type="number" min="1" max="300" value="10"></div>
@@ -3266,6 +3277,17 @@ function showVideoResult(job) {
     const dl = mediaEl('media-video-download'); const wrap = mediaEl('media-video-download-wrap');
     if (dl) dl.href = url; if (wrap) wrap.style.display = 'block';
   }
+  if (String(job.status || '').toLowerCase() === 'completed') {
+    const meta = job.meta || {};
+    const renderer = job.renderer || meta.renderer || (job.result && job.result.renderer);
+    const audio = job.audio || meta.audio || (job.result && job.result.audio);
+    if (renderer === 'placeholder-slideshow') {
+      setText('media-video-status', 'Tamamlandı — ancak bu YALNIZCA renk ve metin içeren geçici önizlemedir (gerçek video üretilmedi).');
+    } else if (renderer === 'storyboard-2d') {
+      const engine = (audio && audio.engine) || 'none';
+      setText('media-video-status', 'Storyboard videosu üretildi (seslendirme: ' + engine + ').');
+    }
+  }
   const editWrap = mediaEl('media-video-edit-wrap');
   if (editWrap && id) editWrap.style.display = 'block';
 }
@@ -3365,6 +3387,7 @@ async function submitVideoGenerate(e) {
     setText('media-video-status', 'İş oluşturuldu: ' + (job.status || 'pending'));
     setBar('media-video-progress', job.progress || 10);
     if (String(job.status).toLowerCase() === 'completed') showVideoResult(job);
+    if (String(job.status).toLowerCase() === 'failed') setText('media-video-status', 'Hata: ' + (job.error || 'Video üretimi başarısız.'));
     if (mediaState.currentVideoJobId && !isFinished(job)) pollVideoJob();
     loadVideoJobs();
   } catch (err) {

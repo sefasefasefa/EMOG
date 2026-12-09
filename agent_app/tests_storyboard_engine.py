@@ -11,9 +11,11 @@ from unittest.mock import Mock, patch
 
 import requests
 from django.conf import settings
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 
-from agent_app import views
+from agent_app import tokens, views
+from agent_app import video_generation as vg
+from agent_app.models import User, VideoJob
 from agent_app.storyboard.client import EngineClient, EngineError, EngineUnavailable
 from agent_app.storyboard.provider import StoryboardProvider
 from agent_app.storyboard.schema import StoryboardError, validate_storyboard
@@ -1049,7 +1051,7 @@ class StoryboardConfigurationTests(SimpleTestCase):
 
         with patch("agent_app.video_generation._django_settings", None):
             config = _cfg()
-        expected_order = ["storyboard", "openai", "stability", "replicate", "nvidia", "local"]
+        expected_order = ["storyboard", "openai", "stability", "replicate", "nvidia"]
         self.assertEqual(config["providers"], expected_order)
         self.assertEqual(config["provider_order"], expected_order)
         self.assertEqual(config["storyboard_engine_url"], "http://127.0.0.1:8787")
@@ -1102,3 +1104,382 @@ assert "local" in video_generation.PROVIDER_CLASSES
         )
         self.assertIn("Storyboard sağlayıcısı yüklenemedi", completed.stderr)
         self.assertIn("forced provider import failure", completed.stderr)
+
+
+class VideoHonestyTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create(
+            email="video-honesty@example.com", username="video-honesty"
+        )
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.media_root = Path(self.temp_dir.name)
+        self.config = {
+            **settings.VIDEO_GENERATION,
+            "offline": False,
+            "media_root": str(self.media_root),
+            "output_dir": "videos",
+            "tts_enabled": False,
+            "fps": 24,
+            "max_duration": 300,
+        }
+        self.settings_override = override_settings(
+            MEDIA_ROOT=self.media_root, VIDEO_GENERATION=self.config
+        )
+        self.settings_override.enable()
+        self.addCleanup(self.settings_override.disable)
+        StoryboardProvider.reset_health_cache()
+        self.addCleanup(StoryboardProvider.reset_health_cache)
+
+    def make_job(self, provider="local", duration=5, meta=None):
+        return VideoJob.objects.create(
+            user=self.user,
+            prompt="Dürüst video testi",
+            provider=provider,
+            duration=duration,
+            width=64,
+            height=64,
+            fps=24,
+            format="mp4",
+            meta=meta or {},
+        )
+
+    def fake_local_result(self, job):
+        return {
+            "provider": "local",
+            "output": "",
+            "duration": job.duration,
+            "fps": job.fps,
+            "frames": job.duration * job.fps,
+        }
+
+    def test_nvidia_provider_raises_not_configured(self):
+        job = self.make_job(provider="nvidia")
+        with patch(
+            "agent_app.video_generation._local_generate",
+            side_effect=self.fake_local_result,
+        ):
+            with self.assertRaises(VideoProviderNotConfigured):
+                vg.NvidiaProvider(vg._cfg()).generate(job)
+
+    def test_local_result_is_labeled_placeholder(self):
+        job = self.make_job(provider="local")
+        with patch(
+            "agent_app.video_generation._local_generate",
+            side_effect=self.fake_local_result,
+        ):
+            finished = vg._run_generation_impl(str(job.id))
+
+        self.assertEqual(finished.status, "completed", finished.error)
+        self.assertEqual(finished.result["renderer"], "placeholder-slideshow")
+        self.assertEqual(finished.meta["renderer"], "placeholder-slideshow")
+        self.assertEqual(
+            finished.result["notice"],
+            "Yalnızca renk ve metin içeren geçici önizleme.",
+        )
+
+    def test_provider_failure_records_fallback_meta(self):
+        job = self.make_job(provider="replicate")
+        with patch.object(vg.ReplicateProvider, "available", return_value=True):
+            with patch.object(
+                vg.ReplicateProvider,
+                "generate",
+                side_effect=RuntimeError("provider boom"),
+            ):
+                with patch(
+                    "agent_app.video_generation._local_generate",
+                    side_effect=self.fake_local_result,
+                ):
+                    finished = vg._run_generation_impl(str(job.id))
+
+        self.assertEqual(finished.status, "completed", finished.error)
+        self.assertEqual(finished.meta["fallback_from"], "replicate")
+        self.assertNotEqual(finished.meta["fallback_from"], "local")
+        self.assertEqual(
+            finished.meta["fallback_reason"], "RuntimeError: provider boom"
+        )
+        self.assertEqual(finished.meta["renderer"], "placeholder-slideshow")
+
+    def test_not_configured_job_fails_without_local_fallback(self):
+        for provider_available in (True, False):
+            with self.subTest(provider_available=provider_available):
+                job = self.make_job(provider="nvidia")
+                with patch.object(
+                    vg.NvidiaProvider,
+                    "available",
+                    return_value=provider_available,
+                ):
+                    with patch(
+                        "agent_app.video_generation._local_generate",
+                        side_effect=self.fake_local_result,
+                    ) as local_generate:
+                        finished = vg._run_generation_impl(str(job.id))
+
+                self.assertEqual(finished.status, "failed")
+                self.assertIs(finished.meta["not_configured"], True)
+                self.assertEqual(finished.meta["provider_requested"], "nvidia")
+                self.assertIsNone(finished.meta["renderer"])
+                self.assertNotIn("fallback_from", finished.meta)
+                self.assertEqual(finished.output_path, "")
+                self.assertNotEqual(finished.provider, "local")
+                self.assertIsNotNone(finished.finished_at)
+                local_generate.assert_not_called()
+
+    def test_storyboard_provider_is_preferred_when_engine_is_healthy(self):
+        config = {
+            **vg._cfg(),
+            "providers": ["storyboard", "nvidia", "local"],
+            "provider_order": ["storyboard", "nvidia", "local"],
+        }
+        with patch(
+            "agent_app.storyboard.provider.EngineClient.health",
+            return_value={"ok": True, "ffmpeg": True},
+        ):
+            self.assertEqual(vg._select_provider_name(config), "storyboard")
+
+    def test_long_duration_keeps_reasonable_fps(self):
+        for duration, expected_fps in ((180, 20), (300, 12)):
+            with self.subTest(duration=duration):
+                job = self.make_job(provider="local", duration=duration)
+                frame = Mock()
+                with patch(
+                    "agent_app.video_generation._make_frame", return_value=frame
+                ):
+                    with patch("imageio.get_writer", return_value=Mock()):
+                        with patch("numpy.asarray", return_value=[]):
+                            result = vg._local_generate(job)
+
+                self.assertEqual(job.fps, expected_fps)
+                self.assertGreaterEqual(job.fps, 12)
+                self.assertLessEqual(job.fps * job.duration, 3600)
+                self.assertEqual(result["fps"], expected_fps)
+                self.assertEqual(result["frames"], 3600)
+
+    def test_select_provider_returns_empty_when_none_available(self):
+        config = {
+            **vg._cfg(),
+            "provider_order": ["storyboard", "nvidia"],
+        }
+        with patch.object(vg.StoryboardProvider, "available", return_value=False):
+            with patch.object(vg.NvidiaProvider, "available", return_value=False):
+                self.assertEqual(vg._select_provider_name(config), "")
+
+        job = self.make_job(provider="")
+        with patch("agent_app.video_generation._select_provider_name", return_value=""):
+            with patch("agent_app.video_generation.get_provider") as get_provider:
+                finished = vg._run_generation_impl(str(job.id))
+
+        get_provider.assert_not_called()
+        self.assertEqual(finished.status, "failed")
+        self.assertIs(finished.meta["not_configured"], True)
+        self.assertEqual(finished.meta["provider_requested"], "")
+        self.assertNotIn("fallback_from", finished.meta)
+
+    def test_local_is_not_in_default_provider_order(self):
+        self.assertNotIn("local", vg._cfg()["provider_order"])
+        self.assertNotIn("local", vg._cfg()["providers"])
+        with patch.object(vg.LocalProvider, "available", return_value=True) as available:
+            self.assertEqual(
+                vg._select_provider_name({"provider_order": ["local"]}), ""
+            )
+        available.assert_not_called()
+        self.assertIn("local", vg.available_providers(vg._cfg()))
+
+    def test_chat_messages_distinguish_real_video_from_placeholder(self):
+        from agent_app import chat_media
+
+        cases = (
+            (
+                "storyboard-2d",
+                "Storyboard videosu üretildi:",
+                "seslendirme: piper",
+            ),
+            (
+                "placeholder-slideshow",
+                "Geçici önizleme üretildi",
+                "gerçek video üretilmedi",
+            ),
+        )
+        for renderer, expected_reply, expected_detail in cases:
+            with self.subTest(renderer=renderer):
+                job = self.make_job(provider="storyboard")
+                job.status = "completed"
+                job.meta = {
+                    "renderer": renderer,
+                    "audio": {"engine": "piper", "enabled": True},
+                }
+                intent = {
+                    "type": "generate_video",
+                    "prompt": "Bakkal hikâyesi",
+                    "mode": "generate",
+                }
+                with patch(
+                    "agent_app.chat_media.detect_chat_generation_intent",
+                    return_value=intent,
+                ):
+                    with patch(
+                        "agent_app.chat_media._run_video_job", return_value=job
+                    ):
+                        response = chat_media.maybe_handle_chat_generation(
+                            SimpleNamespace(id="conversation-1"),
+                            self.user,
+                            "Bakkal hikâyesi videosu üret",
+                        )
+
+                self.assertIn(expected_reply, response["reply"])
+                self.assertIn(expected_detail, response["reply"])
+
+
+class VideoEndpointTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create(
+            email="video-endpoint@example.com", username="video-endpoint"
+        )
+        self.other_user = User.objects.create(
+            email="video-other@example.com", username="video-other"
+        )
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.media_root = Path(self.temp_dir.name)
+        self.settings_override = override_settings(
+            MEDIA_ROOT=self.media_root,
+            VIDEO_GENERATION={
+                **settings.VIDEO_GENERATION,
+                "offline": True,
+                "media_root": str(self.media_root),
+                "output_dir": "videos",
+                "tts_enabled": False,
+            },
+        )
+        self.settings_override.enable()
+        self.addCleanup(self.settings_override.disable)
+        self.feature_override = patch(
+            "agent_app.permissions.feature_enabled", return_value=True
+        )
+        self.feature_override.start()
+        self.addCleanup(self.feature_override.stop)
+        self.client.cookies["emog_at"] = tokens.create_access_token(self.user)
+
+    def post_generate(self, payload, *, form=False):
+        payload = {**payload, "sync": True}
+        with patch(
+            "agent_app.video_views._call_run",
+            side_effect=lambda job_id: VideoJob.objects.get(pk=job_id),
+        ):
+            if form:
+                response = self.client.post("/api/video/generate/", data=payload)
+            else:
+                response = self.client.post(
+                    "/api/video/generate/",
+                    data=json.dumps(payload),
+                    content_type="application/json",
+                )
+        self.assertEqual(response.status_code, 200, response.content)
+        return VideoJob.objects.get(pk=response.json()["id"])
+
+    def test_generate_accepts_storyboard_script(self):
+        job = self.post_generate(
+            {"prompt": "x", "storyboard_script": "Ali: Merhaba"}
+        )
+        self.assertEqual(job.meta["storyboard_script"], "Ali: Merhaba")
+
+    def test_generate_accepts_research_flag(self):
+        for value in (True, False):
+            with self.subTest(value=value):
+                job = self.post_generate({"prompt": "x", "research": value})
+                self.assertIs(job.meta["research"], value)
+
+    def test_generate_accepts_tts_flag(self):
+        for value in (True, False):
+            with self.subTest(value=value):
+                job = self.post_generate({"prompt": "x", "tts": value})
+                self.assertIs(job.meta["tts"], value)
+
+    def test_generate_requires_auth(self):
+        response = Client().post(
+            "/api/video/generate/",
+            data=json.dumps({"prompt": "x"}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 401, response.content)
+
+    def test_job_detail_exposes_renderer(self):
+        job = VideoJob.objects.create(
+            user=self.user,
+            prompt="x",
+            status="completed",
+            meta={
+                "renderer": "storyboard-2d",
+                "audio": {"engine": "piper", "enabled": True},
+            },
+        )
+        other_job = VideoJob.objects.create(user=self.other_user, prompt="private")
+
+        response = self.client.get(f"/api/video/{job.id}/")
+        self.assertEqual(response.status_code, 200, response.content)
+        payload = response.json()["job"]
+        self.assertEqual(payload["renderer"], "storyboard-2d")
+        self.assertEqual(
+            payload["audio"], {"engine": "piper", "enabled": True}
+        )
+        self.assertEqual(payload["meta"]["renderer"], "storyboard-2d")
+        self.assertEqual(
+            self.client.get(f"/api/video/{other_job.id}/").status_code, 404
+        )
+
+    def test_generate_accepts_storyboard_script_as_form_data(self):
+        job = self.post_generate(
+            {
+                "prompt": "x",
+                "storyboard_script": "Ali: Merhaba",
+                "research": "on",
+                "tts": "on",
+            },
+            form=True,
+        )
+        self.assertEqual(job.meta["storyboard_script"], "Ali: Merhaba")
+        self.assertIs(job.meta["research"], True)
+        self.assertIs(job.meta["tts"], True)
+
+    def test_generate_normalizes_style_and_stores_voice(self):
+        job = self.post_generate(
+            {"prompt": "x", "style": "not-a-style", "voice": "tr-test"}
+        )
+        self.assertEqual(job.meta["style"], "cinematic-2d")
+        self.assertEqual(job.meta["voice"], "tr-test")
+
+    def test_studio_form_has_research_checkbox_unchecked(self):
+        source = (
+            Path(__file__).resolve().parent
+            / "templates"
+            / "agent_app"
+            / "studio.html"
+        ).read_text(encoding="utf-8")
+        match = re.search(
+            r'<input\b[^>]*\bid="media-video-research"[^>]*>', source
+        )
+        self.assertIsNotNone(match)
+        self.assertIn('type="checkbox"', match.group(0))
+        self.assertIn('name="research"', match.group(0))
+        self.assertNotRegex(match.group(0), r"\bchecked\b")
+
+    def test_studio_video_result_distinguishes_real_and_placeholder(self):
+        source = (
+            Path(__file__).resolve().parent
+            / "templates"
+            / "agent_app"
+            / "studio.html"
+        ).read_text(encoding="utf-8")
+        result_block = source.split("function showVideoResult(job) {", 1)[1].split(
+            "function showImageResult", 1
+        )[0]
+        self.assertIn("gerçek video üretilmedi", result_block)
+        self.assertIn("Storyboard videosu üretildi", result_block)
+        self.assertIn("placeholder-slideshow", result_block)
+        self.assertIn("storyboard-2d", result_block)
+
+        submit_block = source.split("async function submitVideoGenerate(e) {", 1)[
+            1
+        ].split("async function submitVideoEdit", 1)[0]
+        self.assertIn("String(job.status).toLowerCase() === 'failed'", submit_block)
+        self.assertIn("'Hata: ' + (job.error", submit_block)
