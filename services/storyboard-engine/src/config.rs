@@ -35,7 +35,9 @@ impl Config {
     /// Use `from_env()` for the standard `std::env::var` lookup.
     pub fn from_env_with(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let bind_str = lookup("EMOG_STORYBOARD_BIND").unwrap_or_else(|| "127.0.0.1:8787".into());
-        let bind: SocketAddr = bind_str.parse().expect("EMOG_STORYBOARD_BIND must be a valid SocketAddr");
+        let bind: SocketAddr = bind_str
+            .parse()
+            .expect("EMOG_STORYBOARD_BIND must be a valid SocketAddr");
 
         let token = lookup("EMOG_STORYBOARD_ENGINE_TOKEN");
 

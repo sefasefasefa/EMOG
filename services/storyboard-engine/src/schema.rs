@@ -4,13 +4,7 @@ use thiserror::Error;
 
 pub const SILHOUETTES: [&str; 3] = ["adult", "child", "elder"];
 pub const SCENE_TIMES: [&str; 5] = ["day", "dawn", "dusk", "night", "interior"];
-pub const SCENE_SHOTS: [&str; 5] = [
-    "establishing",
-    "wide",
-    "medium",
-    "close",
-    "over_shoulder",
-];
+pub const SCENE_SHOTS: [&str; 5] = ["establishing", "wide", "medium", "close", "over_shoulder"];
 pub const BACKGROUND_KINDS: [&str; 7] = [
     "street",
     "shop",
@@ -131,10 +125,7 @@ pub fn validate_storyboard(sb: &Storyboard) -> Result<(), SchemaError> {
             &character.silhouette,
             &SILHOUETTES,
         )?;
-        require_palette(
-            &format!("characters[{index}].palette"),
-            &character.palette,
-        )?;
+        require_palette(&format!("characters[{index}].palette"), &character.palette)?;
     }
 
     for (scene_index, scene) in sb.scenes.iter().enumerate() {
@@ -216,10 +207,7 @@ fn require_range(path: &str, value: f32, min: f32, max: f32) -> Result<(), Schem
 
 fn require_palette(path: &str, value: &str) -> Result<(), SchemaError> {
     let bytes = value.as_bytes();
-    if bytes.len() != 7
-        || bytes[0] != b'#'
-        || !bytes[1..].iter().all(u8::is_ascii_hexdigit)
-    {
+    if bytes.len() != 7 || bytes[0] != b'#' || !bytes[1..].iter().all(u8::is_ascii_hexdigit) {
         return Err(invalid_value(path, "must use #rrggbb format"));
     }
     Ok(())

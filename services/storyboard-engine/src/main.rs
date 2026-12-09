@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 
 use tracing_subscriber::fmt;
 
-use storyboard_engine::config::Config;
 use storyboard_engine::api::{router, AppState};
+use storyboard_engine::config::Config;
 
 #[tokio::main]
 async fn main() {
@@ -11,7 +11,9 @@ async fn main() {
     fmt::init();
 
     let config = Config::from_env();
-    let state = AppState { config: config.clone() };
+    let state = AppState {
+        config: config.clone(),
+    };
 
     let router = router(state);
 
