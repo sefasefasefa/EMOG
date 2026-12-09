@@ -158,7 +158,7 @@ git commit -m "fix(llm): treat HTTP 410 as unavailable model and use a live mode
   - `Config { bind: SocketAddr, token: Option<String>, ffmpeg: Option<PathBuf>, font: Option<PathBuf>, piper_dir: PathBuf, max_duration: u32, max_frames: u32 }`
   - `Config::from_env() -> Config`
   - `Config::ffmpeg_path(&self) -> Option<PathBuf>` — **yetkili yol kuralı:** `EMOG_STORYBOARD_FFMPEG` **ayarlandıysa yetkilidir** — dosya mevcutsa o yol döner, **yoksa `None`** döner (sessizce başka bir binary'ye düşmez; Task 7 `FfmpegMissing` → net hata). `EMOG_STORYBOARD_FFMPEG` **ayarlandı değilse**: PATH'te `ffmpeg`/`ffmpeg.exe` taranır → bulunamazsa crate konumundan **türetilen** yol denenir (`<repo_root>/.venv/Lib/site-packages/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v9.0.2.exe`; kod sabit yol hard-code etmez, `CARGO_MANIFEST_DIR`'dan türetir). Bu kural, `ffmpeg_path()`'nin ortamdan bağımsız ve testlerde deterministik olmasını sağlar.
-  - `storyboard_engine::api::health_response(&Config) -> serde_json::Value` → `{"ok":true,"version":"0.1.0","renderer":"storyboard-2d","ffmpeg":true,"tts":["piper","sapi"],"max_duration":300}`
+  - `storyboard_engine::api::health_response(&Config) -> serde_json::Value` → `{"ok":true,"version":"0.1.0","renderer":"storyboard-2d","ffmpeg":<bool>,"tts":[],"max_duration":<u32>}` — **dürüstlük:** `ffmpeg` **gerçek tespitten** (`config.ffmpeg_path().is_some()`), `max_duration` **config'den** gelir; hiçbiri sabit yazılmaz. `tts` listesi **gerçekten tespit edilmiş** motorları içerir — TTS tespiti Task 8'de gelene kadar **boş listir** (`["piper","sapi"]` gibi uydurma değerler yasaktır). `version` sabiti `crate::VERSION`'dan okunur.
 
 - [ ] **Step 1: Cargo projesini oluştur**
 
