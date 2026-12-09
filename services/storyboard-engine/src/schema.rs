@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -17,7 +17,7 @@ pub const BACKGROUND_KINDS: [&str; 7] = [
 pub const CAMERA_MOVES: [&str; 5] = ["static", "pan_left", "pan_right", "zoom_in", "zoom_out"];
 pub const BEAT_KINDS: [&str; 4] = ["action", "dialogue", "narration", "title"];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Storyboard {
     pub version: u32,
@@ -30,7 +30,7 @@ pub struct Storyboard {
     pub audio: AudioSpec,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Character {
     pub id: String,
@@ -39,7 +39,7 @@ pub struct Character {
     pub palette: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
     pub id: String,
@@ -53,14 +53,14 @@ pub struct Scene {
     pub beats: Vec<Beat>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Background {
     pub kind: String,
     pub palette: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Camera {
     #[serde(rename = "move")]
@@ -68,7 +68,7 @@ pub struct Camera {
     pub intensity: f32,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Beat {
     pub kind: String,
@@ -77,7 +77,7 @@ pub struct Beat {
     pub duration: f32,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioSpec {
     pub tts: bool,
@@ -119,6 +119,7 @@ pub fn validate_storyboard(sb: &Storyboard) -> Result<(), SchemaError> {
     }
 
     for (index, character) in sb.characters.iter().enumerate() {
+        require_non_empty(&format!("characters[{index}].id"), &character.id)?;
         require_non_empty(&format!("characters[{index}].name"), &character.name)?;
         require_allowed(
             &format!("characters[{index}].silhouette"),
@@ -130,6 +131,7 @@ pub fn validate_storyboard(sb: &Storyboard) -> Result<(), SchemaError> {
 
     for (scene_index, scene) in sb.scenes.iter().enumerate() {
         let scene_path = format!("scenes[{scene_index}]");
+        require_non_empty(&format!("{scene_path}.id"), &scene.id)?;
         require_non_empty(&format!("{scene_path}.location"), &scene.location)?;
         require_allowed(&format!("{scene_path}.time"), &scene.time, &SCENE_TIMES)?;
         require_non_empty(&format!("{scene_path}.mood"), &scene.mood)?;
@@ -141,6 +143,12 @@ pub fn validate_storyboard(sb: &Storyboard) -> Result<(), SchemaError> {
             &scene.background.kind,
             &BACKGROUND_KINDS,
         )?;
+        if scene.background.palette.is_empty() {
+            return Err(invalid_value(
+                &format!("{scene_path}.background.palette"),
+                "must contain at least one color",
+            ));
+        }
         for (palette_index, color) in scene.background.palette.iter().enumerate() {
             require_palette(
                 &format!("{scene_path}.background.palette[{palette_index}]"),
@@ -531,5 +539,48 @@ mod tests {
             parse_storyboard(&v.to_string()),
             Err(SchemaError::InvalidValue { .. })
         ));
+    }
+
+    #[test]
+    fn character_id_must_not_be_empty() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
+        v["characters"][0]["id"] = serde_json::Value::String(String::new());
+        assert!(matches!(
+            parse_storyboard(&v.to_string()),
+            Err(SchemaError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn scene_id_must_not_be_empty() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
+        v["scenes"][0]["id"] = serde_json::Value::String(String::new());
+        assert!(matches!(
+            parse_storyboard(&v.to_string()),
+            Err(SchemaError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn background_palette_must_not_be_empty() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
+        v["scenes"][0]["background"]["palette"] = serde_json::Value::Array(Vec::new());
+        assert!(matches!(
+            parse_storyboard(&v.to_string()),
+            Err(SchemaError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn storyboard_can_be_cloned_and_compared() {
+        let original =
+            parse_storyboard(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
+        let parsed_again =
+            parse_storyboard(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
+        assert_eq!(original, parsed_again);
+        assert_eq!(original.clone(), original);
     }
 }
