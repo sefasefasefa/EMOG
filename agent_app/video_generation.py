@@ -69,6 +69,7 @@ def _cfg() -> dict:
         "storyboard_engine_url": "http://127.0.0.1:8787",
         "storyboard_engine_token": "",
         "storyboard_timeout": 30,
+        "storyboard_video_timeout": 300,
         "output_dir": "videos",
         "upload_dir": "uploads",
         "media_root": None,
@@ -464,10 +465,14 @@ PROVIDER_CLASSES.update({
 
 # provider.py de bu kaydı tamamlar; iki doğrudan import sırası da döngüsel
 # başlangıçta storyboard sınıfının kayıpsız yüklenmesini sağlar.
-from agent_app.storyboard import provider as _storyboard_provider
-StoryboardProvider = getattr(_storyboard_provider, "StoryboardProvider", None)
-if StoryboardProvider is not None:
-    PROVIDER_CLASSES["storyboard"] = StoryboardProvider
+try:
+    from agent_app.storyboard import provider as _storyboard_provider
+except Exception as _exc:  # pragma: no cover - import koruması
+    logger.warning("Storyboard sağlayıcısı yüklenemedi: %s", _exc)
+else:
+    StoryboardProvider = getattr(_storyboard_provider, "StoryboardProvider", None)
+    if StoryboardProvider is not None:
+        PROVIDER_CLASSES["storyboard"] = StoryboardProvider
 
 # İsim alias'ları
 for cls in (OpenAIProvider, OpenAISoraProvider, SoraProvider):

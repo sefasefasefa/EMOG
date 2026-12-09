@@ -995,6 +995,7 @@ VIDEO_GENERATION = {
     "storyboard_engine_url": os.environ.get("EMOG_STORYBOARD_ENGINE_URL", "http://127.0.0.1:8787"),
     "storyboard_engine_token": os.environ.get("EMOG_STORYBOARD_ENGINE_TOKEN", ""),
     "storyboard_timeout": int(os.environ.get("EMOG_STORYBOARD_TIMEOUT", "30")),
+    "storyboard_video_timeout": int(os.environ.get("EMOG_STORYBOARD_VIDEO_TIMEOUT", "300")),
     # Depolama
     "output_dir": "videos",
     "upload_dir": "uploads",

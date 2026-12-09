@@ -1,7 +1,10 @@
 import copy
 import json
 import re
+import subprocess
+import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -590,7 +593,7 @@ class EngineClientTests(SimpleTestCase):
     def test_health_raises_engine_unavailable(self):
         client = self.EngineClient(base_url="http://engine.test", token="")
         with patch(
-            "agent_app.storyboard.client.requests.Session.get",
+            "agent_app.storyboard.client.requests.request",
             side_effect=requests.ConnectionError("refused"),
         ):
             with self.assertRaises(self.EngineUnavailable):
@@ -607,11 +610,13 @@ class EngineClientTests(SimpleTestCase):
         }
         client = self.EngineClient(base_url="http://engine.test/", token="")
         with patch(
-            "agent_app.storyboard.client.requests.Session.get",
+            "agent_app.storyboard.client.requests.request",
             return_value=self.response(payload=payload),
         ) as get:
             self.assertEqual(client.health(), payload)
-        self.assertEqual(get.call_args.args[0], "http://engine.test/v1/health")
+        self.assertEqual(
+            get.call_args.args[:2], ("get", "http://engine.test/v1/health")
+        )
         self.assertEqual(get.call_args.kwargs["timeout"], 30.0)
 
     def test_voices_returns_payload(self):
@@ -621,21 +626,25 @@ class EngineClientTests(SimpleTestCase):
         }
         client = self.EngineClient(base_url="http://engine.test", token="")
         with patch(
-            "agent_app.storyboard.client.requests.Session.get",
+            "agent_app.storyboard.client.requests.request",
             return_value=self.response(payload=payload),
         ) as get:
             self.assertEqual(client.voices(), payload)
-        self.assertEqual(get.call_args.args[0], "http://engine.test/v1/voices")
+        self.assertEqual(
+            get.call_args.args[:2], ("get", "http://engine.test/v1/voices")
+        )
 
     def test_render_returns_job_id(self):
         storyboard = {"version": 1}
         client = self.EngineClient(base_url="http://engine.test", token="")
         with patch(
-            "agent_app.storyboard.client.requests.Session.post",
+            "agent_app.storyboard.client.requests.request",
             return_value=self.response(status=202, payload={"job_id": "job-42"}),
         ) as post:
             self.assertEqual(client.render(storyboard), "job-42")
-        self.assertEqual(post.call_args.args[0], "http://engine.test/v1/render")
+        self.assertEqual(
+            post.call_args.args[:2], ("post", "http://engine.test/v1/render")
+        )
         self.assertEqual(
             post.call_args.kwargs["json"],
             {
@@ -649,7 +658,7 @@ class EngineClientTests(SimpleTestCase):
     def test_render_sends_engine_token_header(self):
         client = self.EngineClient(base_url="http://engine.test", token="secret")
         with patch(
-            "agent_app.storyboard.client.requests.Session.post",
+            "agent_app.storyboard.client.requests.request",
             return_value=self.response(status=202, payload={"job_id": "job-42"}),
         ) as post:
             client.render({"version": 1})
@@ -660,18 +669,23 @@ class EngineClientTests(SimpleTestCase):
     def test_status_raises_engine_error_on_failure_response(self):
         client = self.EngineClient(base_url="http://engine.test", token="")
         with patch(
-            "agent_app.storyboard.client.requests.Session.get",
+            "agent_app.storyboard.client.requests.request",
             return_value=self.response(status=500, payload={"error": "renderer boom"}),
         ):
             with self.assertRaisesRegex(self.EngineError, "renderer boom"):
                 client.status("job-42")
+
+    def test_client_does_not_own_a_persistent_session(self):
+        client = self.EngineClient(base_url="http://engine.test", token="")
+
+        self.assertFalse(hasattr(client, "session"))
 
     def test_fetch_video_writes_to_destination(self):
         client = self.EngineClient(base_url="http://engine.test", token="")
         with tempfile.TemporaryDirectory() as temp_dir:
             destination = Path(temp_dir) / "movie.mp4"
             with patch(
-                "agent_app.storyboard.client.requests.Session.get",
+                "agent_app.storyboard.client.requests.request",
                 return_value=self.response(
                     body=b"\x00\x00mp4-bytes", content_type="video/mp4"
                 ),
@@ -680,9 +694,22 @@ class EngineClientTests(SimpleTestCase):
             self.assertEqual(result, destination)
             self.assertEqual(destination.read_bytes(), b"\x00\x00mp4-bytes")
         self.assertEqual(
-            get.call_args.args[0], "http://engine.test/v1/render/job-42/video"
+            get.call_args.args[:2],
+            ("get", "http://engine.test/v1/render/job-42/video"),
         )
         self.assertTrue(get.call_args.kwargs["stream"])
+
+    def test_fetch_video_uses_video_timeout(self):
+        client = self.EngineClient(base_url="http://engine.test", token="", timeout=30)
+        response = self.response(body=b"mp4", content_type="video/mp4")
+        request = Mock(return_value=response)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "movie.mp4"
+            with patch.object(client, "_request", request):
+                client.fetch_video("job-42", destination)
+
+        effective_timeout = request.call_args.kwargs.get("timeout", client.timeout)
+        self.assertEqual(effective_timeout, 300.0)
 
     def test_fetch_video_leaves_no_partial_file_on_failure(self):
         client = self.EngineClient(base_url="http://engine.test", token="")
@@ -696,7 +723,7 @@ class EngineClientTests(SimpleTestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             destination = Path(temp_dir) / "movie.mp4"
             with patch(
-                "agent_app.storyboard.client.requests.Session.get",
+                "agent_app.storyboard.client.requests.request",
                 return_value=response,
             ):
                 with self.assertRaises(self.EngineUnavailable):
@@ -752,6 +779,43 @@ class StoryboardProviderTests(TestCase):
             "storyboard": storyboard,
         }
 
+    def generate_with_engine_http_response(self, stage, status_code):
+        storyboard = self.load_fixture()
+        job = self.provider_job({"storyboard": storyboard})
+        response = requests.Response()
+        response.status_code = status_code
+        response.url = "http://engine.test/v1/render"
+        response.headers["Content-Type"] = "application/json"
+        response._content = json.dumps({"error": "engine rejected request"}).encode(
+            "utf-8"
+        )
+        response._content_consumed = True
+        response.raw = Mock()
+
+        with ExitStack() as stack:
+            if stage != "render":
+                stack.enter_context(
+                    patch.object(EngineClient, "render", return_value="engine-job-1")
+                )
+            if stage == "fetch_video":
+                stack.enter_context(
+                    patch.object(
+                        EngineClient,
+                        "status",
+                        return_value={
+                            "status": "completed",
+                            "manifest": self.manifest(storyboard),
+                        },
+                    )
+                )
+            stack.enter_context(
+                patch(
+                    "agent_app.storyboard.client.requests.request",
+                    return_value=response,
+                )
+            )
+            return self.StoryboardProvider(self.config).generate(job)
+
     def generate_with_statuses(self, job, statuses):
         with patch("agent_app.storyboard.provider.EngineClient") as client_class:
             client = client_class.return_value
@@ -799,14 +863,53 @@ class StoryboardProviderTests(TestCase):
         )
         client.fetch_video.assert_called_once_with("engine-job-1", output)
 
+    def test_generate_does_not_repeat_health_probe(self):
+        storyboard = self.load_fixture()
+        job = self.provider_job({"storyboard": storyboard})
+        _, client, _ = self.generate_with_statuses(
+            job,
+            [
+                {
+                    "status": "completed",
+                    "progress": 100,
+                    "error": None,
+                    "manifest": self.manifest(storyboard),
+                }
+            ],
+        )
+
+        client.health.assert_not_called()
+
     def test_generate_fails_when_engine_unavailable(self):
         job = self.provider_job({"storyboard": self.load_fixture()})
         with patch("agent_app.storyboard.provider.EngineClient") as client_class:
             client = client_class.return_value
-            client.health.side_effect = self.EngineUnavailable("refused")
+            client.render.side_effect = self.EngineUnavailable("refused")
             with self.assertRaises(self.VideoProviderNotConfigured):
                 self.StoryboardProvider(self.config).generate(job)
-            client.render.assert_not_called()
+            client.render.assert_called_once()
+            client.status.assert_not_called()
+
+    def test_generate_converts_render_auth_errors_to_not_configured(self):
+        for status_code in (401, 403):
+            with self.subTest(status_code=status_code):
+                with self.assertRaises(self.VideoProviderNotConfigured):
+                    self.generate_with_engine_http_response("render", status_code)
+
+    def test_generate_converts_status_auth_error_to_not_configured(self):
+        with self.assertRaises(self.VideoProviderNotConfigured):
+            self.generate_with_engine_http_response("status", 401)
+
+    def test_generate_converts_download_auth_error_to_not_configured(self):
+        with self.assertRaises(self.VideoProviderNotConfigured):
+            self.generate_with_engine_http_response("fetch_video", 401)
+
+    def test_generate_keeps_engine_500_as_engine_error(self):
+        with self.assertRaises(EngineError) as context:
+            self.generate_with_engine_http_response("status", 500)
+
+        self.assertIs(type(context.exception), EngineError)
+        self.assertNotIsInstance(context.exception, self.VideoProviderNotConfigured)
 
     def test_generate_plans_when_storyboard_missing(self):
         storyboard = self.load_fixture()
@@ -842,6 +945,14 @@ class StoryboardProviderTests(TestCase):
         )
         self.assertEqual(result["storyboard"], storyboard)
         self.assertEqual(result["plan"], plan_meta)
+
+    def test_client_factory_uses_separate_video_timeout(self):
+        self.config["storyboard_video_timeout"] = 321
+        with patch("agent_app.storyboard.provider.EngineClient") as client_class:
+            self.StoryboardProvider(self.config)._client()
+
+        self.assertEqual(client_class.call_args.kwargs["timeout"], 30)
+        self.assertEqual(client_class.call_args.kwargs["video_timeout"], 321)
 
     def test_available_returns_false_when_engine_down(self):
         with patch(
@@ -943,9 +1054,51 @@ class StoryboardConfigurationTests(SimpleTestCase):
         self.assertEqual(config["provider_order"], expected_order)
         self.assertEqual(config["storyboard_engine_url"], "http://127.0.0.1:8787")
         self.assertEqual(config["storyboard_timeout"], 30)
+        self.assertEqual(config["storyboard_video_timeout"], 300)
 
     def test_django_settings_include_storyboard_engine(self):
         self.assertIn("storyboard_engine_url", settings.VIDEO_GENERATION)
         self.assertIn("storyboard_engine_token", settings.VIDEO_GENERATION)
         self.assertIn("storyboard_timeout", settings.VIDEO_GENERATION)
+        self.assertEqual(settings.VIDEO_GENERATION["storyboard_video_timeout"], 300)
         self.assertEqual(settings.VIDEO_GENERATION["provider_order"][0], "storyboard")
+
+    def test_video_generation_import_survives_provider_import_failure(self):
+        script = r'''
+import builtins
+import logging
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "emog_project.settings")
+import django
+django.setup()
+logging.basicConfig(level=logging.WARNING)
+original_import = builtins.__import__
+
+def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if name == "agent_app.storyboard.provider" or (
+        name == "agent_app.storyboard" and "provider" in fromlist
+    ):
+        raise ImportError("forced provider import failure")
+    return original_import(name, globals, locals, fromlist, level)
+
+builtins.__import__ = blocked_import
+import agent_app.video_generation as video_generation
+assert "local" in video_generation.PROVIDER_CLASSES
+'''
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+
+        self.assertEqual(
+            completed.returncode,
+            0,
+            msg=completed.stdout + completed.stderr,
+        )
+        self.assertIn("Storyboard sağlayıcısı yüklenemedi", completed.stderr)
+        self.assertIn("forced provider import failure", completed.stderr)

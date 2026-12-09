@@ -17,6 +17,10 @@ class EngineUnavailable(EngineError):
     """Motora ağ üzerinden ulaşılamadı."""
 
 
+class EngineMisconfigured(EngineError):
+    """Motor yapılandırma hatası verdi (ör. 401/403 — yanlış token)."""
+
+
 class EngineClient:
     """Storyboard motorunun sabit HTTP sözleşmesini çağır."""
 
@@ -25,6 +29,7 @@ class EngineClient:
         base_url: str | None = None,
         token: str | None = None,
         timeout: float = 30.0,
+        video_timeout: float = 300.0,
     ):
         try:
             config = getattr(settings, "VIDEO_GENERATION", {}) or {}
@@ -37,7 +42,7 @@ class EngineClient:
         self.base_url = str(base_url or "http://127.0.0.1:8787").rstrip("/")
         self.token = str(token or "")
         self.timeout = float(timeout)
-        self.session = requests.Session()
+        self.video_timeout = float(video_timeout)
 
     def _headers(self) -> dict[str, str]:
         return {"X-Engine-Token": self.token} if self.token else {}
@@ -72,7 +77,8 @@ class EngineClient:
     ) -> requests.Response:
         headers = {**kwargs.pop("headers", {}), **self._headers()}
         try:
-            response = getattr(self.session, method)(
+            response = requests.request(
+                method,
                 f"{self.base_url}{path}",
                 headers=headers,
                 timeout=self.timeout if timeout is None else float(timeout),
@@ -82,6 +88,8 @@ class EngineClient:
             raise EngineUnavailable(f"storyboard motoruna erişilemedi: {exc}") from exc
         if response.status_code >= 400:
             message = self._error_message(response)
+            if response.status_code in (401, 403):
+                raise EngineMisconfigured(message)
             if health:
                 raise EngineUnavailable(message)
             raise EngineError(message)
@@ -137,7 +145,10 @@ class EngineClient:
         destination = Path(dest)
         destination.parent.mkdir(parents=True, exist_ok=True)
         response = self._request(
-            "get", f"/v1/render/{job_id}/video", stream=True
+            "get",
+            f"/v1/render/{job_id}/video",
+            timeout=self.video_timeout,
+            stream=True,
         )
         temporary: Path | None = None
         try:

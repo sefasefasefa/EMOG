@@ -8,6 +8,7 @@ from pathlib import Path
 
 from agent_app import video_generation as _video_generation
 from agent_app.storyboard.client import EngineClient
+from agent_app.storyboard.client import EngineMisconfigured
 from agent_app.storyboard.client import EngineUnavailable
 from agent_app.storyboard.planner import plan_storyboard
 from agent_app.storyboard.schema import StoryboardError, validate_storyboard
@@ -40,11 +41,13 @@ class StoryboardProvider(VideoProvider):
             base_url=self.config.get("storyboard_engine_url"),
             token=self.config.get("storyboard_engine_token"),
             timeout=self.config.get("storyboard_timeout", 30.0),
+            video_timeout=self.config.get("storyboard_video_timeout", 300.0),
         )
 
     def available(self) -> bool:
         """Kısa sağlık probunu beş saniyelik paylaşılan önbellekle kullan."""
         try:
+            # Probe her zaman HEALTH_TIMEOUT kullandığından storyboard_timeout anahtara dahil değildir.
             key = (
                 str(self.config.get("storyboard_engine_url") or ""),
                 str(self.config.get("storyboard_engine_token") or ""),
@@ -88,7 +91,6 @@ class StoryboardProvider(VideoProvider):
 
         client = self._client()
         try:
-            client.health()
             engine_job_id = client.render(
                 storyboard,
                 fps=job.fps or 24,
@@ -105,6 +107,7 @@ class StoryboardProvider(VideoProvider):
                 if status == "failed":
                     error = state.get("error") or "bilinmeyen motor hatası"
                     raise RuntimeError(f"storyboard motoru üretimi başarısız: {error}")
+                # Bilinmeyen durumlar da bilinçli olarak deadline'a kadar yoklanır.
                 if time.monotonic() >= deadline:
                     raise RuntimeError(
                         "storyboard motoru 900 saniye içinde üretimi tamamlamadı"
@@ -113,7 +116,7 @@ class StoryboardProvider(VideoProvider):
 
             output = (_video_generation._output_dir() / f"{job.id}.mp4").resolve()
             client.fetch_video(engine_job_id, output)
-        except EngineUnavailable as exc:
+        except (EngineUnavailable, EngineMisconfigured) as exc:
             raise VideoProviderNotConfigured(
                 f"storyboard motoru erişilebilir değil: {exc}"
             ) from exc
