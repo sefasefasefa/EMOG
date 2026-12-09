@@ -1,13 +1,19 @@
 import copy
 import json
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from django.test import SimpleTestCase
+import requests
+from django.conf import settings
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from agent_app import views
+from agent_app.storyboard.client import EngineClient, EngineError, EngineUnavailable
+from agent_app.storyboard.provider import StoryboardProvider
 from agent_app.storyboard.schema import StoryboardError, validate_storyboard
+from agent_app.video_generation import VideoProviderNotConfigured
 
 
 # agent_app/tests_storyboard_engine.py -> parents[0]=agent_app, parents[1]=depo koku
@@ -121,3 +127,356 @@ class StoryboardSchemaTests(SimpleTestCase):
         self.assertEqual(result, snapshot)
         self.assertEqual(data, snapshot)
         self.assertIs(result, data)
+
+
+class EngineClientTests(SimpleTestCase):
+    def setUp(self):
+        self.EngineClient = EngineClient
+        self.EngineError = EngineError
+        self.EngineUnavailable = EngineUnavailable
+
+    def response(self, status=200, payload=None, body=b"", content_type="application/json"):
+        response = requests.Response()
+        response.status_code = status
+        response.url = "http://engine.test/v1/test"
+        response.headers["Content-Type"] = content_type
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+        response._content = body
+        response._content_consumed = True
+        response.raw = Mock()
+        return response
+
+    def test_health_raises_engine_unavailable(self):
+        client = self.EngineClient(base_url="http://engine.test", token="")
+        with patch(
+            "agent_app.storyboard.client.requests.Session.get",
+            side_effect=requests.ConnectionError("refused"),
+        ):
+            with self.assertRaises(self.EngineUnavailable):
+                client.health()
+
+    def test_health_returns_payload(self):
+        payload = {
+            "ok": True,
+            "version": "1.0.0",
+            "renderer": "storyboard-2d",
+            "ffmpeg": True,
+            "tts": ["piper"],
+            "max_duration": 300,
+        }
+        client = self.EngineClient(base_url="http://engine.test/", token="")
+        with patch(
+            "agent_app.storyboard.client.requests.Session.get",
+            return_value=self.response(payload=payload),
+        ) as get:
+            self.assertEqual(client.health(), payload)
+        self.assertEqual(get.call_args.args[0], "http://engine.test/v1/health")
+        self.assertEqual(get.call_args.kwargs["timeout"], 30.0)
+
+    def test_voices_returns_payload(self):
+        payload = {
+            "engines": ["piper"],
+            "voices": [{"id": "tr_TR-dfki-medium", "engine": "piper"}],
+        }
+        client = self.EngineClient(base_url="http://engine.test", token="")
+        with patch(
+            "agent_app.storyboard.client.requests.Session.get",
+            return_value=self.response(payload=payload),
+        ) as get:
+            self.assertEqual(client.voices(), payload)
+        self.assertEqual(get.call_args.args[0], "http://engine.test/v1/voices")
+
+    def test_render_returns_job_id(self):
+        storyboard = {"version": 1}
+        client = self.EngineClient(base_url="http://engine.test", token="")
+        with patch(
+            "agent_app.storyboard.client.requests.Session.post",
+            return_value=self.response(status=202, payload={"job_id": "job-42"}),
+        ) as post:
+            self.assertEqual(client.render(storyboard), "job-42")
+        self.assertEqual(post.call_args.args[0], "http://engine.test/v1/render")
+        self.assertEqual(
+            post.call_args.kwargs["json"],
+            {
+                "storyboard": storyboard,
+                "fps": 24,
+                "width": 1920,
+                "height": 1080,
+            },
+        )
+
+    def test_render_sends_engine_token_header(self):
+        client = self.EngineClient(base_url="http://engine.test", token="secret")
+        with patch(
+            "agent_app.storyboard.client.requests.Session.post",
+            return_value=self.response(status=202, payload={"job_id": "job-42"}),
+        ) as post:
+            client.render({"version": 1})
+        self.assertEqual(
+            post.call_args.kwargs["headers"]["X-Engine-Token"], "secret"
+        )
+
+    def test_status_raises_engine_error_on_failure_response(self):
+        client = self.EngineClient(base_url="http://engine.test", token="")
+        with patch(
+            "agent_app.storyboard.client.requests.Session.get",
+            return_value=self.response(status=500, payload={"error": "renderer boom"}),
+        ):
+            with self.assertRaisesRegex(self.EngineError, "renderer boom"):
+                client.status("job-42")
+
+    def test_fetch_video_writes_to_destination(self):
+        client = self.EngineClient(base_url="http://engine.test", token="")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "movie.mp4"
+            with patch(
+                "agent_app.storyboard.client.requests.Session.get",
+                return_value=self.response(
+                    body=b"\x00\x00mp4-bytes", content_type="video/mp4"
+                ),
+            ) as get:
+                result = client.fetch_video("job-42", destination)
+            self.assertEqual(result, destination)
+            self.assertEqual(destination.read_bytes(), b"\x00\x00mp4-bytes")
+        self.assertEqual(
+            get.call_args.args[0], "http://engine.test/v1/render/job-42/video"
+        )
+        self.assertTrue(get.call_args.kwargs["stream"])
+
+    def test_fetch_video_leaves_no_partial_file_on_failure(self):
+        client = self.EngineClient(base_url="http://engine.test", token="")
+        response = self.response(content_type="video/mp4")
+
+        def interrupted_chunks(chunk_size):
+            yield b"partial"
+            raise requests.ConnectionError("connection dropped")
+
+        response.iter_content = interrupted_chunks
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "movie.mp4"
+            with patch(
+                "agent_app.storyboard.client.requests.Session.get",
+                return_value=response,
+            ):
+                with self.assertRaises(self.EngineUnavailable):
+                    client.fetch_video("job-42", destination)
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(Path(temp_dir).iterdir()), [])
+
+
+class StoryboardProviderTests(TestCase):
+    def setUp(self):
+        self.StoryboardProvider = StoryboardProvider
+        self.EngineUnavailable = EngineUnavailable
+        self.VideoProviderNotConfigured = VideoProviderNotConfigured
+        self.StoryboardProvider.reset_health_cache()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.media_root = Path(self.temp_dir.name)
+        self.config = {
+            **settings.VIDEO_GENERATION,
+            "media_root": str(self.media_root),
+            "output_dir": "videos",
+            "storyboard_engine_url": "http://engine.test",
+            "storyboard_engine_token": "secret",
+            "storyboard_timeout": 30,
+        }
+        self.settings_override = override_settings(VIDEO_GENERATION=self.config)
+        self.settings_override.enable()
+        self.addCleanup(self.settings_override.disable)
+
+    def load_fixture(self):
+        return json.loads(
+            (FIXTURE_DIR / "storyboard_valid.json").read_text(encoding="utf-8")
+        )
+
+    def provider_job(self, meta=None):
+        return SimpleNamespace(
+            id="job-1",
+            prompt="Bakkalın sabahı",
+            duration=10,
+            fps=24,
+            width=1920,
+            height=1080,
+            meta=meta if meta is not None else {},
+        )
+
+    def manifest(self, storyboard, audio_engine="piper"):
+        return {
+            "renderer": "storyboard-2d",
+            "fps": 24,
+            "frames": 240,
+            "duration": 10.0,
+            "audio": {"engine": audio_engine, "enabled": audio_engine != "none"},
+            "storyboard": storyboard,
+        }
+
+    def generate_with_statuses(self, job, statuses):
+        with patch("agent_app.storyboard.provider.EngineClient") as client_class:
+            client = client_class.return_value
+            client.health.return_value = {"ok": True, "ffmpeg": True}
+            client.render.return_value = "engine-job-1"
+            client.status.side_effect = statuses
+
+            def save_video(job_id, destination):
+                Path(destination).write_bytes(b"mp4")
+                return Path(destination)
+
+            client.fetch_video.side_effect = save_video
+            with patch("agent_app.storyboard.provider.time.sleep") as sleep:
+                result = self.StoryboardProvider(self.config).generate(job)
+        return result, client, sleep
+
+    def test_generate_returns_renderer_and_storyboard(self):
+        storyboard = self.load_fixture()
+        job = self.provider_job({"storyboard": storyboard, "plan": {"source": "test"}})
+        result, client, _ = self.generate_with_statuses(
+            job,
+            [
+                {
+                    "status": "completed",
+                    "progress": 100,
+                    "error": None,
+                    "manifest": self.manifest(storyboard),
+                }
+            ],
+        )
+
+        output = (self.media_root / "videos" / "job-1.mp4").resolve()
+        self.assertEqual(result["provider"], "storyboard")
+        self.assertEqual(result["renderer"], "storyboard-2d")
+        self.assertEqual(result["audio"]["engine"], "piper")
+        self.assertEqual(result["storyboard"], storyboard)
+        self.assertEqual(result["plan"], {"source": "test"})
+        self.assertEqual(result["engine_job_id"], "engine-job-1")
+        self.assertEqual(result["output"], str(output))
+        self.assertEqual(result["relative_output"], str(Path("videos") / "job-1.mp4"))
+        self.assertEqual(result["frames"], 240)
+        self.assertEqual(result["duration"], 10.0)
+        client.render.assert_called_once_with(
+            storyboard, fps=24, width=1920, height=1080
+        )
+        client.fetch_video.assert_called_once_with("engine-job-1", output)
+
+    def test_generate_fails_when_engine_unavailable(self):
+        job = self.provider_job({"storyboard": self.load_fixture()})
+        with patch("agent_app.storyboard.provider.EngineClient") as client_class:
+            client = client_class.return_value
+            client.health.side_effect = self.EngineUnavailable("refused")
+            with self.assertRaises(self.VideoProviderNotConfigured):
+                self.StoryboardProvider(self.config).generate(job)
+            client.render.assert_not_called()
+
+    def test_generate_requires_prepared_storyboard(self):
+        with patch("agent_app.storyboard.provider.EngineClient") as client_class:
+            with self.assertRaises(self.VideoProviderNotConfigured):
+                self.StoryboardProvider(self.config).generate(self.provider_job())
+            client_class.assert_not_called()
+
+    def test_available_returns_false_when_engine_down(self):
+        with patch(
+            "agent_app.storyboard.provider.EngineClient.health",
+            side_effect=self.EngineUnavailable("down"),
+        ):
+            self.assertFalse(self.StoryboardProvider(self.config).available())
+
+    def test_available_requires_ffmpeg(self):
+        with patch(
+            "agent_app.storyboard.provider.EngineClient.health",
+            return_value={"ok": True, "ffmpeg": False},
+        ):
+            self.assertFalse(self.StoryboardProvider(self.config).available())
+
+    def test_available_uses_short_timeout(self):
+        with patch(
+            "agent_app.storyboard.provider.EngineClient.health",
+            return_value={"ok": True, "ffmpeg": True},
+        ) as health:
+            self.assertTrue(self.StoryboardProvider(self.config).available())
+        self.assertLessEqual(health.call_args.kwargs["timeout"], 2.0)
+        self.assertNotEqual(health.call_args.kwargs["timeout"], 30)
+
+    def test_audio_engine_none_is_reported_honestly(self):
+        storyboard = self.load_fixture()
+        job = self.provider_job({"storyboard": storyboard})
+        result, _, _ = self.generate_with_statuses(
+            job,
+            [
+                {
+                    "status": "completed",
+                    "progress": 100,
+                    "error": None,
+                    "manifest": self.manifest(storyboard, audio_engine="none"),
+                }
+            ],
+        )
+        self.assertEqual(result["audio"], {"engine": "none", "enabled": False})
+
+    def test_generate_rejects_invalid_storyboard(self):
+        storyboard = self.load_fixture()
+        storyboard["unknown"] = True
+        job = self.provider_job({"storyboard": storyboard})
+        with patch("agent_app.storyboard.provider.EngineClient") as client_class:
+            with self.assertRaises(self.VideoProviderNotConfigured):
+                self.StoryboardProvider(self.config).generate(job)
+            client_class.assert_not_called()
+
+    def test_edit_is_not_supported(self):
+        with self.assertRaises(NotImplementedError):
+            self.StoryboardProvider(self.config).edit(object(), "make it brighter")
+
+    def test_health_cache_is_shared_and_resettable(self):
+        with patch(
+            "agent_app.storyboard.provider.EngineClient.health",
+            return_value={"ok": True, "ffmpeg": True},
+        ) as health:
+            self.assertTrue(self.StoryboardProvider(self.config).available())
+            self.assertTrue(self.StoryboardProvider(self.config).available())
+            self.assertEqual(health.call_count, 1)
+            self.StoryboardProvider.reset_health_cache()
+            self.assertTrue(self.StoryboardProvider(self.config).available())
+            self.assertEqual(health.call_count, 2)
+
+    def test_generate_polls_until_completed(self):
+        storyboard = self.load_fixture()
+        job = self.provider_job({"storyboard": storyboard})
+        result, client, sleep = self.generate_with_statuses(
+            job,
+            [
+                {"status": "running", "progress": 25, "error": None, "manifest": None},
+                {
+                    "status": "completed",
+                    "progress": 100,
+                    "error": None,
+                    "manifest": self.manifest(storyboard),
+                },
+            ],
+        )
+        self.assertEqual(client.status.call_count, 2)
+        sleep.assert_called_once_with(2.0)
+        self.assertEqual(result["engine_job_id"], "engine-job-1")
+
+    def test_storyboard_provider_is_registered(self):
+        from agent_app.video_generation import PROVIDER_CLASSES
+
+        self.assertIs(PROVIDER_CLASSES["storyboard"], self.StoryboardProvider)
+
+
+class StoryboardConfigurationTests(SimpleTestCase):
+    def test_cfg_fallback_defaults_include_storyboard(self):
+        from agent_app.video_generation import _cfg
+
+        with patch("agent_app.video_generation._django_settings", None):
+            config = _cfg()
+        expected_order = ["storyboard", "openai", "stability", "replicate", "nvidia", "local"]
+        self.assertEqual(config["providers"], expected_order)
+        self.assertEqual(config["provider_order"], expected_order)
+        self.assertEqual(config["storyboard_engine_url"], "http://127.0.0.1:8787")
+        self.assertEqual(config["storyboard_timeout"], 30)
+
+    def test_django_settings_include_storyboard_engine(self):
+        self.assertIn("storyboard_engine_url", settings.VIDEO_GENERATION)
+        self.assertIn("storyboard_engine_token", settings.VIDEO_GENERATION)
+        self.assertIn("storyboard_timeout", settings.VIDEO_GENERATION)
+        self.assertEqual(settings.VIDEO_GENERATION["provider_order"][0], "storyboard")

@@ -64,8 +64,11 @@ def _cfg() -> dict:
         "default_fps": 24,
         "formats": ["mp4", "gif", "webm"],
         "default_format": "mp4",
-        "providers": ["openai", "stability", "replicate", "nvidia", "local"],
-        "provider_order": ["openai", "stability", "replicate", "nvidia", "local"],
+        "providers": ["storyboard", "openai", "stability", "replicate", "nvidia", "local"],
+        "provider_order": ["storyboard", "openai", "stability", "replicate", "nvidia", "local"],
+        "storyboard_engine_url": "http://127.0.0.1:8787",
+        "storyboard_engine_token": "",
+        "storyboard_timeout": 30,
         "output_dir": "videos",
         "upload_dir": "uploads",
         "media_root": None,
@@ -212,6 +215,10 @@ def _coerce_user(user):
 # ---------------------------------------------------------------------------
 # Sağlayıcılar
 # ---------------------------------------------------------------------------
+
+class VideoProviderNotConfigured(RuntimeError):
+    """Seçilen video sağlayıcısı çalışmak için hazır veya erişilebilir değil."""
+
 
 class VideoProvider:
     """Tüm video sağlayıcıları için temel arayüz."""
@@ -454,6 +461,13 @@ PROVIDER_CLASSES.update({
     "stability-ai": StabilityProvider,
     "replicate-ai": ReplicateProvider,
 })
+
+# provider.py de bu kaydı tamamlar; iki doğrudan import sırası da döngüsel
+# başlangıçta storyboard sınıfının kayıpsız yüklenmesini sağlar.
+from agent_app.storyboard import provider as _storyboard_provider
+StoryboardProvider = getattr(_storyboard_provider, "StoryboardProvider", None)
+if StoryboardProvider is not None:
+    PROVIDER_CLASSES["storyboard"] = StoryboardProvider
 
 # İsim alias'ları
 for cls in (OpenAIProvider, OpenAISoraProvider, SoraProvider):

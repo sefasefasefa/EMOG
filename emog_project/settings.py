@@ -983,14 +983,18 @@ VIDEO_GENERATION = {
     # Saglayicilar (oncelik sirasi)
     "providers": [
         p.strip()
-        for p in os.environ.get("VIDEO_PROVIDERS", "openai,stability,replicate,nvidia,local").split(",")
+        for p in os.environ.get("VIDEO_PROVIDERS", "storyboard,openai,stability,replicate,nvidia,local").split(",")
         if p.strip()
     ],
     "provider_order": [
         p.strip()
-        for p in os.environ.get("VIDEO_PROVIDERS", "openai,stability,replicate,nvidia,local").split(",")
+        for p in os.environ.get("VIDEO_PROVIDERS", "storyboard,openai,stability,replicate,nvidia,local").split(",")
         if p.strip()
     ],
+    # Rust storyboard motoru
+    "storyboard_engine_url": os.environ.get("EMOG_STORYBOARD_ENGINE_URL", "http://127.0.0.1:8787"),
+    "storyboard_engine_token": os.environ.get("EMOG_STORYBOARD_ENGINE_TOKEN", ""),
+    "storyboard_timeout": int(os.environ.get("EMOG_STORYBOARD_TIMEOUT", "30")),
     # Depolama
     "output_dir": "videos",
     "upload_dir": "uploads",
