@@ -13,9 +13,11 @@ from agent_app.storyboard.schema import validate_storyboard
 _BACKGROUND_PALETTES = {
     "shop": ["#f2c14e", "#3d405b"],
     "street": ["#1b263b", "#e0e1dd"],
+    "interior": ["#8d6e63", "#fff3e0"],
     "city": ["#415a77", "#e0e1dd"],
     "nature": ["#2d6a4f", "#d8f3dc"],
     "abstract": ["#3d405b", "#f2c14e"],
+    "landscape": ["#52796f", "#cad2c5"],
 }
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?…])\s+")
 _DIALOGUE = re.compile(r"^([^:\n]{1,60}):\s+(.+)$", re.DOTALL)
@@ -289,6 +291,31 @@ def _model_id():
         return None
 
 
+def _storyboard_duration(storyboard: dict) -> float:
+    return round(sum(float(scene["duration"]) for scene in storyboard["scenes"]), 3)
+
+
+def _with_duration_meta(
+    storyboard: dict, meta: dict, requested_duration: float
+) -> dict:
+    requested = _safe_duration(requested_duration)
+    actual = _storyboard_duration(storyboard)
+    shortfall = actual < requested
+    meta.update(
+        {
+            "requested_duration": requested,
+            "actual_duration": actual,
+            "duration_shortfall": shortfall,
+        }
+    )
+    if shortfall:
+        meta["notes"] = (
+            f"{meta['notes']} İstenen süre {requested:g} saniye, storyboard süresi "
+            f"{actual:g} saniye; storyboard istenenden daha kısa."
+        )
+    return meta
+
+
 def plan_storyboard(
     *,
     prompt: str,
@@ -299,44 +326,62 @@ def plan_storyboard(
     language: str = "tr",
 ) -> tuple[dict, dict]:
     """Her durumda geçerli storyboard ve dürüst üretim metadatası döndür."""
+    requested_duration = _safe_duration(duration)
     if user_script is not None:
         try:
             try:
                 data = json.loads(user_script)
             except (TypeError, json.JSONDecodeError):
                 storyboard = structure_user_script(
-                    user_script, duration=duration, style=style, language=language
+                    user_script,
+                    duration=requested_duration,
+                    style=style,
+                    language=language,
                 )
             else:
                 storyboard = validate_storyboard(data)
-            return storyboard, {
-                "source": "user_script",
-                "model": None,
-                "research": [],
-                "notes": "Kullanıcı senaryosu doğrudan kullanıldı.",
-            }
+            return storyboard, _with_duration_meta(
+                storyboard,
+                {
+                    "source": "user_script",
+                    "model": None,
+                    "research": [],
+                    "notes": "Kullanıcı senaryosu doğrudan kullanıldı.",
+                },
+                requested_duration,
+            )
         except Exception:
-            return fallback_storyboard(
-                prompt, duration=duration, style=style, language=language
-            ), {
-                "source": "llm_fallback",
-                "model": None,
-                "research": [],
-                "notes": "Kullanıcı senaryosu yapılandırılamadı; deterministik senaryo üretildi.",
-            }
+            storyboard = fallback_storyboard(
+                prompt, duration=requested_duration, style=style, language=language
+            )
+            return storyboard, _with_duration_meta(
+                storyboard,
+                {
+                    "source": "llm_fallback",
+                    "model": None,
+                    "research": [],
+                    "notes": "Kullanıcı senaryosu yapılandırılamadı; deterministik senaryo üretildi.",
+                },
+                requested_duration,
+            )
 
     research_items = _research(prompt) if research else []
     research_meta = _research_meta(research_items)
     model = _model_id()
     if not model:
-        return fallback_storyboard(
-            prompt, duration=duration, style=style, language=language
-        ), {
-            "source": "llm_fallback",
-            "model": None,
-            "research": research_meta,
-            "notes": "LLM modeli yapılandırılmadı; deterministik senaryo üretildi.",
-        }
+        storyboard = fallback_storyboard(
+            prompt, duration=requested_duration, style=style, language=language
+        )
+        return storyboard, _with_duration_meta(
+            storyboard,
+            {
+                "source": "llm_fallback",
+                "model": None,
+                "research": research_meta,
+                "notes": "LLM modeli yapılandırılmadı; deterministik senaryo üretildi.",
+            },
+            requested_duration,
+        )
 
     try:
         response = _llm_create_resilient(
@@ -347,7 +392,7 @@ def plan_storyboard(
                     "role": "user",
                     "content": build_user_prompt(
                         prompt,
-                        duration=_safe_duration(duration),
+                        duration=requested_duration,
                         style=style,
                         language=language,
                         research=research_items,
@@ -359,18 +404,33 @@ def plan_storyboard(
         )
         content = response.choices[0].message.content
         storyboard = validate_storyboard(_extract_json(content))
-        return storyboard, {
-            "source": "llm",
-            "model": model,
-            "research": research_meta,
-            "notes": "LLM storyboard çıktısı kapalı şemayla doğrulandı.",
-        }
+        actual_duration = _storyboard_duration(storyboard)
+        if (
+            actual_duration < 0.5 * requested_duration
+            or actual_duration > 2.0 * requested_duration
+        ):
+            raise ValueError("LLM storyboard süresi istenen süreden çok sapıyor")
+        return storyboard, _with_duration_meta(
+            storyboard,
+            {
+                "source": "llm",
+                "model": model,
+                "research": research_meta,
+                "notes": "LLM storyboard çıktısı kapalı şemayla doğrulandı.",
+            },
+            requested_duration,
+        )
     except Exception:
-        return fallback_storyboard(
-            prompt, duration=duration, style=style, language=language
-        ), {
-            "source": "llm_fallback",
-            "model": model,
-            "research": research_meta,
-            "notes": "LLM çıktısı geçersizdi veya çağrı başarısızdı; deterministik senaryo üretildi.",
-        }
+        storyboard = fallback_storyboard(
+            prompt, duration=requested_duration, style=style, language=language
+        )
+        return storyboard, _with_duration_meta(
+            storyboard,
+            {
+                "source": "llm_fallback",
+                "model": model,
+                "research": research_meta,
+                "notes": "LLM çıktısı geçersizdi veya çağrı başarısızdı; deterministik senaryo üretildi.",
+            },
+            requested_duration,
+        )

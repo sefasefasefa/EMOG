@@ -1,5 +1,6 @@
 import copy
 import json
+import re
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -168,6 +169,142 @@ class PlannerTests(SimpleTestCase):
         client.fetch_video = lambda job_id, dest: dest
         return client
 
+    def test_background_palettes_match_rust_schema(self):
+        from agent_app.storyboard.planner import _BACKGROUND_PALETTES
+
+        schema_source = (FIXTURE_DIR.parents[1] / "src" / "schema.rs").read_text(
+            encoding="utf-8"
+        )
+        match = re.search(
+            r"pub const BACKGROUND_KINDS:\s*\[&str;\s*\d+\]\s*=\s*\[(.*?)\];",
+            schema_source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        schema_kinds = re.findall(r'"([^"]+)"', match.group(1))
+
+        self.assertEqual(sorted(_BACKGROUND_PALETTES), sorted(schema_kinds))
+        for kind in schema_kinds:
+            palette = _BACKGROUND_PALETTES[kind]
+            self.assertTrue(palette)
+            for color in palette:
+                self.assertRegex(color, r"^#[0-9a-fA-F]{6}$")
+
+    def test_user_script_malformed_json_bypasses_llm(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        with patch(
+            "agent_app.views.llm_create_resilient",
+            side_effect=AssertionError("LLM çağrılmamalı"),
+        ) as llm:
+            storyboard, meta = plan_storyboard(
+                prompt="x", duration=10, user_script="{not valid json}"
+            )
+
+        llm.assert_not_called()
+        self.assertEqual(meta["source"], "user_script")
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+
+    def test_user_script_invalid_json_schema_bypasses_llm(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        with patch(
+            "agent_app.views.llm_create_resilient",
+            side_effect=AssertionError("LLM çağrılmamalı"),
+        ) as llm:
+            storyboard, meta = plan_storyboard(
+                prompt="x", duration=10, user_script=json.dumps({"foo": 1})
+            )
+
+        llm.assert_not_called()
+        self.assertEqual(meta["source"], "llm_fallback")
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+
+    def test_system_prompt_defines_duration_tolerance(self):
+        from agent_app.storyboard.prompts import SYSTEM_PROMPT
+
+        self.assertIn("en az %50'si", SYSTEM_PROMPT)
+        self.assertIn("iki katı", SYSTEM_PROMPT)
+
+    def test_duration_shortfall_is_reported(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        with self.settings(NVIDIA_TASK_MODELS={}):
+            storyboard, meta = plan_storyboard(prompt="Ali yürür.", duration=60)
+
+        self.assertEqual(meta["requested_duration"], 60.0)
+        self.assertEqual(meta["actual_duration"], 30.0)
+        self.assertLess(meta["actual_duration"], meta["requested_duration"])
+        self.assertIs(meta["duration_shortfall"], True)
+        self.assertEqual(
+            meta["actual_duration"],
+            sum(scene["duration"] for scene in storyboard["scenes"]),
+        )
+        self.assertIn("60", meta["notes"])
+        self.assertIn("30", meta["notes"])
+        self.assertIn("daha kısa", meta["notes"])
+
+    def test_duration_without_shortfall_is_reported(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        with self.settings(NVIDIA_TASK_MODELS={}):
+            storyboard, meta = plan_storyboard(prompt="Ali yürür.", duration=10)
+
+        self.assertEqual(meta["requested_duration"], 10.0)
+        self.assertEqual(meta["actual_duration"], 10.0)
+        self.assertIs(meta["duration_shortfall"], False)
+        self.assertEqual(
+            meta["actual_duration"],
+            sum(scene["duration"] for scene in storyboard["scenes"]),
+        )
+        self.assertNotIn("daha kısa", meta["notes"])
+
+    def test_llm_plan_with_short_duration_falls_back(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        with patch(
+            "agent_app.storyboard.planner._llm_create_resilient",
+            return_value=self.llm_response(json.dumps(data)),
+        ):
+            storyboard, meta = plan_storyboard(prompt="Bakkal", duration=60)
+
+        self.assertEqual(meta["source"], "llm_fallback")
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+        self.assertEqual(meta["actual_duration"], 30.0)
+        self.assertIs(meta["duration_shortfall"], True)
+
+    def test_llm_plan_with_excessive_duration_falls_back(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        with patch(
+            "agent_app.storyboard.planner._llm_create_resilient",
+            return_value=self.llm_response(json.dumps(data)),
+        ):
+            storyboard, meta = plan_storyboard(prompt="Bakkal", duration=5)
+
+        self.assertEqual(meta["source"], "llm_fallback")
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+        self.assertEqual(meta["actual_duration"], 5.0)
+        self.assertIs(meta["duration_shortfall"], False)
+
+    def test_llm_plan_with_near_requested_duration_is_accepted(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        with patch(
+            "agent_app.storyboard.planner._llm_create_resilient",
+            return_value=self.llm_response(json.dumps(data)),
+        ):
+            storyboard, meta = plan_storyboard(prompt="Bakkal", duration=10)
+
+        self.assertEqual(meta["source"], "llm")
+        self.assertEqual(storyboard, data)
+        self.assertEqual(meta["requested_duration"], 10.0)
+        self.assertEqual(meta["actual_duration"], 11.0)
+        self.assertIs(meta["duration_shortfall"], False)
+
     def test_user_script_bypasses_llm(self):
         from agent_app.storyboard.planner import plan_storyboard
 
@@ -195,12 +332,15 @@ class PlannerTests(SimpleTestCase):
             side_effect=AssertionError("LLM çağrılmamalı"),
         ):
             storyboard, meta = plan_storyboard(
-                prompt="ignored", duration=10, user_script=json.dumps(data)
+                prompt="ignored", duration=60, user_script=json.dumps(data)
             )
 
         self.assertEqual(meta["source"], "user_script")
         self.assertEqual(storyboard["title"], data["title"])
         self.assertIsNone(meta["model"])
+        self.assertEqual(meta["requested_duration"], 60.0)
+        self.assertEqual(meta["actual_duration"], 11.0)
+        self.assertIs(meta["duration_shortfall"], True)
 
     def test_user_script_json_is_not_rewritten(self):
         from agent_app.storyboard.planner import plan_storyboard
@@ -668,7 +808,7 @@ class StoryboardProviderTests(TestCase):
                 self.StoryboardProvider(self.config).generate(job)
             client.render.assert_not_called()
 
-    def test_generate_requires_prepared_storyboard(self):
+    def test_generate_plans_when_storyboard_missing(self):
         storyboard = self.load_fixture()
         plan_meta = {"source": "llm", "model": "test-model"}
         job = self.provider_job(

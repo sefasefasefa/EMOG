@@ -33,8 +33,9 @@ Değer sözleşmesi:
 - beat.kind: action, dialogue, narration, title. beat.text boş olamaz;
   beat.duration 0.2 ile 30.0 arasındadır. Konuşmacı yoksa speaker null olsun.
 - audio.tts ve audio.music boolean, audio.rate 0.5 ile 2.0 arasındadır.
-- Sahnelerin doğal toplam süresi istenen süreye yaklaşık eşit olsun; her
-  sahnenin beat süreleri toplamı o sahnenin duration değerine eşit olsun.
+- Sahnelerin doğal toplam süresi istenen süreye yaklaşık eşit olmalı; bu süre
+  istenen sürenin en az %50'si ve en fazla iki katı olmalı. Her sahnenin beat
+  süreleri toplamı o sahnenin duration değerine eşit olsun.
 - Kullanıcının dilini ve verilen stili aynen language ve style alanlarına yaz.
 """
 
