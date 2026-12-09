@@ -39,7 +39,6 @@ pub fn build_timeline(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<Fra
         return Vec::new();
     }
 
-    // With no beats, None explicitly marks every budgeted frame as beat-less.
     let mut slots = vec![
         FrameSlot {
             scene_index: 0,
@@ -49,17 +48,25 @@ pub fn build_timeline(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<Fra
         total_frames
     ];
 
-    for plan in beat_plans(sb, fps, total_frames) {
-        let beat_frame_count = plan.end_frame - plan.start_frame;
-        for (offset, slot) in slots[plan.start_frame..plan.end_frame]
-            .iter_mut()
-            .enumerate()
-        {
-            *slot = FrameSlot {
-                scene_index: plan.scene_index,
-                beat_index: Some(plan.beat_index),
-                progress: (offset + 1) as f32 / beat_frame_count as f32,
-            };
+    if has_beats(sb) {
+        for plan in beat_plans(sb, fps, total_frames) {
+            let beat_frame_count = plan.end_frame - plan.start_frame;
+            for (offset, slot) in slots[plan.start_frame..plan.end_frame]
+                .iter_mut()
+                .enumerate()
+            {
+                *slot = FrameSlot {
+                    scene_index: plan.scene_index,
+                    beat_index: Some(plan.beat_index),
+                    progress: (offset + 1) as f32 / beat_frame_count as f32,
+                };
+            }
+        }
+    } else {
+        for plan in scene_only_plans(sb, fps, total_frames) {
+            for slot in &mut slots[plan.start_frame..plan.end_frame] {
+                slot.scene_index = plan.scene_index;
+            }
         }
     }
 
@@ -67,6 +74,10 @@ pub fn build_timeline(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<Fra
 }
 
 pub fn scene_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<ScenePlan> {
+    if !has_beats(sb) {
+        return scene_only_plans(sb, fps, total_frames);
+    }
+
     let beats = beat_plans(sb, fps, total_frames);
     let mut scenes = Vec::with_capacity(sb.scenes.len());
     let mut beat_index = 0;
@@ -97,13 +108,24 @@ pub fn camera_at(sb: &Storyboard, scene_index: usize, progress: f32) -> CameraSt
     let intensity = scene.camera.intensity;
     let mut camera = NEUTRAL_CAMERA;
     match scene.camera.move_kind.as_str() {
+        "static" => {}
         "pan_left" => camera.offset_x = -intensity * 0.25 * progress,
         "pan_right" => camera.offset_x = intensity * 0.25 * progress,
         "zoom_in" => camera.scale = 1.0 + intensity * 0.3 * progress,
         "zoom_out" => camera.scale = (1.0 - intensity * 0.2 * progress).max(0.8),
-        _ => {}
+        unknown => {
+            tracing::warn!(
+                scene_index,
+                camera_move = unknown,
+                "unknown camera move; using neutral camera"
+            );
+        }
     }
     camera
+}
+
+fn has_beats(sb: &Storyboard) -> bool {
+    sb.scenes.iter().any(|scene| !scene.beats.is_empty())
 }
 
 fn beat_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<BeatPlan> {
@@ -111,17 +133,17 @@ fn beat_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<BeatPlan> {
         return Vec::new();
     }
 
-    let natural_seconds: f32 = sb
+    let natural_seconds: f64 = sb
         .scenes
         .iter()
         .flat_map(|scene| &scene.beats)
-        .map(|beat| beat.duration)
+        .map(|beat| f64::from(beat.duration))
         .sum();
     if natural_seconds <= 0.0 {
         return Vec::new();
     }
 
-    let budget_seconds = total_frames as f32 / fps as f32;
+    let budget_seconds = total_frames as f64 / f64::from(fps);
     let scale = if natural_seconds > budget_seconds {
         budget_seconds / natural_seconds
     } else {
@@ -135,13 +157,19 @@ fn beat_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<BeatPlan> {
 
     for (scene_index, scene) in sb.scenes.iter().enumerate() {
         for (beat_index, beat) in scene.beats.iter().enumerate() {
-            cumulative_seconds += beat.duration * scale;
+            cumulative_seconds += f64::from(beat.duration) * scale;
             beat_position += 1;
             let end_frame = if beat_position == total_beats {
                 total_frames
             } else {
-                ((cumulative_seconds * fps as f32).round() as usize)
-                    .clamp(start_frame, total_frames)
+                rounded_intermediate_boundary(
+                    cumulative_seconds,
+                    fps,
+                    total_frames,
+                    start_frame,
+                    beat_position,
+                    total_beats,
+                )
             };
             plans.push(BeatPlan {
                 scene_index,
@@ -154,6 +182,81 @@ fn beat_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<BeatPlan> {
     }
 
     plans
+}
+
+fn scene_only_plans(sb: &Storyboard, fps: u32, total_frames: usize) -> Vec<ScenePlan> {
+    let total_scenes = sb.scenes.len();
+    if fps == 0 || total_frames == 0 {
+        return (0..total_scenes)
+            .map(|scene_index| ScenePlan {
+                scene_index,
+                start_frame: 0,
+                end_frame: 0,
+            })
+            .collect();
+    }
+
+    let natural_seconds: f64 = sb
+        .scenes
+        .iter()
+        .map(|scene| f64::from(scene.duration))
+        .sum();
+    let budget_seconds = total_frames as f64 / f64::from(fps);
+    let scale = budget_seconds / natural_seconds;
+    let mut plans = Vec::with_capacity(total_scenes);
+    let mut cumulative_seconds = 0.0;
+    let mut start_frame = 0;
+
+    for (scene_index, scene) in sb.scenes.iter().enumerate() {
+        cumulative_seconds += f64::from(scene.duration) * scale;
+        let scene_position = scene_index + 1;
+        let end_frame = if scene_position == total_scenes {
+            total_frames
+        } else {
+            rounded_intermediate_boundary(
+                cumulative_seconds,
+                fps,
+                total_frames,
+                start_frame,
+                scene_position,
+                total_scenes,
+            )
+        };
+        plans.push(ScenePlan {
+            scene_index,
+            start_frame,
+            end_frame,
+        });
+        start_frame = end_frame;
+    }
+
+    plans
+}
+
+fn rounded_intermediate_boundary(
+    cumulative_seconds: f64,
+    fps: u32,
+    total_frames: usize,
+    start_frame: usize,
+    item_position: usize,
+    total_items: usize,
+) -> usize {
+    let rounded = (cumulative_seconds * f64::from(fps)).round() as usize;
+    // Give the current item a frame whenever budget remains. Only a budget
+    // smaller than the item count permits later items to receive zero frames.
+    let minimum_end = if start_frame < total_frames {
+        start_frame + 1
+    } else {
+        start_frame
+    };
+
+    if total_frames >= total_items {
+        let remaining_items = total_items - item_position;
+        let latest_end = total_frames - remaining_items;
+        rounded.clamp(minimum_end, latest_end)
+    } else {
+        rounded.clamp(minimum_end, total_frames)
+    }
 }
 
 #[cfg(test)]
@@ -379,5 +482,77 @@ mod tests {
         assert_eq!(zoom.scale, 1.0 - 0.4 * 0.2);
         assert_eq!(zoom.offset_x, 0.0);
         assert_eq!(zoom.offset_y, 0.0);
+    }
+
+    #[test]
+    fn storyboard_without_beats_still_shows_every_scene() {
+        let mut sb =
+            parse_storyboard(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
+        for scene in &mut sb.scenes {
+            scene.beats.clear();
+        }
+
+        let slots = build_timeline(&sb, 24, 240);
+        let plans = scene_plans(&sb, 24, 240);
+        assert_eq!(slots.len(), 240);
+        assert!(slots.iter().all(|slot| slot.beat_index.is_none()));
+
+        let mut visible_scenes: Vec<_> = slots.iter().map(|slot| slot.scene_index).collect();
+        visible_scenes.sort_unstable();
+        visible_scenes.dedup();
+        assert!(visible_scenes.len() > 1);
+
+        assert_eq!(plans.len(), 2);
+        let mut expected_start = 0;
+        for (scene_index, plan) in plans.iter().enumerate() {
+            assert_eq!(plan.scene_index, scene_index);
+            assert_eq!(plan.start_frame, expected_start);
+            assert!(plan.end_frame > plan.start_frame);
+            for slot in &slots[plan.start_frame..plan.end_frame] {
+                assert_eq!(slot.scene_index, scene_index);
+                assert_eq!(slot.beat_index, None);
+            }
+            expected_start = plan.end_frame;
+        }
+        assert_eq!(expected_start, 240);
+    }
+
+    #[test]
+    fn short_beat_still_receives_a_frame() {
+        let mut sb =
+            parse_storyboard(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
+        sb.scenes[0].beats[0].duration = 0.2;
+
+        // Five frames can represent all five beats, but proportional scaling
+        // rounds the 0.2-second beat to zero without a one-frame minimum.
+        let slots = build_timeline(&sb, 24, 5);
+        let total_beats: usize = sb.scenes.iter().map(|scene| scene.beats.len()).sum();
+        assert_eq!(slots.len(), 5);
+        assert!(slots.iter().all(|slot| slot.beat_index.is_some()));
+
+        let distinct_beats: std::collections::BTreeSet<_> = slots
+            .iter()
+            .map(|slot| (slot.scene_index, slot.beat_index))
+            .collect();
+        assert_eq!(distinct_beats.len(), total_beats);
+        for beat in distinct_beats {
+            let frame_count = slots
+                .iter()
+                .filter(|slot| (slot.scene_index, slot.beat_index) == beat)
+                .count();
+            assert!(frame_count >= 1, "beat {beat:?} received no frame");
+        }
+    }
+
+    #[test]
+    fn camera_warns_on_unknown_move() {
+        let mut sb =
+            parse_storyboard(include_str!("../tests/fixtures/storyboard_valid.json")).unwrap();
+        sb.scenes[0].camera.move_kind = "teleport".to_owned();
+
+        let camera = camera_at(&sb, 0, 0.5);
+        assert_eq!(camera.scale, 1.0);
+        assert_eq!(camera.offset_x, 0.0);
+        assert_eq!(camera.offset_y, 0.0);
     }
 }
