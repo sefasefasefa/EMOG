@@ -129,6 +129,306 @@ class StoryboardSchemaTests(SimpleTestCase):
         self.assertIs(result, data)
 
 
+class PlannerTests(SimpleTestCase):
+    def load_fixture(self):
+        return json.loads(
+            (FIXTURE_DIR / "storyboard_valid.json").read_text(encoding="utf-8")
+        )
+
+    def llm_response(self, content):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+        )
+
+    def provider_job(self, meta):
+        return SimpleNamespace(
+            id="job-1",
+            prompt="Bakkalın sabahı",
+            duration=10,
+            fps=24,
+            width=1920,
+            height=1080,
+            meta=meta,
+        )
+
+    def engine_client_double(self, storyboard):
+        client = SimpleNamespace()
+        client.health = lambda: {"ok": True, "ffmpeg": True}
+        client.render = lambda *args, **kwargs: "engine-job-1"
+        client.status = lambda job_id: {
+            "status": "completed",
+            "manifest": {
+                "fps": 24,
+                "frames": 240,
+                "duration": 10.0,
+                "audio": {"engine": "none", "enabled": False},
+                "storyboard": storyboard,
+            },
+        }
+        client.fetch_video = lambda job_id, dest: dest
+        return client
+
+    def test_user_script_bypasses_llm(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        with patch(
+            "agent_app.views.llm_create_resilient",
+            side_effect=AssertionError("LLM çağrılmamalı"),
+        ):
+            storyboard, meta = plan_storyboard(
+                prompt="x",
+                duration=10,
+                user_script="Ali: Merhaba.\nDışarıda yağmur yağıyor.",
+            )
+
+        self.assertEqual(meta["source"], "user_script")
+        self.assertIsNone(meta["model"])
+        self.assertTrue(storyboard["scenes"])
+        self.assertEqual(storyboard["scenes"][0]["beats"][0]["kind"], "dialogue")
+
+    def test_user_script_json_is_used_as_is(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        with patch(
+            "agent_app.views.llm_create_resilient",
+            side_effect=AssertionError("LLM çağrılmamalı"),
+        ):
+            storyboard, meta = plan_storyboard(
+                prompt="ignored", duration=10, user_script=json.dumps(data)
+            )
+
+        self.assertEqual(meta["source"], "user_script")
+        self.assertEqual(storyboard["title"], data["title"])
+        self.assertIsNone(meta["model"])
+
+    def test_user_script_json_is_not_rewritten(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        expected_text = data["scenes"][0]["beats"][0]["text"]
+        with patch(
+            "agent_app.views.llm_create_resilient",
+            side_effect=AssertionError("LLM çağrılmamalı"),
+        ):
+            storyboard, _ = plan_storyboard(
+                prompt="ignored", duration=10, user_script=json.dumps(data)
+            )
+
+        self.assertEqual(storyboard["scenes"][0]["beats"][0]["text"], expected_text)
+        self.assertEqual(storyboard, data)
+
+    def test_llm_plan_is_validated(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        with patch(
+            "agent_app.storyboard.planner._llm_create_resilient",
+            return_value=self.llm_response(json.dumps(data)),
+        ) as llm:
+            storyboard, meta = plan_storyboard(prompt="Bakkal", duration=10)
+
+        self.assertEqual(meta["source"], "llm")
+        self.assertTrue(meta["model"])
+        self.assertEqual(storyboard, data)
+        self.assertEqual(llm.call_args.kwargs["model"], meta["model"])
+
+    def test_invalid_llm_output_falls_back(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        with patch(
+            "agent_app.storyboard.planner._llm_create_resilient",
+            return_value=self.llm_response("not json"),
+        ):
+            storyboard, meta = plan_storyboard(prompt="Bakkal", duration=10)
+
+        self.assertEqual(meta["source"], "llm_fallback")
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+
+    def test_llm_error_falls_back(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        with patch(
+            "agent_app.storyboard.planner._llm_create_resilient",
+            side_effect=RuntimeError("LLM unavailable"),
+        ):
+            storyboard, meta = plan_storyboard(prompt="Bakkal", duration=10)
+
+        self.assertEqual(meta["source"], "llm_fallback")
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+
+    def test_research_is_off_by_default(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        with patch(
+            "agent_app.buildkit.search.search",
+            side_effect=AssertionError("arama yapılmamalı"),
+        ):
+            with patch(
+                "agent_app.storyboard.planner._llm_create_resilient",
+                return_value=self.llm_response(json.dumps(data)),
+            ):
+                _, meta = plan_storyboard(
+                    prompt="x", duration=10, user_script=None, research=False
+                )
+
+        self.assertEqual(meta["research"], [])
+
+    def test_research_flag_calls_search(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        search_response = SimpleNamespace(
+            results=[
+                {
+                    "title": "Bakkal tarihi",
+                    "url": "https://example.com/bakkal",
+                    "snippet": "LLM'e verilecek ek bağlam",
+                    "provider": "test",
+                }
+            ]
+        )
+        with patch(
+            "agent_app.buildkit.search.search", return_value=search_response
+        ) as search:
+            with patch(
+                "agent_app.storyboard.planner._llm_create_resilient",
+                return_value=self.llm_response(json.dumps(data)),
+            ):
+                _, meta = plan_storyboard(
+                    prompt="Bakkal", duration=10, research=True
+                )
+
+        search.assert_called_once_with("Bakkal", count=5)
+        self.assertEqual(
+            meta["research"],
+            [{"title": "Bakkal tarihi", "url": "https://example.com/bakkal"}],
+        )
+
+    def test_research_error_does_not_break_planning(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        with patch(
+            "agent_app.buildkit.search.search",
+            side_effect=RuntimeError("search unavailable"),
+        ):
+            with patch(
+                "agent_app.storyboard.planner._llm_create_resilient",
+                return_value=self.llm_response(json.dumps(data)),
+            ):
+                storyboard, meta = plan_storyboard(
+                    prompt="Bakkal", duration=10, research=True
+                )
+
+        self.assertEqual(meta["source"], "llm")
+        self.assertEqual(meta["research"], [])
+        self.assertEqual(storyboard, data)
+
+    def test_fallback_storyboard_is_valid(self):
+        from agent_app.storyboard.planner import fallback_storyboard
+
+        storyboard = fallback_storyboard(
+            "Gece bakkal sokağında Ali konuşur.",
+            duration=10,
+            style="cinematic-2d",
+            language="tr",
+        )
+
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+        self.assertEqual(storyboard["scenes"][0]["time"], "night")
+        self.assertEqual(storyboard["scenes"][0]["background"]["kind"], "shop")
+
+        rounded = fallback_storyboard(
+            "Beat 1. Beat 2. Beat 3. Beat 4. Beat 5. Beat 6. Beat 7. Beat 8",
+            duration=1,
+            style="cinematic-2d",
+            language="tr",
+        )
+        self.assertIs(validate_storyboard(rounded), rounded)
+
+    def test_fallback_is_deterministic(self):
+        from agent_app.storyboard.planner import fallback_storyboard
+
+        first = fallback_storyboard(
+            "Sabah şehir uyanır.", duration=10, style="cinematic-2d", language="tr"
+        )
+        second = fallback_storyboard(
+            "Sabah şehir uyanır.", duration=10, style="cinematic-2d", language="tr"
+        )
+
+        self.assertEqual(first, second)
+
+    def test_structure_user_script_splits_dialogue_and_narration(self):
+        from agent_app.storyboard.planner import structure_user_script
+
+        storyboard = structure_user_script(
+            "Ali: Merhaba.\nDışarıda yağmur yağıyor.",
+            duration=10,
+            style="cinematic-2d",
+            language="tr",
+        )
+        beats = [
+            beat for scene in storyboard["scenes"] for beat in scene["beats"]
+        ]
+
+        self.assertEqual(beats[0]["kind"], "dialogue")
+        self.assertEqual(beats[0]["speaker"], "Ali")
+        self.assertEqual(beats[1]["kind"], "narration")
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+
+    def test_provider_uses_existing_storyboard_without_planning(self):
+        from agent_app.storyboard.provider import StoryboardProvider
+
+        data = self.load_fixture()
+        job = self.provider_job({"storyboard": data})
+        client = self.engine_client_double(data)
+        with patch(
+            "agent_app.storyboard.provider.plan_storyboard",
+            side_effect=AssertionError("planner çağrılmamalı"),
+        ):
+            with patch(
+                "agent_app.storyboard.provider.EngineClient", return_value=client
+            ):
+                result = StoryboardProvider().generate(job)
+
+        self.assertEqual(result["storyboard"], data)
+
+    def test_provider_plans_when_storyboard_missing(self):
+        from agent_app.storyboard.provider import StoryboardProvider
+
+        data = self.load_fixture()
+        plan_meta = {
+            "source": "llm",
+            "model": "test-model",
+            "research": [],
+            "notes": "test",
+        }
+        job = self.provider_job(
+            {"storyboard_script": "Ali: Merhaba.", "research": True, "style": "flat"}
+        )
+        client = self.engine_client_double(data)
+        with patch(
+            "agent_app.storyboard.provider.plan_storyboard",
+            return_value=(data, plan_meta),
+        ) as planner:
+            with patch(
+                "agent_app.storyboard.provider.EngineClient", return_value=client
+            ):
+                result = StoryboardProvider().generate(job)
+
+        planner.assert_called_once_with(
+            prompt=job.prompt,
+            duration=job.duration,
+            user_script="Ali: Merhaba.",
+            research=True,
+            style="flat",
+        )
+        self.assertEqual(result["plan"], plan_meta)
+        self.assertEqual(result["storyboard"], data)
+
+
 class EngineClientTests(SimpleTestCase):
     def setUp(self):
         self.EngineClient = EngineClient
@@ -369,10 +669,39 @@ class StoryboardProviderTests(TestCase):
             client.render.assert_not_called()
 
     def test_generate_requires_prepared_storyboard(self):
-        with patch("agent_app.storyboard.provider.EngineClient") as client_class:
-            with self.assertRaises(self.VideoProviderNotConfigured):
-                self.StoryboardProvider(self.config).generate(self.provider_job())
-            client_class.assert_not_called()
+        storyboard = self.load_fixture()
+        plan_meta = {"source": "llm", "model": "test-model"}
+        job = self.provider_job(
+            {"storyboard_script": "Ali: Merhaba.", "research": True, "style": "flat"}
+        )
+        with patch(
+            "agent_app.storyboard.provider.plan_storyboard",
+            return_value=(storyboard, plan_meta),
+        ) as planner:
+            result, client, _ = self.generate_with_statuses(
+                job,
+                [
+                    {
+                        "status": "completed",
+                        "progress": 100,
+                        "error": None,
+                        "manifest": self.manifest(storyboard),
+                    }
+                ],
+            )
+
+        planner.assert_called_once_with(
+            prompt=job.prompt,
+            duration=job.duration,
+            user_script="Ali: Merhaba.",
+            research=True,
+            style="flat",
+        )
+        client.render.assert_called_once_with(
+            storyboard, fps=24, width=1920, height=1080
+        )
+        self.assertEqual(result["storyboard"], storyboard)
+        self.assertEqual(result["plan"], plan_meta)
 
     def test_available_returns_false_when_engine_down(self):
         with patch(

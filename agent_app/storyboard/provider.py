@@ -9,6 +9,7 @@ from pathlib import Path
 from agent_app import video_generation as _video_generation
 from agent_app.storyboard.client import EngineClient
 from agent_app.storyboard.client import EngineUnavailable
+from agent_app.storyboard.planner import plan_storyboard
 from agent_app.storyboard.schema import StoryboardError, validate_storyboard
 
 
@@ -68,9 +69,18 @@ class StoryboardProvider(VideoProvider):
         meta = job.meta or {}
         prepared = meta.get("storyboard")
         if prepared is None:
-            raise VideoProviderNotConfigured("storyboard planı hazır değil")
+            storyboard, plan_meta = plan_storyboard(
+                prompt=job.prompt,
+                duration=job.duration,
+                user_script=meta.get("storyboard_script"),
+                research=bool(meta.get("research")),
+                style=meta.get("style") or "cinematic-2d",
+            )
+        else:
+            storyboard = prepared
+            plan_meta = meta.get("plan") or {}
         try:
-            storyboard = validate_storyboard(prepared)
+            storyboard = validate_storyboard(storyboard)
         except StoryboardError as exc:
             raise VideoProviderNotConfigured(
                 f"storyboard planı geçersiz: {exc}"
@@ -124,9 +134,9 @@ class StoryboardProvider(VideoProvider):
             "frames": manifest.get("frames") or 0,
             "duration": manifest.get("duration") or 0.0,
             "audio": audio,
-            "storyboard": manifest.get("storyboard") or storyboard or {},
+            "storyboard": storyboard or {},
             "engine_job_id": engine_job_id,
-            "plan": meta.get("plan") or {},
+            "plan": plan_meta,
         }
 
     def edit(self, job, instruction: str) -> dict:
