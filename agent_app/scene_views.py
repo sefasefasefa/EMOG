@@ -13,6 +13,7 @@ from django.db import transaction
 
 from .models import Scene, SceneAsset, SceneNode, EntityClass, EntityInstance, SceneGenerationJob
 from .permissions import current_user, require_auth
+from .storyboard.client import EngineClient, EngineError
 
 logger = logging.getLogger(__name__)
 
@@ -954,6 +955,25 @@ def learned_video_knowledge_api(request):
 @require_http_methods(["GET"])
 def studio_page(request):
     return render(request, "agent_app/studio.html")
+
+
+@require_http_methods(["GET"])
+def engine_status_api(request):
+    """Rust storyboard motorunun durumunu Studio'ya bildirir (kısa probe, 2 sn)."""
+    user, err = _require_user(request)
+    if err:
+        return err
+    client = EngineClient()
+    try:
+        health = client.health(timeout=2.0)
+    except EngineError as exc:
+        # Motor kapalı/yanıt vermiyor: bu bir hata değil, durum — Studio'da gri nokta.
+        return JsonResponse(
+            {"ok": True, "engine": "down", "url": client.base_url, "detail": str(exc)}
+        )
+    return JsonResponse(
+        {"ok": True, "engine": "up", "url": client.base_url, "detail": health}
+    )
 
 
 def _serialize_entity_class(ec):

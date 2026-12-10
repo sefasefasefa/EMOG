@@ -14,7 +14,7 @@
       <span class="studio-brand-mark" aria-hidden="true">◆</span>
       <span class="studio-brand-name">EMOG <span>/ STUDIO</span></span>
     </div>
-    <div class="studio-topbar-meta"><span class="studio-live-dot"></span> PRODUCTION CONSOLE <span class="studio-meta-sep">·</span> OTURUM AKTİF</div>
+    <div class="studio-topbar-meta"><span class="studio-live-dot"></span> PRODUCTION CONSOLE <span class="studio-meta-sep">·</span> OTURUM AKTİF <span class="studio-meta-sep">·</span> <span id="engine-status" title="Storyboard motoru (Rust) durumu">● Motor: …</span></div>
     <div class="studio-tabs" role="tablist" aria-label="Studio sections">
       <button type="button" class="studio-tab-btn active" id="tab-btn-3d" data-studio-tab="3d" role="tab" aria-selected="true" aria-controls="studio-tab-3d">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.6 14 4.8v6.4L8 14.4 2 11.2V4.8L8 1.6Z"/><path d="M2 4.8 8 8l6-3.2M8 8v6.4"/></svg>
@@ -3478,9 +3478,30 @@ function initMediaSection() {
   const iref = mediaEl('media-image-refresh'); if (iref) iref.addEventListener('click', loadImageJobs);
 }
 
+async function refreshEngineStatus() {
+  const node = el('engine-status');
+  if (!node) return;
+  try {
+    const resp = await fetch('/api/studio/engine-status/');
+    const data = await resp.json();
+    const up = data && data.engine === 'up';
+    node.textContent = up ? '● Motor: çalışıyor' : '● Motor: kapalı';
+    node.style.color = up ? '#4ade80' : '#9ca3af';
+    node.title = (data && (data.detail || data.url)) ? String(typeof data.detail === 'object' ? JSON.stringify(data.detail) : data.detail).slice(0, 300) + (data.url ? ` (${data.url})` : '') : 'Storyboard motoru (Rust) durumu';
+  } catch (err) {
+    node.textContent = '● Motor: bilinmiyor';
+    node.style.color = '#9ca3af';
+  }
+}
+function initEngineStatus() {
+  refreshEngineStatus();
+  setInterval(refreshEngineStatus, 30000);
+}
+
 initFilmSection();
 initStudioTabs();
 initMediaSection();
+initEngineStatus();
 const _initParams = new URLSearchParams(window.location.search || '');
 if ((_initParams.get('tab') || '').toLowerCase() === 'media') {
   const mode = (_initParams.get('mode') || '').toLowerCase();

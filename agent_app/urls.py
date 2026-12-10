@@ -197,6 +197,7 @@ urlpatterns = [
 
     # 3D Scene Studio (MVP)
     path('studio/', scene_views.studio_page, name='studio_page'),
+    path('api/studio/engine-status/', scene_views.engine_status_api, name='studio_engine_status'),
     path('api/scenes/', scene_views.scenes_api, name='scenes_api'),
     path('api/scenes/<str:scene_id>/', scene_views.scene_detail_api, name='scene_detail_api'),
     path('api/scenes/<str:scene_id>/assets/', scene_views.scene_assets_api, name='scene_assets_api'),
