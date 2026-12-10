@@ -39,7 +39,10 @@ impl Config {
             .parse()
             .expect("EMOG_STORYBOARD_BIND must be a valid SocketAddr");
 
-        let token = lookup("EMOG_STORYBOARD_ENGINE_TOKEN");
+        // Bos token = auth kapali (localhost). Set-ama-bos deger Some("") olarak
+        // gelir; bunu None'a cevir ki Django client (bos tokenla header gondermez) 401 almasin.
+        let token = lookup("EMOG_STORYBOARD_ENGINE_TOKEN")
+            .filter(|t| !t.trim().is_empty());
 
         let font_str = lookup("EMOG_STORYBOARD_FONT");
         let font = font_str.map(PathBuf::from);
@@ -160,6 +163,29 @@ mod tests {
         ));
         std::fs::create_dir(&dir).expect("test temp directory must be created");
         dir
+    }
+
+    #[test]
+    fn empty_token_is_treated_as_no_auth() {
+        // .env'de "EMOG_STORYBOARD_ENGINE_TOKEN=" (set ama bos)auth'u kapatmalı;
+        // aksi halde Django client bos tokenla header gondermedigi icin 401 alır.
+        let cfg = Config::from_env_with(|k| match k {
+            "EMOG_STORYBOARD_ENGINE_TOKEN" => Some(String::new()),
+            _ => None,
+        });
+        assert_eq!(cfg.token, None);
+
+        let cfg = Config::from_env_with(|k| match k {
+            "EMOG_STORYBOARD_ENGINE_TOKEN" => Some("  ".into()),
+            _ => None,
+        });
+        assert_eq!(cfg.token, None);
+
+        let cfg = Config::from_env_with(|k| match k {
+            "EMOG_STORYBOARD_ENGINE_TOKEN" => Some("secret".into()),
+            _ => None,
+        });
+        assert_eq!(cfg.token.as_deref(), Some("secret"));
     }
 
     #[test]
