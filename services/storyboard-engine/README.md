@@ -177,3 +177,12 @@ konumuna indirilir ve `meta.renderer="storyboard-2d"` yazılır.
   modelini listeler.
 - Motor token'ı boş bırakılırsa health dışındaki uçlar da kimlik doğrulamasızdır;
   üretimde token zorunlu tutulmalıdır.
+- Storyboard şeması **iki kez** doğrulanır: Django isteği göndermeden önce
+  (`agent_app/storyboard/schema.py`), motor isteyi kabul ederken
+  (`src/schema.rs`). Birden fazla alan hatalıysa raporlanan hata Django
+  tarafındaki doğrulamaya bağlıdır; motor aynı hatalı gövdeyi kendi kurallarıyla
+  reddedebilir.
+- HTTP katmanı iki durum tipi kullanır: `AppState` yalnızca `Config` taşır,
+  iş kuyruğu `router_with_job_store` çağrısıyla `Arc<JobStore>` olarak enjekte
+  edilir (`RouterState`). Yeni bir uç eklerken iş deposuna ihtiyaç duyuyorsa
+  `RouterState` üzerinden erişilmelidir.
