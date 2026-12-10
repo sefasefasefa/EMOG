@@ -25,13 +25,14 @@ pub(super) fn draw(
     pixmap: &mut Pixmap,
     scene: &Scene,
     seed: u64,
+    progress: f32,
     transform: Transform,
 ) -> Result<(), RenderError> {
     let palette = ScenePalette::for_scene(scene)?;
     let width = pixmap.width() as f32;
     let height = pixmap.height() as f32;
 
-    draw_sky(pixmap, width, height, &palette, seed, transform)?;
+    draw_sky(pixmap, width, height, &palette, seed, progress, transform)?;
     match scene.background.kind.as_str() {
         "street" | "city" => draw_buildings(pixmap, width, height, &palette, seed, transform)?,
         "shop" => draw_shop(pixmap, width, height, &palette, seed, transform)?,
@@ -56,6 +57,7 @@ fn draw_sky(
     height: f32,
     palette: &ScenePalette,
     seed: u64,
+    progress: f32,
     transform: Transform,
 ) -> Result<(), RenderError> {
     let mut paint = Paint::default();
@@ -74,8 +76,11 @@ fn draw_sky(
     let sky = rect(-width * 0.35, -height * 0.35, width * 1.7, height * 1.7)?;
     pixmap.fill_rect(sky, &paint, transform, None);
 
-    let light_x = width * (0.18 + ((seed >> 8) % 55) as f32 / 100.0);
-    let light_y = height * (0.16 + ((seed >> 24) % 12) as f32 / 100.0);
+    // günes/ay beat progress ile gökyüzünde yay çizer (sahne hareketli görünür)
+    let t = progress.clamp(0.0, 1.0);
+    let light_x = width * (0.18 + ((seed >> 8) % 55) as f32 / 100.0) + t * width * 0.12;
+    let light_y = height * (0.16 + ((seed >> 24) % 12) as f32 / 100.0)
+        - (t * std::f32::consts::PI).sin() * height * 0.06;
     fill_circle(
         pixmap,
         light_x,

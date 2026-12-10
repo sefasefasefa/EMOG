@@ -355,6 +355,34 @@ class PlannerTests(SimpleTestCase):
         self.assertIn("30", meta["notes"])
         self.assertIn("daha kısa", meta["notes"])
 
+    def test_camera_moves_vary_by_shot_instead_of_always_static(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        with self.settings(NVIDIA_TASK_MODELS={}):
+            storyboard, meta = plan_storyboard(
+                prompt="Ali bahçede yürüyor, sonra Ayşe yanına geliyor ve konuşuyorlar. "
+                "Ardından yağmur yağıyor, ikisi içeri kaçıyor ve mum yakarak oturuyorlar.",
+                duration=90,
+            )
+
+        moves = [scene["camera"]["move"] for scene in storyboard["scenes"]]
+        self.assertTrue(moves, "plan en az bir sahne üretmeli")
+        self.assertTrue(
+            any(m != "static" for m in moves),
+            f"hiçbir sahne hareketli kamera üretmemiş: {moves}",
+        )
+        if len(moves) > 1:
+            self.assertGreater(
+                len(set(moves)), 1, f"tüm sahneler aynı kamera: {moves}"
+            )
+        for scene in storyboard["scenes"]:
+            self.assertIn(
+                scene["camera"]["move"],
+                ("static", "pan_left", "pan_right", "zoom_in", "zoom_out"),
+            )
+            self.assertGreater(scene["camera"]["intensity"], 0.0)
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+
     def test_duration_without_shortfall_is_reported(self):
         from agent_app.storyboard.planner import plan_storyboard
 

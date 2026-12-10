@@ -3,11 +3,13 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Shader, Transform};
 use super::palette::{Rgb, ScenePalette};
 use super::RenderError;
 use crate::schema::{Character, Scene};
+use crate::timeline::FrameSlot;
 
 pub(super) fn draw(
     pixmap: &mut Pixmap,
     characters: &[Character],
     scene: &Scene,
+    slot: &FrameSlot,
     transform: Transform,
 ) -> Result<(), RenderError> {
     let palette = ScenePalette::for_scene(scene)?;
@@ -15,15 +17,39 @@ pub(super) fn draw(
     let height = pixmap.height() as f32;
     let count = characters.len();
 
+    let beat = slot.beat_index.and_then(|i| scene.beats.get(i));
+    let speaker_name = beat.and_then(|b| b.speaker.clone());
+    let beat_kind = beat.map(|b| b.kind.as_str()).unwrap_or("narration");
+    let t = slot.progress.clamp(0.0, 1.0);
+
     for (index, character) in characters.iter().enumerate() {
         let color = Rgb::parse(&character.palette).ok_or(RenderError::DrawFailed)?;
         let fraction = (index + 1) as f32 / (count + 1) as f32;
-        let x = width * (0.20 + fraction * 0.60);
+        let base_x = width * (0.20 + fraction * 0.60);
+        let phase = index as f32 * 1.7;
+        // herkes hafif idle salınım yapar (nefes/denge)
+        let mut dx = (t * std::f32::consts::TAU + phase).sin() * width * 0.004;
+        let mut dy = (t * std::f32::consts::TAU * 2.0 + phase).sin() * height * 0.0025;
+        // mevcut beat'in konuşmacısı daha belirgin hareket eder
+        if speaker_name.as_deref() == Some(character.name.as_str()) {
+            match beat_kind {
+                "action" => {
+                    // beat boyunca sahne içinde yürür
+                    dx += t * width * 0.10;
+                    dy += (t * std::f32::consts::PI * 4.0).sin().abs() * height * 0.004;
+                }
+                "dialogue" => {
+                    // konuşma: gövde/head hafif vuruş (bob)
+                    dy += (t * std::f32::consts::TAU * 3.0).sin() * height * 0.006;
+                }
+                _ => {}
+            }
+        }
         draw_character(
             pixmap,
             character,
-            x,
-            height * 0.84,
+            base_x + dx,
+            height * 0.84 + dy,
             height,
             color,
             palette.ground.darken(125),

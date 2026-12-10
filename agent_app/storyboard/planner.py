@@ -20,6 +20,15 @@ _BACKGROUND_PALETTES = {
     "landscape": ["#52796f", "#cad2c5"],
 }
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?…])\s+")
+
+# Shot türüne göre kamera hareketi — "static" her sahneye tek kare görünüm verir.
+_CAMERA_BY_SHOT = {
+    "establishing": ("zoom_in", 0.3),
+    "wide": ("pan_right", 0.4),
+    "medium": ("pan_left", 0.3),
+    "close": ("zoom_in", 0.2),
+    "over_shoulder": ("pan_right", 0.25),
+}
 _DIALOGUE = re.compile(r"^([^:\n]{1,60}):\s+(.+)$", re.DOTALL)
 
 
@@ -109,6 +118,14 @@ def _allocate_duration(
     return values
 
 
+def _camera_for_shot(shot: str, scene_index: int) -> dict:
+    """Shot türüne göre kamera; pan yönü sahne indeksine göre dönüşümlü değişir."""
+    move, intensity = _CAMERA_BY_SHOT.get(shot, ("zoom_in", 0.25))
+    if move in ("pan_left", "pan_right") and scene_index % 2 == 1:
+        move = "pan_right" if move == "pan_left" else "pan_left"
+    return {"move": move, "intensity": intensity}
+
+
 def _build_storyboard(
     *,
     title: str,
@@ -167,7 +184,9 @@ def _build_storyboard(
                     "kind": background_kind,
                     "palette": list(_BACKGROUND_PALETTES[background_kind]),
                 },
-                "camera": {"move": "static", "intensity": 0.0},
+                "camera": _camera_for_shot(
+                    ("establishing", "wide", "medium")[index % 3], index
+                ),
                 "beats": beats,
             }
         )

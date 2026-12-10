@@ -62,9 +62,10 @@ pub fn render_frame(
         &mut pixmap,
         scene,
         background::scene_seed(scene),
+        slot.progress,
         camera_transform,
     )?;
-    characters::draw(&mut pixmap, &sb.characters, scene, camera_transform)?;
+    characters::draw(&mut pixmap, &sb.characters, scene, slot, camera_transform)?;
     captions::draw(&mut pixmap, beat, &font)?;
     pixmap.encode_png().map_err(|_| RenderError::DrawFailed)
 }
@@ -158,6 +159,35 @@ mod tests {
             colors.len() >= 8,
             "expected a content-bearing frame, found only {} colors",
             colors.len()
+        );
+    }
+
+    #[test]
+    fn static_camera_still_animates_with_progress() {
+        // Kullanici videolari planner'dan hep "static" kamera ile geliyor;
+        // kamera durdugunda bile karakterler/arkaplan beat progress ile hareket etmeli.
+        let mut sb = storyboard();
+        for scene in sb.scenes.iter_mut() {
+            scene.camera.move_kind = "static".to_owned();
+            scene.camera.intensity = 0.0;
+        }
+        let cfg = config();
+        let early = FrameSlot {
+            scene_index: 0,
+            beat_index: Some(0),
+            progress: 0.05,
+        };
+        let late = FrameSlot {
+            scene_index: 0,
+            beat_index: Some(0),
+            progress: 0.95,
+        };
+        let a = decoded(&rendered(&sb, &early, &cfg));
+        let b = decoded(&rendered(&sb, &late, &cfg));
+        let changed = changed_pixels(&a, &b);
+        assert!(
+            changed > 500,
+            "static kamera bile animasyon içermeli (karakter/arkaplan); değişen piksel: {changed}"
         );
     }
 
