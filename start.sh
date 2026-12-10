@@ -82,6 +82,56 @@ fi
 sleep 2
 echo "Eski process'ler kapatildi."
 
+# --- Storyboard Motoru (Rust, moduler: services/storyboard-engine) ---
+# Tek basina da calistirilabilir: cd services/storyboard-engine && cargo run --release
+ENGINE_DIR="services/storyboard-engine"
+ENGINE_BIN="$ENGINE_DIR/target/release/storyboard-engine.exe"
+ENGINE_ADDR="127.0.0.1:8791"
+get_env_val() { grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2-; }
+ENV_BIND=$(get_env_val EMOG_STORYBOARD_BIND)
+[ -n "$ENV_BIND" ] && ENGINE_ADDR="$ENV_BIND"
+echo "Storyboard motoru kontrol ediliyor ($ENGINE_ADDR)..."
+
+# Eski motor proseslerini kapat (powershell sorgu prosesinin kendisini $PID ile haric tut)
+if command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -Command 'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*storyboard-engine*" -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }' >/dev/null 2>&1 || true
+fi
+
+# Piper TTS kurulumu (idempotent; yoksa motor Windows SAPI'ye duser)
+if command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/setup_piper.ps1 >/dev/null 2>&1 || true
+fi
+
+# Binary yoksa derle (vendor ile offline; cargo yoksa atla)
+if [ ! -f "$ENGINE_BIN" ]; then
+    CARGO_BIN=""
+    if command -v cargo >/dev/null 2>&1; then CARGO_BIN="cargo"; elif [ -x "$HOME/.cargo/bin/cargo" ]; then CARGO_BIN="$HOME/.cargo/bin/cargo"; fi
+    if [ -n "$CARGO_BIN" ]; then
+        echo "Motor ilk kez derleniyor (offline, vendor ile)..."
+        (cd "$ENGINE_DIR" && "$CARGO_BIN" build --release --offline) || echo "UYARI: derleme basarisiz, motor atlaniyor."
+    fi
+fi
+
+if [ -f "$ENGINE_BIN" ]; then
+    export EMOG_STORYBOARD_BIND="$ENGINE_ADDR"
+    export EMOG_STORYBOARD_ENGINE_TOKEN="$(get_env_val EMOG_STORYBOARD_ENGINE_TOKEN)"
+    export EMOG_STORYBOARD_FFMPEG="$(get_env_val EMOG_STORYBOARD_FFMPEG)"
+    nohup "$ENGINE_BIN" >> storyboard-engine.log 2>&1 &
+    echo "Storyboard motoru baslatildi (PID $!, log: storyboard-engine.log)"
+    ENGINE_OK=""
+    for i in $(seq 1 30); do
+        if curl -sf "http://$ENGINE_ADDR/v1/health" >/dev/null 2>&1; then ENGINE_OK=1; break; fi
+        sleep 1
+    done
+    if [ -n "$ENGINE_OK" ]; then
+        echo "Storyboard motoru hazir: http://$ENGINE_ADDR/v1/health"
+    else
+        echo "UYARI: motor /v1/health'e yanit vermedi (port mesgul olabilir) — Django yine de baslar, Studio'da 'motor kapali' gorunur."
+    fi
+else
+    echo "UYARI: storyboard-engine binary bulunamadi/derlenemedi — motor kapali (Studio'da 'motor kapali' gorunur)."
+fi
+
 # .env dosyasi Django tarafindan python-dotenv ile yuklenir, burada gerek yok.
 # (waitress-serve komutu PATH'te olmayabilir; "python -m waitress" kullaniliyor.)
 
