@@ -39,7 +39,7 @@ class EngineClient:
             base_url = config.get("storyboard_engine_url")
         if token is None:
             token = config.get("storyboard_engine_token")
-        self.base_url = str(base_url or "http://127.0.0.1:8787").rstrip("/")
+        self.base_url = str(base_url or "http://127.0.0.1:8791").rstrip("/")
         self.token = str(token or "")
         self.timeout = float(timeout)
         self.video_timeout = float(video_timeout)

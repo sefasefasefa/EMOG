@@ -10,6 +10,23 @@ yalnızca renderer'dır.
 > Çıktı yapay zekâ ile üretilmiş fotogerçekçi pikseller değil, **procedural 2D
 > storyboard/animasyondur**. 3D renderer bu Faz 1 kapsamında yoktur.
 
+## Nasıl çalışır (modüler mimari)
+
+Motor **ayrı bir uygulama değil, aynı deponun içinde modüler bir birimdir**:
+
+- **EMOG ile birlikte:** `start.bat` / `start.sh` motoru otomatik başlatır
+  (eski prosesleri kapatır, gerekirse `cargo build --release --offline` ile
+  derler, `EMOG_STORYBOARD_BIND` ile `127.0.0.1:8791`'de açar ve
+  `/v1/health` bekler). Django bu adrese `EMOG_STORYBOARD_ENGINE_URL` ile
+  bağlanır; Studio'da motor durumu üst barda görünür.
+- **Tek başına:** EMOG çalışmasa bile bu dizin bağımsızdır —
+  `cd services/storyboard-engine && cargo run --release` (veya derlenmiş
+  `target/release/storyboard-engine.exe`) motoru açar. Django'ya hiçbir
+  bağımlılığı yoktur; yalnızca HTTP (`/v1/*`) ve env değişkenleri ile konuşur.
+- `vendor/` (crate kaynakları + piper) `.gitignore` altındadır; bu makinede
+  hazırdır, bu yüzden `--offline` derleme çalışır. Taze bir clone'da
+  `vendor/` yoksa düz `cargo build` (ağ) gerekir.
+
 ## Ön koşullar
 
 - Rust stable (MSVC) ve Cargo
@@ -69,7 +86,7 @@ Aşağıdaki örnek repo kökünden, yerel doğrulama token'ı ve yukarıdaki ff
 ile çalışır:
 
 ```powershell
-$env:EMOG_STORYBOARD_BIND = '127.0.0.1:8787'
+$env:EMOG_STORYBOARD_BIND = '127.0.0.1:8791'
 $env:EMOG_STORYBOARD_ENGINE_TOKEN = 'test-engine-token-local'
 $env:EMOG_STORYBOARD_FFMPEG = 'C:\Users\Administrator\Desktop\emog\.venv\Lib\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe'
 $proc = Start-Process -FilePath 'services/storyboard-engine/target/release/storyboard-engine.exe' `
@@ -96,7 +113,7 @@ Bu değişkenler **Rust motoru sürecinde** okunur (`src/config.rs`):
 
 | Değişken | Varsayılan | Açıklama |
 |---|---|---|
-| `EMOG_STORYBOARD_BIND` | `127.0.0.1:8787` | HTTP dinleme adresi; geçerli bir socket adresi olmalıdır. |
+| `EMOG_STORYBOARD_BIND` | `127.0.0.1:8791` | HTTP dinleme adresi; geçerli bir socket adresi olmalıdır. |
 | `EMOG_STORYBOARD_ENGINE_TOKEN` | Yok | Ayarlanırsa health dışındaki uçlarda `X-Engine-Token` zorunlu olur. |
 | `EMOG_STORYBOARD_FONT` | Otomatik font bulma | Altyazı ve başlıklarda kullanılacak font dosyası. |
 | `EMOG_STORYBOARD_MAX_DURATION` | `300` | İzin verilen en fazla storyboard süresi (saniye). |
@@ -128,7 +145,7 @@ Health hariç bütün uçlar, `EMOG_STORYBOARD_ENGINE_TOKEN` ayarlıysa
 Health isteği token gerektirmez:
 
 ```powershell
-curl.exe -sS http://127.0.0.1:8787/v1/health
+curl.exe -sS http://127.0.0.1:8791/v1/health
 ```
 
 Geçerli fixture'ı render isteğine sararken JSON'u UTF-8 dosyaya yazın; Türkçe
@@ -139,15 +156,15 @@ $storyboard = Get-Content 'services/storyboard-engine/tests/fixtures/storyboard_
 $json = @{ storyboard = $storyboard; fps = 24; width = 640; height = 360 } | ConvertTo-Json -Depth 100 -Compress
 $requestPath = Join-Path $env:TEMP 'storyboard-render-request.json'
 [IO.File]::WriteAllText($requestPath, $json, (New-Object Text.UTF8Encoding($false)))
-$render = curl.exe -sS -X POST 'http://127.0.0.1:8787/v1/render' `
+$render = curl.exe -sS -X POST 'http://127.0.0.1:8791/v1/render' `
   -H 'Content-Type: application/json' `
   -H "X-Engine-Token: $env:EMOG_STORYBOARD_ENGINE_TOKEN" `
   --data-binary "@$requestPath" | ConvertFrom-Json
 $render.job_id
 curl.exe -sS -H "X-Engine-Token: $env:EMOG_STORYBOARD_ENGINE_TOKEN" `
-  "http://127.0.0.1:8787/v1/render/$($render.job_id)"
+  "http://127.0.0.1:8791/v1/render/$($render.job_id)"
 curl.exe -sS -H "X-Engine-Token: $env:EMOG_STORYBOARD_ENGINE_TOKEN" `
-  "http://127.0.0.1:8787/v1/render/$($render.job_id)/video" `
+  "http://127.0.0.1:8791/v1/render/$($render.job_id)/video" `
   --output "$env:TEMP\storyboard-video.mp4"
 ```
 
@@ -158,7 +175,7 @@ Bu değişkenler **Django sürecinde** okunur (`emog_project/settings.py`,
 
 | Değişken | Varsayılan | Açıklama |
 |---|---|---|
-| `EMOG_STORYBOARD_ENGINE_URL` | `http://127.0.0.1:8787` | Django'nun istek göndereceği motor base URL'si. |
+| `EMOG_STORYBOARD_ENGINE_URL` | `http://127.0.0.1:8791` | Django'nun istek göndereceği motor base URL'si. |
 | `EMOG_STORYBOARD_ENGINE_TOKEN` | Boş | Motora `X-Engine-Token` olarak gönderilir; motor token'ıyla aynı olmalıdır. |
 | `EMOG_STORYBOARD_TIMEOUT` | `30` | Render, durum ve diğer genel HTTP isteklerinin zaman aşımı (saniye); sağlık probu ayrıca 2 saniyedir. |
 | `EMOG_STORYBOARD_VIDEO_TIMEOUT` | `300` | Tamamlanan MP4'ü indirme zaman aşımı (saniye). |

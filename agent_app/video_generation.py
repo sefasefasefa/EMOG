@@ -66,7 +66,7 @@ def _cfg() -> dict:
         "default_format": "mp4",
         "providers": ["storyboard", "openai", "stability", "replicate", "nvidia"],
         "provider_order": ["storyboard", "openai", "stability", "replicate", "nvidia"],
-        "storyboard_engine_url": "http://127.0.0.1:8787",
+        "storyboard_engine_url": "http://127.0.0.1:8791",
         "storyboard_engine_token": "",
         "storyboard_timeout": 30,
         "storyboard_video_timeout": 300,

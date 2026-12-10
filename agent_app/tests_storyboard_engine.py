@@ -1234,7 +1234,7 @@ class StoryboardConfigurationTests(SimpleTestCase):
         expected_order = ["storyboard", "openai", "stability", "replicate", "nvidia"]
         self.assertEqual(config["providers"], expected_order)
         self.assertEqual(config["provider_order"], expected_order)
-        self.assertEqual(config["storyboard_engine_url"], "http://127.0.0.1:8787")
+        self.assertEqual(config["storyboard_engine_url"], "http://127.0.0.1:8791")
         self.assertEqual(config["storyboard_timeout"], 30)
         self.assertEqual(config["storyboard_video_timeout"], 300)
 
