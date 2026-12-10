@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import re
 import subprocess
 import sys
@@ -1274,6 +1275,9 @@ assert "local" in video_generation.PROVIDER_CLASSES
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            # Windows'ta cocuk proses stderr'i ANSI codepage ile yazar
+            # (Turkce karakterler backslashreplace'e duser); UTF-8 zorla.
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
         )
 
         self.assertEqual(
