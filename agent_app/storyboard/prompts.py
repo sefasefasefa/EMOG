@@ -15,7 +15,9 @@ background, camera, beats.
 background alanları (hepsi zorunlu): kind, palette.
 camera alanları (hepsi zorunlu): move, intensity.
 beats[] alanları: kind, speaker, text, duration. kind, text ve duration
-zorunludur; speaker isteğe bağlı bir string veya null olabilir.
+zorunludur; speaker isteğe bağlı bir string veya null olabilir. speaker
+null değilse characters[] içindeki bir karakterin name alanıyla birebir
+aynı olmalı (id değil); konuşmacı yoksa null olsun.
 audio alanları: tts, voice, rate, music. tts, rate ve music zorunludur;
 voice isteğe bağlı bir string veya null olabilir.
 

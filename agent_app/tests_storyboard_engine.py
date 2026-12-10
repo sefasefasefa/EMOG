@@ -383,6 +383,139 @@ class PlannerTests(SimpleTestCase):
             self.assertGreater(scene["camera"]["intensity"], 0.0)
         self.assertIs(validate_storyboard(storyboard), storyboard)
 
+    def test_user_script_dialogue_speakers_become_characters(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        with patch(
+            "agent_app.views.llm_create_resilient",
+            side_effect=AssertionError("LLM çağrılmamalı"),
+        ):
+            storyboard, meta = plan_storyboard(
+                prompt="x",
+                duration=20,
+                user_script=(
+                    "Ali: Merhaba Ayşe.\n"
+                    "Ayşe: Selam Ali, hava güzel.\n"
+                    "Ali bahçede yürüyor."
+                ),
+            )
+
+        names = [c["name"] for c in storyboard["characters"]]
+        self.assertIn("Ali", names)
+        self.assertIn("Ayşe", names)
+        for character in storyboard["characters"]:
+            self.assertIn(character["silhouette"], ("adult", "child", "elder"))
+            self.assertRegex(character["palette"], r"^#[0-9a-fA-F]{6}$")
+        speakers = {
+            beat.get("speaker")
+            for scene in storyboard["scenes"]
+            for beat in scene["beats"]
+            if beat.get("speaker")
+        }
+        self.assertTrue(speakers <= set(names), f"konuşmacılar karakter değil: {speakers - set(names)}")
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+
+    def test_blank_user_script_falls_through_to_llm(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        for blank in ("", "   ", "\n \n"):
+            with self.subTest(blank=repr(blank)):
+                with patch(
+                    "agent_app.storyboard.planner._llm_create_resilient",
+                    return_value=self.llm_response(json.dumps(data)),
+                ) as llm:
+                    storyboard, meta = plan_storyboard(
+                        prompt="Bakkalın hikayesi", duration=10, user_script=blank
+                    )
+
+                llm.assert_called_once()
+                self.assertEqual(meta["source"], "llm")
+                self.assertEqual(storyboard, data)
+
+    def test_llm_speaker_ids_are_normalized_to_character_names(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = copy.deepcopy(self.load_fixture())
+        for scene in data["scenes"]:
+            for beat in scene["beats"]:
+                if beat.get("speaker") == "Ali":
+                    beat["speaker"] = "c1"
+        with patch(
+            "agent_app.storyboard.planner._llm_create_resilient",
+            return_value=self.llm_response(json.dumps(data)),
+        ):
+            storyboard, meta = plan_storyboard(prompt="x", duration=10)
+
+        self.assertEqual(meta["source"], "llm")
+        speakers = {
+            beat.get("speaker")
+            for scene in storyboard["scenes"]
+            for beat in scene["beats"]
+            if beat.get("speaker")
+        }
+        names = {c["name"] for c in storyboard["characters"]}
+        self.assertTrue(speakers <= names, f"speaker ada çevrilmemiş: {speakers - names}")
+        self.assertIn("Ali", speakers)
+
+    def test_user_script_json_speaker_ids_are_normalized_to_names(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = copy.deepcopy(self.load_fixture())
+        for scene in data["scenes"]:
+            for beat in scene["beats"]:
+                if beat.get("speaker") == "Ayşe":
+                    beat["speaker"] = "c2"
+        with patch(
+            "agent_app.views.llm_create_resilient",
+            side_effect=AssertionError("LLM çağrılmamalı"),
+        ):
+            storyboard, meta = plan_storyboard(
+                prompt="x", duration=10, user_script=json.dumps(data)
+            )
+
+        self.assertEqual(meta["source"], "user_script")
+        speakers = {
+            beat.get("speaker")
+            for scene in storyboard["scenes"]
+            for beat in scene["beats"]
+            if beat.get("speaker")
+        }
+        self.assertIn("Ayşe", speakers)
+        self.assertNotIn("c2", speakers)
+
+    def test_fallback_detects_dialogue_speakers_as_characters(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        with self.settings(NVIDIA_TASK_MODELS={}):
+            storyboard, meta = plan_storyboard(
+                prompt="Ali: Merhaba Ayşe. Ayşe: Selam Ali, hava güzel.",
+                duration=20,
+            )
+
+        self.assertEqual(meta["source"], "llm_fallback")
+        names = [c["name"] for c in storyboard["characters"]]
+        self.assertIn("Ali", names)
+        self.assertIn("Ayşe", names)
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+
+    def test_fallback_splits_long_single_sentence_into_multiple_scenes(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        long_prompt = (
+            "Mobilyacı Süleyman sabah erkenden atölyesini açar tezgahın "
+            "üzerindeki yarı bitmiş dolabı eline alır ve ustalıkla oyma "
+            "işlerken içeriye bir müşteri girer ve schwierige Fragen stellt"
+        )
+        with self.settings(NVIDIA_TASK_MODELS={}):
+            storyboard, meta = plan_storyboard(prompt=long_prompt, duration=30)
+
+        self.assertEqual(meta["source"], "llm_fallback")
+        beats = [b for scene in storyboard["scenes"] for b in scene["beats"]]
+        self.assertGreaterEqual(len(storyboard["scenes"]), 2)
+        self.assertGreaterEqual(len(beats), 2)
+        self.assertIs(validate_storyboard(storyboard), storyboard)
+
     def test_duration_without_shortfall_is_reported(self):
         from agent_app.storyboard.planner import plan_storyboard
 

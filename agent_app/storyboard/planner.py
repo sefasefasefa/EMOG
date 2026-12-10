@@ -1,5 +1,6 @@
 """Kullanıcı senaryosu, LLM ve deterministik fallback ile storyboard planla."""
 
+import hashlib
 import json
 import math
 import re
@@ -30,6 +31,12 @@ _CAMERA_BY_SHOT = {
     "over_shoulder": ("pan_right", 0.25),
 }
 _DIALOGUE = re.compile(r"^([^:\n]{1,60}):\s+(.+)$", re.DOTALL)
+# Uzun tek cümleleri kelime sınırında bölerek sahne/beat çeşitliliği üret.
+_CHUNK_MAX_LEN = 90
+_SILHOUETTE_HINTS = (
+    ("child", ("çocuk", "cocuk", "child", "küçük", "kucuk")),
+    ("elder", ("yaşlı", "yasli", "dede", "nine", "ihtiyar", "elder")),
+)
 
 
 def _llm_create_resilient(**kwargs):
@@ -85,6 +92,81 @@ def _beat_specs(segments: list[str], *, dialogue: bool) -> list[dict]:
                 continue
         specs.append({"kind": "narration", "speaker": None, "text": segment})
     return specs
+
+
+def _chunk_segments(segments: list[str], max_len: int = _CHUNK_MAX_LEN) -> list[str]:
+    """Uzun segmentleri kelime sınırında böl; kısa segmentleri olduğu gibi bırak."""
+    chunks: list[str] = []
+    for segment in segments:
+        if len(segment) <= max_len:
+            chunks.append(segment)
+            continue
+        current = ""
+        for word in segment.split(" "):
+            if current and len(current) + 1 + len(word) > max_len:
+                chunks.append(current)
+                current = word
+            else:
+                current = f"{current} {word}".strip()
+        if current:
+            chunks.append(current)
+    return chunks
+
+
+def _silhouette_for(speaker: str) -> str:
+    text = str(speaker).casefold()
+    for silhouette, hints in _SILHOUETTE_HINTS:
+        if any(hint in text for hint in hints):
+            return silhouette
+    return "adult"
+
+
+def _palette_for(name: str) -> str:
+    digest = hashlib.md5(str(name).strip().casefold().encode("utf-8")).hexdigest()
+    return f"#{digest[:6]}"
+
+
+def _normalize_speakers(storyboard: dict) -> dict:
+    """Konuşmacı olarak karakter id'si ("c1") verildiyse ada çevir.
+
+    Motor (characters.rs) beat.speaker ile character.name'i eşleştirir ve
+    altyazıya konuşmacı adını yazar; bu yüzden speaker her zaman name olmalı.
+    """
+    id_to_name = {
+        str(character.get("id")): character.get("name")
+        for character in storyboard.get("characters", [])
+        if isinstance(character, dict)
+    }
+    for scene in storyboard.get("scenes", []):
+        for beat in scene.get("beats", []):
+            if not isinstance(beat, dict):
+                continue
+            speaker = beat.get("speaker")
+            if speaker and str(speaker) in id_to_name:
+                beat["speaker"] = id_to_name[str(speaker)]
+    return storyboard
+
+
+def _characters_from_specs(specs: list[dict]) -> list[dict]:
+    """Diyalog konuşmacılarından, ilk görülen sırayla karakter listesi üret."""
+    characters: list[dict] = []
+    seen: set[str] = set()
+    for spec in specs:
+        if spec.get("kind") != "dialogue":
+            continue
+        speaker = spec.get("speaker")
+        if not speaker or speaker in seen:
+            continue
+        seen.add(speaker)
+        characters.append(
+            {
+                "id": f"c{len(characters) + 1}",
+                "name": speaker,
+                "silhouette": _silhouette_for(speaker),
+                "palette": _palette_for(speaker),
+            }
+        )
+    return characters
 
 
 def _partition(specs: list[dict], count: int) -> list[list[dict]]:
@@ -197,7 +279,7 @@ def _build_storyboard(
         "logline": logline,
         "language": language,
         "style": style,
-        "characters": [],
+        "characters": _characters_from_specs(specs),
         "scenes": scenes,
         "audio": {"tts": True, "voice": None, "rate": 1.0, "music": False},
     }
@@ -208,7 +290,7 @@ def structure_user_script(
     script: str, *, duration: int, style: str, language: str
 ) -> dict:
     """Kullanıcı metnini LLM olmadan diyalog ve anlatım beat'lerine böl."""
-    segments = _split_script(script)
+    segments = _chunk_segments(_split_script(script))
     if not segments:
         raise ValueError("kullanıcı senaryosu boş")
     specs = _beat_specs(segments, dialogue=True)
@@ -254,7 +336,7 @@ def fallback_storyboard(
 ) -> dict:
     """Anahtar kelimelerden aynı girdiye her zaman aynı geçerli planı üret."""
     normalized = _clean_text(prompt, "Sessiz sahne")
-    segments = _split_script(normalized) or [normalized]
+    segments = _chunk_segments(_split_script(normalized) or [normalized])
     background_kind, location = _fallback_background(normalized.casefold())
     return _build_storyboard(
         title=normalized[:80],
@@ -262,7 +344,7 @@ def fallback_storyboard(
         language=_clean_text(language, "tr"),
         style=_clean_text(style, "cinematic-2d"),
         duration=_safe_duration(duration),
-        specs=_beat_specs(segments, dialogue=False),
+        specs=_beat_specs(segments, dialogue=True),
         location=location,
         time_of_day=_fallback_time(normalized.casefold()),
         background_kind=background_kind,
@@ -346,6 +428,9 @@ def plan_storyboard(
 ) -> tuple[dict, dict]:
     """Her durumda geçerli storyboard ve dürüst üretim metadatası döndür."""
     requested_duration = _safe_duration(duration)
+    # Boş/boşluklu senaryo alanı "verilmedi" sayılır; istek LLM'e gider.
+    if user_script is not None and not str(user_script).strip():
+        user_script = None
     if user_script is not None:
         try:
             try:
@@ -358,7 +443,7 @@ def plan_storyboard(
                     language=language,
                 )
             else:
-                storyboard = validate_storyboard(data)
+                storyboard = _normalize_speakers(validate_storyboard(data))
             return storyboard, _with_duration_meta(
                 storyboard,
                 {
@@ -422,7 +507,7 @@ def plan_storyboard(
             max_tokens=4096,
         )
         content = response.choices[0].message.content
-        storyboard = validate_storyboard(_extract_json(content))
+        storyboard = _normalize_speakers(validate_storyboard(_extract_json(content)))
         actual_duration = _storyboard_duration(storyboard)
         if (
             actual_duration < 0.5 * requested_duration
