@@ -779,10 +779,12 @@ client = _get_client(base_url)
 
 
 def _is_model_unavailable(exc):
-    """404 / 'Function ... Not found for account' -> model bu hesapta cagrilabilir degil."""
+    """404/410 / 'Function ... Not found for account' -> model bu hesapta cagrilabilir degil."""
     msg = str(exc).lower()
     return (
         "404" in msg
+        or "410" in msg
+        or "gone" in msg
         or "not found for account" in msg
         or "model_not_found" in msg
         or "does not exist" in msg

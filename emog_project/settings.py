@@ -453,11 +453,11 @@ OMNIROUTE = {
 # NOT: 550B artik 400 hatasi donuyor, lightning-30b 42s yavas.
 # Super 120B bu hesapta 404 donebilir. Cagrilabilen modeller: python manage.py check_provider --probe
 NVIDIA_TASK_MODELS = {
-    "default": os.environ.get("NVIDIA_DEFAULT_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
-    "research": os.environ.get("NVIDIA_RESEARCH_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
-    "coding": os.environ.get("NVIDIA_CODING_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
-    "agent": os.environ.get("NVIDIA_AGENT_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
-    "fastest": os.environ.get("NVIDIA_FASTEST_MODEL", "nvidia/nemotron-3-super-120b-a12b"),
+    "default": os.environ.get("NVIDIA_DEFAULT_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+    "research": os.environ.get("NVIDIA_RESEARCH_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+    "coding": os.environ.get("NVIDIA_CODING_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+    "agent": os.environ.get("NVIDIA_AGENT_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+    "fastest": os.environ.get("NVIDIA_FASTEST_MODEL", "nvidia/nemotron-3.5-bolt-e4b"),
     "multimodal": os.environ.get("NVIDIA_MULTIMODAL_MODEL", "meta/muse-glimmer-30b"),
     "glm_flash": os.environ.get("NVIDIA_GLM_MODEL", "z-ai/glm-5.3-flash"),
     "super_vl": os.environ.get("NVIDIA_SUPER_VL_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
@@ -473,7 +473,7 @@ NVIDIA_TASK_MODELS = {
 NVIDIA_INTENT_MODEL = os.environ.get("NVIDIA_INTENT_MODEL", NVIDIA_TASK_MODELS.get("default"))
 
 # Chat fast-path icin dusuk TTFT modeli (sadece chat; build/execute'a dokunmaz)
-CHAT_FAST_MODEL = os.environ.get("CHAT_FAST_MODEL", os.environ.get("NVIDIA_FASTEST_MODEL", NVIDIA_TASK_MODELS.get("fastest", "nvidia/nemotron-3.5-lightning-30b-a3b")))
+CHAT_FAST_MODEL = os.environ.get("CHAT_FAST_MODEL", os.environ.get("NVIDIA_FASTEST_MODEL", "nvidia/nemotron-3.5-bolt-e4b"))
 _chat_fast_models_raw = os.environ.get("CHAT_FAST_MODELS", "") or ""
 CHAT_FAST_MODELS = [m.strip() for m in _chat_fast_models_raw.split(",") if m.strip()] or [CHAT_FAST_MODEL]
 
@@ -983,14 +983,19 @@ VIDEO_GENERATION = {
     # Saglayicilar (oncelik sirasi)
     "providers": [
         p.strip()
-        for p in os.environ.get("VIDEO_PROVIDERS", "openai,stability,replicate,nvidia,local").split(",")
+        for p in os.environ.get("VIDEO_PROVIDERS", "storyboard,openai,stability,replicate,nvidia").split(",")
         if p.strip()
     ],
     "provider_order": [
         p.strip()
-        for p in os.environ.get("VIDEO_PROVIDERS", "openai,stability,replicate,nvidia,local").split(",")
+        for p in os.environ.get("VIDEO_PROVIDERS", "storyboard,openai,stability,replicate,nvidia").split(",")
         if p.strip()
     ],
+    # Rust storyboard motoru
+    "storyboard_engine_url": os.environ.get("EMOG_STORYBOARD_ENGINE_URL", "http://127.0.0.1:8787"),
+    "storyboard_engine_token": os.environ.get("EMOG_STORYBOARD_ENGINE_TOKEN", ""),
+    "storyboard_timeout": int(os.environ.get("EMOG_STORYBOARD_TIMEOUT", "30")),
+    "storyboard_video_timeout": int(os.environ.get("EMOG_STORYBOARD_VIDEO_TIMEOUT", "300")),
     # Depolama
     "output_dir": "videos",
     "upload_dir": "uploads",

@@ -43,6 +43,14 @@ def _body(request):
     return data
 
 
+def _as_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "on", "True"}
+
+
 def _iso(value):
     if value is None:
         return None
@@ -97,6 +105,7 @@ def _serialize_job(job):
         resolution = [job.width, job.height]
     output_path = job.output_path or ""
     download_url = f"/api/video/{job.id}/download/" if output_path else None
+    meta = job.meta if isinstance(job.meta, dict) else {}
     return {
         "ok": True,
         "id": str(job.id),
@@ -119,7 +128,9 @@ def _serialize_job(job):
         "instruction": job.instruction,
         "error": job.error,
         "result": job.result,
-        "meta": job.meta,
+        "meta": meta,
+        "renderer": meta.get("renderer"),
+        "audio": meta.get("audio"),
         "scenes": job.scenes,
         "started_at": _iso(job.started_at),
         "finished_at": _iso(job.finished_at),
@@ -333,8 +344,20 @@ def video_generate(request):
         kwargs["instruction"] = str(instruction)
     if scenes is not None:
         kwargs["scenes"] = scenes
-    if meta is not None:
-        kwargs["meta"] = meta
+    storyboard_meta = dict(meta) if isinstance(meta, dict) else {}
+    style = str(body.get("style") or "cinematic-2d").strip().lower()
+    if style not in ("cinematic-2d", "flat"):
+        style = "cinematic-2d"
+    voice = body.get("voice")
+    voice = str(voice).strip() if voice is not None else ""
+    storyboard_meta.update({
+        "storyboard_script": str(body.get("storyboard_script") or ""),
+        "research": _as_bool(body.get("research"), False),
+        "tts": _as_bool(body.get("tts"), False),
+        "voice": voice or None,
+        "style": style,
+    })
+    kwargs["meta"] = storyboard_meta
     if tts_text:
         kwargs["tts_text"] = tts_text
 

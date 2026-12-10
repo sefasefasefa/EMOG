@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "title": "Bakkalın Sabahı",
+  "logline": "Bir bakkalın gün doğumundan geceye uzanan hikâyesi.",
+  "language": "tr",
+  "style": "cinematic-2d",
+  "characters": [
+    {
+      "id": "c1",
+      "name": "Ali",
+      "silhouette": "adult",
+      "palette": "#2f3e46"
+    },
+    {
+      "id": "c2",
+      "name": "Ayşe",
+      "silhouette": "adult",
+      "palette": "#8a4b3f"
+    }
+  ],
+  "scenes": [
+    {
+      "id": "s1",
+      "location": "Mahalle bakkalı",
+      "time": "dawn",
+      "mood": "dingin",
+      "shot": "establishing",
+      "duration": 6.0,
+      "background": {
+        "kind": "shop",
+        "palette": ["#f2c14e", "#3d405b"]
+      },
+      "camera": {
+        "move": "pan_right",
+        "intensity": 0.3
+      },
+      "beats": [
+        {
+          "kind": "action",
+          "speaker": null,
+          "text": "Ali dükkânın kepengini açıyor.",
+          "duration": 2.0
+        },
+        {
+          "kind": "dialogue",
+          "speaker": "Ali",
+          "text": "Sabah şafağı, Ali tezgâhı siliyor.",
+          "duration": 2.0
+        },
+        {
+          "kind": "narration",
+          "speaker": null,
+          "text": "Mahalle yavaşça uyanıyor.",
+          "duration": 2.0
+        }
+      ]
+    },
+    {
+      "id": "s2",
+      "location": "Bakkalın önündeki sokak",
+      "time": "night",
+      "mood": "huzurlu",
+      "shot": "medium",
+      "duration": 5.0,
+      "background": {
+        "kind": "street",
+        "palette": ["#1b263b", "#e0e1dd"]
+      },
+      "camera": {
+        "move": "zoom_in",
+        "intensity": 0.4
+      },
+      "beats": [
+        {
+          "kind": "action",
+          "speaker": null,
+          "text": "Ayşe tezgâhın önünde duruyor.",
+          "duration": 2.5
+        },
+        {
+          "kind": "dialogue",
+          "speaker": "Ayşe",
+          "text": "İyi akşamlar, Ali.",
+          "duration": 2.5
+        }
+      ]
+    }
+  ],
+  "audio": {
+    "tts": true,
+    "voice": null,
+    "rate": 1.0,
+    "music": false
+  }
+}
