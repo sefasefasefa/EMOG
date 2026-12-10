@@ -204,15 +204,15 @@ fn validate_render_limits(
             config.max_duration
         ));
     }
-    let total_frames = total_frames(storyboard, fps);
+    let frame_count = total_frames(storyboard, fps);
     // Validation compares in f64; rendering consumes the same count as usize.
-    if (total_frames as f64) > f64::from(config.max_frames) {
+    if (frame_count as f64) > f64::from(config.max_frames) {
         return Err(format!(
-            "render requires {total_frames} frames, exceeding the configured frame limit of {}",
+            "render requires {frame_count} frames, exceeding the configured frame limit of {}",
             config.max_frames
         ));
     }
-    Ok(total_frames)
+    Ok(frame_count)
 }
 
 fn new_job_id() -> String {

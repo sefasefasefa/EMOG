@@ -36,13 +36,18 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     false
 }
 
+/// Returns true if `out_path` equals an input path or is inside an input directory.
+fn path_matches_input(out_path: &Path, input_path: &Path) -> bool {
+    paths_equal(out_path, input_path) || path_is_inside(out_path, input_path)
+}
+
 /// Checks if `out_path` matches any input path or is inside an input directory, returning the role if so.
 fn check_output_matches_input(
     out_path: &Path,
     inputs: &[(&Path, &'static str)],
 ) -> Option<&'static str> {
     for (input_path, role) in inputs {
-        if paths_equal(out_path, input_path) || path_is_inside(out_path, input_path) {
+        if path_matches_input(out_path, input_path) {
             return Some(role);
         }
     }
@@ -59,22 +64,24 @@ fn path_is_inside(child: &Path, parent: &Path) -> bool {
             return canon_child.starts_with(&canon_parent);
         }
     }
-    // Fall back to lexical comparison
-    if let (Ok(child_str), Ok(parent_str)) = (child.canonicalize(), parent.canonicalize()) {
-        return child_str.starts_with(&parent_str);
-    }
-    // Last resort: lexical path comparison
+    // Fall back to lexical comparison when canonicalization is unavailable.
     child.starts_with(parent)
 }
 
 /// Returns true if `out_path` is an input file that should not be deleted on cleanup.
 fn is_protected_input(out_path: &Path, protected_inputs: &[&Path]) -> bool {
     for input in protected_inputs {
-        if paths_equal(out_path, input) || path_is_inside(out_path, input) {
+        if path_matches_input(out_path, input) {
             return true;
         }
     }
     false
+}
+
+fn cleanup_output(out_path: &Path, protected_inputs: &[&Path]) {
+    if !is_protected_input(out_path, protected_inputs) {
+        let _ = std::fs::remove_file(out_path);
+    }
 }
 
 /// Encodes PNG frames from `frames_dir` into an MP4 video at `out_path` using ffmpeg.
@@ -94,20 +101,20 @@ pub fn encode_video(
     }
 
     if !ffmpeg.exists() || !ffmpeg.is_file() {
-        let _ = std::fs::remove_file(out_path);
+        cleanup_output(out_path, &[frames_dir]);
         return Err(EncodeError::FfmpegMissing(ffmpeg.to_path_buf()));
     }
 
     // Validate frames_dir exists and is a directory
     if !frames_dir.exists() {
-        let _ = std::fs::remove_file(out_path);
+        cleanup_output(out_path, &[frames_dir]);
         return Err(EncodeError::InputMissing {
             path: frames_dir.to_path_buf(),
             role: "frames directory",
         });
     }
     if !frames_dir.is_dir() {
-        let _ = std::fs::remove_file(out_path);
+        cleanup_output(out_path, &[frames_dir]);
         return Err(EncodeError::InputMissing {
             path: frames_dir.to_path_buf(),
             role: "frames directory",
@@ -267,6 +274,7 @@ pub fn mux_audio(
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::{Read, Seek, SeekFrom};
     use std::path::PathBuf;
 
     fn temp_dir(test_name: &str) -> PathBuf {
@@ -402,6 +410,48 @@ mod tests {
             .output()
             .expect("Failed to run ffmpeg verification");
         output.status.success()
+    }
+
+    fn top_level_box_order(path: &Path) -> Vec<String> {
+        let mut file = fs::File::open(path).expect("MP4 must open");
+        let file_size = file.metadata().expect("MP4 metadata must load").len();
+        let mut offset = 0_u64;
+        let mut order = Vec::new();
+
+        while offset < file_size {
+            file.seek(SeekFrom::Start(offset))
+                .expect("seeking to the next MP4 box header must succeed");
+            let mut header = [0_u8; 8];
+            file.read_exact(&mut header)
+                .expect("every MP4 box must have an eight-byte header");
+            let box_type = std::str::from_utf8(&header[4..])
+                .expect("MP4 box type must be ASCII")
+                .to_owned();
+            let size = u32::from_be_bytes(header[..4].try_into().unwrap());
+            let (box_size, header_size) = match size {
+                0 => (file_size - offset, 8),
+                1 => {
+                    let mut extended = [0_u8; 8];
+                    file.read_exact(&mut extended)
+                        .expect("extended MP4 box size must be present");
+                    (u64::from_be_bytes(extended), 16)
+                }
+                size => (u64::from(size), 8),
+            };
+            assert!(
+                box_size >= header_size,
+                "invalid {box_type} box size {box_size} at byte {offset}"
+            );
+            assert!(
+                box_size <= file_size - offset,
+                "truncated {box_type} box at byte {offset}: size {box_size}, remaining {}",
+                file_size - offset
+            );
+            order.push(box_type);
+            offset += box_size;
+        }
+
+        order
     }
 
     fn get_mp4_streams(ffmpeg: &Path, mp4_path: &Path) -> Vec<String> {
@@ -942,12 +992,20 @@ mod tests {
             stderr
         );
 
-        // Verify faststart: moov atom should be at start (ftyp then moov)
-        // We can check by running ffprobe-like check or examining the file
-        // For now, verify the -movflags +faststart was used by checking moov position
-        // A simple heuristic: file should be readable immediately (but we can't easily test without ffprobe)
-        // We'll check that the command includes +faststart by verifying the file is not empty and playable
-        // TODO: Better faststart verification
+        // Verify faststart directly: the metadata box must precede the media data box.
+        let box_order = top_level_box_order(&out_path);
+        let moov_position = box_order
+            .iter()
+            .position(|box_type| box_type == "moov")
+            .expect("MP4 must contain a moov box");
+        let mdat_position = box_order
+            .iter()
+            .position(|box_type| box_type == "mdat")
+            .expect("MP4 must contain an mdat box");
+        assert!(
+            moov_position < mdat_position,
+            "faststart requires moov before mdat, got top-level boxes: {box_order:?}"
+        );
     }
 
     /// Finding 5 (Minor): Signal termination (code == None) should be explicit in error message.
@@ -1177,14 +1235,91 @@ mod tests {
         );
     }
 
-    /// Important: encode_video cleanup must not delete frame files if out_path is inside frames_dir.
-    /// This is defense in depth - the collision check above handles the normal case.
-    /// This test verifies the cleanup logic directly by testing a case where collision
-    /// check might not catch (e.g., case difference on Windows).
     #[test]
-    fn encode_video_cleanup_protects_frame_file_inside_frames_dir() {
-        let _ffmpeg = get_ffmpeg_or_fail(); // unused but kept for consistency
-        let temp_dir = temp_dir("encode-cleanup-protect-frame");
+    fn path_is_inside_uses_lexical_fallback_for_nonexistent_paths() {
+        let temp_dir = temp_dir("path-inside-lexical-fallback");
+        let parent = temp_dir.join("nope");
+        let child = parent.join("also-nope.txt");
+        assert!(!parent.exists(), "pre-condition: parent must not exist");
+        assert!(!child.exists(), "pre-condition: child must not exist");
+
+        assert!(
+            path_is_inside(&child, &parent),
+            "lexical containment must hold when canonicalization is unavailable"
+        );
+    }
+
+    #[test]
+    fn output_collision_check_returns_matching_input_role() {
+        let temp_dir = temp_dir("output-collision-input-role");
+        let frames_dir = temp_dir.join("frames");
+        fs::create_dir(&frames_dir).expect("frames dir");
+        let frame_path = frames_dir.join("000000.png");
+        fs::write(&frame_path, b"frame").expect("frame file");
+        let video_path = temp_dir.join("video.mp4");
+        fs::write(&video_path, b"video").expect("video file");
+        let inputs = [
+            (video_path.as_path(), "video"),
+            (frames_dir.as_path(), "frames directory"),
+        ];
+
+        assert_eq!(
+            check_output_matches_input(&video_path, &inputs),
+            Some("video")
+        );
+        assert_eq!(
+            check_output_matches_input(&frame_path, &inputs),
+            Some("frames directory")
+        );
+        assert_eq!(
+            check_output_matches_input(&temp_dir.join("output.mp4"), &inputs),
+            None
+        );
+    }
+
+    #[test]
+    fn protected_input_detection_covers_only_input_paths() {
+        let temp_dir = temp_dir("protected-input-detection");
+        let frames_dir = temp_dir.join("frames");
+        fs::create_dir(&frames_dir).expect("frames dir");
+        let frame_path = frames_dir.join("000000.png");
+        fs::write(&frame_path, b"frame").expect("frame file");
+        let other_path = temp_dir.join("other");
+        fs::create_dir(&other_path).expect("other dir");
+        let unrelated_file = temp_dir.join("unrelated.mp4");
+        fs::write(&unrelated_file, b"unrelated").expect("unrelated file");
+
+        assert!(is_protected_input(&frame_path, &[frames_dir.as_path()]));
+        assert!(!is_protected_input(&frame_path, &[other_path.as_path()]));
+        assert!(!is_protected_input(
+            &unrelated_file,
+            &[frames_dir.as_path()]
+        ));
+    }
+
+    #[test]
+    fn cleanup_output_preserves_frame_file_inside_frames_dir() {
+        let temp_dir = temp_dir("cleanup-output-protect-frame");
+        let frames_dir = temp_dir.join("frames");
+        fs::create_dir(&frames_dir).expect("frames dir");
+        let frame_path = frames_dir.join("000000.png");
+        let original_content = b"original frame";
+        fs::write(&frame_path, original_content).expect("frame file");
+
+        cleanup_output(&frame_path, &[frames_dir.as_path()]);
+
+        assert_eq!(
+            fs::read(&frame_path).expect("protected frame must survive cleanup"),
+            original_content
+        );
+    }
+
+    /// End-to-end collision rejection preserves a frame file inside frames_dir.
+    /// The up-front collision check returns before cleanup; protected_input_detection
+    /// and cleanup_output_preserves_frame_file_inside_frames_dir cover the guard directly.
+    #[test]
+    fn encode_video_collision_rejection_preserves_frame_file() {
+        let temp_dir = temp_dir("encode-collision-preserves-frame");
         let frames_dir = temp_dir.join("frames");
         fs::create_dir(&frames_dir).expect("frames dir");
         write_png_frames(&frames_dir, 3);
@@ -1197,22 +1332,20 @@ mod tests {
         );
         let original_content = fs::read(&frame_to_protect).expect("read original frame");
 
-        // Use a bad ffmpeg path to trigger FfmpegMissing (cleanup runs but should protect)
-        // Actually FfmpegMissing cleanup also uses is_protected_input
         let bad_ffmpeg = PathBuf::from("C:/yok/ffmpeg.exe");
 
-        // Set out_path to the frame file (inside frames_dir)
-        // The collision check uses paths_equal + path_is_inside with canonicalization,
-        // so it should catch this. But let's verify the cleanup protection works too.
+        // The up-front collision check rejects this path before ffmpeg validation or cleanup.
         let result = encode_video(&frames_dir, 30, &frame_to_protect, &bad_ffmpeg);
 
-        // Should fail with FfmpegMissing (collision check might or might not fire depending on canonicalization)
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(EncodeError::OutputMatchesInput { .. })),
+            "expected the up-front collision rejection, got {result:?}"
+        );
 
-        // Frame file must still exist with original content
+        // Frame file must still exist with original content.
         assert!(
             frame_to_protect.exists(),
-            "Frame file should not be deleted during cleanup"
+            "Frame file should not be deleted during collision rejection"
         );
         let content = fs::read(&frame_to_protect).expect("read frame");
         assert_eq!(

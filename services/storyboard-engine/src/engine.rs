@@ -227,12 +227,12 @@ fn render_blocking(
     let ffmpeg = config
         .ffmpeg_path()
         .ok_or_else(|| "ffmpeg not found; configure EMOG_STORYBOARD_FFMPEG".to_owned())?;
-    let total_frames = total_frames(&storyboard, fps);
-    if total_frames == 0 {
+    let frame_count = total_frames(&storyboard, fps);
+    if frame_count == 0 {
         return Err("render requires at least one frame".to_owned());
     }
-    let slots = build_timeline(&storyboard, fps, total_frames);
-    if slots.len() != total_frames {
+    let slots = build_timeline(&storyboard, fps, frame_count);
+    if slots.len() != frame_count {
         return Err("timeline did not produce the required frame count".to_owned());
     }
 
@@ -268,7 +268,7 @@ fn render_blocking(
     encode_video(&frames_dir, fps, &video_path, &ffmpeg)
         .map_err(|error| format!("video encoding failed: {error}"))?;
 
-    let narration = prepare_narration(&storyboard, fps, total_frames, config)?;
+    let narration = prepare_narration(&storyboard, fps, frame_count, config)?;
     let (out_path, audio) = if let Some(plan) = narration {
         tracing::info!(
             job_id,
@@ -278,7 +278,7 @@ fn render_blocking(
         let (wav, engine) = synthesize(&plan.clips, config)
             .map_err(|error| format!("final narration synthesis failed: {error}"))?;
         let wav_duration = wav_duration_seconds(&wav)?;
-        let video_duration = total_frames as f64 / f64::from(fps);
+        let video_duration = frame_count as f64 / f64::from(fps);
         if wav_duration + f64::EPSILON < video_duration {
             return Err(format!(
                 "master WAV is shorter than the video ({wav_duration:.6}s < {video_duration:.6}s)"
@@ -317,8 +317,8 @@ fn render_blocking(
     let manifest = serde_json::json!({
         "renderer": "storyboard-2d",
         "fps": fps,
-        "frames": total_frames,
-        "duration": total_frames as f64 / f64::from(fps),
+        "frames": frame_count,
+        "duration": frame_count as f64 / f64::from(fps),
         "audio": audio,
         "storyboard": serde_json::to_value(&storyboard)
             .map_err(|error| format!("could not serialize storyboard manifest: {error}"))?,
