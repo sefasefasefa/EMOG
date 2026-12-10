@@ -23,7 +23,9 @@ from agent_app.video_generation import VideoProviderNotConfigured
 
 
 # agent_app/tests_storyboard_engine.py -> parents[0]=agent_app, parents[1]=depo koku
-FIXTURE_DIR = Path(__file__).resolve().parents[1] / "services" / "storyboard-engine" / "tests" / "fixtures"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FIXTURE_DIR = REPO_ROOT / "services" / "storyboard-engine" / "tests" / "fixtures"
+RUST_SCHEMA_PATH = REPO_ROOT / "services" / "storyboard-engine" / "src" / "schema.rs"
 
 
 class LlmModelAvailabilityTests(SimpleTestCase):
@@ -177,9 +179,7 @@ class PlannerTests(SimpleTestCase):
     def test_background_palettes_match_rust_schema(self):
         from agent_app.storyboard.planner import _BACKGROUND_PALETTES
 
-        schema_source = (FIXTURE_DIR.parents[1] / "src" / "schema.rs").read_text(
-            encoding="utf-8"
-        )
+        schema_source = RUST_SCHEMA_PATH.read_text(encoding="utf-8")
         match = re.search(
             r"pub const BACKGROUND_KINDS:\s*\[&str;\s*\d+\]\s*=\s*\[(.*?)\];",
             schema_source,
@@ -194,6 +194,111 @@ class PlannerTests(SimpleTestCase):
             self.assertTrue(palette)
             for color in palette:
                 self.assertRegex(color, r"^#[0-9a-fA-F]{6}$")
+
+    def test_schema_enums_match_rust_schema(self):
+        from agent_app.storyboard import schema as python_schema
+
+        schema_source = RUST_SCHEMA_PATH.read_text(encoding="utf-8")
+        enum_names = (
+            "SILHOUETTES",
+            "SCENE_TIMES",
+            "SCENE_SHOTS",
+            "BACKGROUND_KINDS",
+            "CAMERA_MOVES",
+            "BEAT_KINDS",
+        )
+        for name in enum_names:
+            with self.subTest(enum=name):
+                match = re.search(
+                    rf"pub const {name}:\s*\[&str;\s*\d+\]\s*=\s*\[(.*?)\];",
+                    schema_source,
+                    re.DOTALL,
+                )
+                self.assertIsNotNone(match)
+                rust_values = tuple(re.findall(r'"([^"]+)"', match.group(1)))
+                self.assertEqual(getattr(python_schema, name), rust_values)
+
+    def test_schema_fields_match_rust_structs(self):
+        from agent_app.storyboard import schema as python_schema
+
+        schema_source = RUST_SCHEMA_PATH.read_text(encoding="utf-8")
+        field_contracts = (
+            ("ROOT_FIELDS", "Storyboard"),
+            ("CHARACTER_FIELDS", "Character"),
+            ("SCENE_FIELDS", "Scene"),
+            ("BACKGROUND_FIELDS", "Background"),
+            ("CAMERA_FIELDS", "Camera"),
+            ("BEAT_FIELDS", "Beat"),
+            ("AUDIO_FIELDS", "AudioSpec"),
+        )
+        for python_name, rust_name in field_contracts:
+            with self.subTest(struct=rust_name):
+                struct_match = re.search(
+                    rf"pub struct {rust_name}\s*\{{(.*?)\n\}}",
+                    schema_source,
+                    re.DOTALL,
+                )
+                self.assertIsNotNone(struct_match)
+                rust_fields = []
+                field_pattern = re.compile(
+                    r'(?:#\[serde\((?P<attributes>[^]]*)\)\]\s*)?'
+                    r'pub\s+(?P<name>\w+)\s*:\s*(?P<value_type>[^,\n]+),'
+                )
+                for field in field_pattern.finditer(struct_match.group(1)):
+                    rename = re.search(
+                        r'rename\s*=\s*"([^"]+)"',
+                        field.group("attributes") or "",
+                    )
+                    rust_fields.append(
+                        (
+                            rename.group(1) if rename else field.group("name"),
+                            field.group("value_type").strip(),
+                        )
+                    )
+
+                python_fields = getattr(python_schema, python_name)
+                self.assertEqual(
+                    python_fields, tuple(name for name, _ in rust_fields)
+                )
+                required_name = python_name.replace(
+                    "_FIELDS", "_REQUIRED_FIELDS"
+                )
+                python_required = getattr(
+                    python_schema, required_name, python_fields
+                )
+                rust_required = tuple(
+                    name
+                    for name, value_type in rust_fields
+                    if not value_type.startswith("Option<")
+                )
+                self.assertEqual(python_required, rust_required)
+
+    def test_system_prompt_mentions_all_schema_fields_and_values(self):
+        from agent_app.storyboard import schema as python_schema
+        from agent_app.storyboard.prompts import SYSTEM_PROMPT
+
+        constant_names = (
+            "SILHOUETTES",
+            "SCENE_TIMES",
+            "SCENE_SHOTS",
+            "BACKGROUND_KINDS",
+            "CAMERA_MOVES",
+            "BEAT_KINDS",
+            "ROOT_FIELDS",
+            "CHARACTER_FIELDS",
+            "SCENE_FIELDS",
+            "BACKGROUND_FIELDS",
+            "CAMERA_FIELDS",
+            "BEAT_FIELDS",
+            "AUDIO_FIELDS",
+        )
+        for constant_name in constant_names:
+            for value in getattr(python_schema, constant_name):
+                with self.subTest(constant=constant_name, value=value):
+                    self.assertRegex(
+                        SYSTEM_PROMPT,
+                        rf"(?<!\w){re.escape(value)}(?!\w)",
+                    )
 
     def test_user_script_malformed_json_bypasses_llm(self):
         from agent_app.storyboard.planner import plan_storyboard
@@ -310,6 +415,36 @@ class PlannerTests(SimpleTestCase):
         self.assertEqual(meta["actual_duration"], 11.0)
         self.assertIs(meta["duration_shortfall"], False)
 
+    def test_llm_plan_at_exact_lower_duration_boundary_is_accepted(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        with patch(
+            "agent_app.storyboard.planner._llm_create_resilient",
+            return_value=self.llm_response(json.dumps(data)),
+        ):
+            storyboard, meta = plan_storyboard(prompt="Bakkal", duration=22)
+
+        self.assertEqual(meta["source"], "llm")
+        self.assertEqual(storyboard, data)
+        self.assertEqual(meta["requested_duration"], 22.0)
+        self.assertEqual(meta["actual_duration"], 11.0)
+
+    def test_llm_plan_at_exact_upper_duration_boundary_is_accepted(self):
+        from agent_app.storyboard.planner import plan_storyboard
+
+        data = self.load_fixture()
+        with patch(
+            "agent_app.storyboard.planner._llm_create_resilient",
+            return_value=self.llm_response(json.dumps(data)),
+        ):
+            storyboard, meta = plan_storyboard(prompt="Bakkal", duration=5.5)
+
+        self.assertEqual(meta["source"], "llm")
+        self.assertEqual(storyboard, data)
+        self.assertEqual(meta["requested_duration"], 5.5)
+        self.assertEqual(meta["actual_duration"], 11.0)
+
     def test_user_script_bypasses_llm(self):
         from agent_app.storyboard.planner import plan_storyboard
 
@@ -356,12 +491,15 @@ class PlannerTests(SimpleTestCase):
             "agent_app.views.llm_create_resilient",
             side_effect=AssertionError("LLM çağrılmamalı"),
         ):
-            storyboard, _ = plan_storyboard(
+            storyboard, meta = plan_storyboard(
                 prompt="ignored", duration=10, user_script=json.dumps(data)
             )
 
         self.assertEqual(storyboard["scenes"][0]["beats"][0]["text"], expected_text)
         self.assertEqual(storyboard, data)
+        self.assertEqual(meta["requested_duration"], 10.0)
+        self.assertEqual(meta["actual_duration"], 11.0)
+        self.assertIs(meta["duration_shortfall"], False)
 
     def test_llm_plan_is_validated(self):
         from agent_app.storyboard.planner import plan_storyboard
@@ -865,6 +1003,47 @@ class StoryboardProviderTests(TestCase):
         )
         client.fetch_video.assert_called_once_with("engine-job-1", output)
 
+    def test_generate_uses_renderer_from_manifest(self):
+        storyboard = self.load_fixture()
+        job = self.provider_job({"storyboard": storyboard})
+        manifest = self.manifest(storyboard)
+        manifest["renderer"] = "storyboard-next"
+        result, _, _ = self.generate_with_statuses(
+            job,
+            [
+                {
+                    "status": "completed",
+                    "progress": 100,
+                    "error": None,
+                    "manifest": manifest,
+                }
+            ],
+        )
+
+        self.assertEqual(result["renderer"], "storyboard-next")
+
+    def test_generate_audio_fallback_includes_truncated(self):
+        storyboard = self.load_fixture()
+        job = self.provider_job({"storyboard": storyboard})
+        manifest = self.manifest(storyboard)
+        del manifest["audio"]
+        result, _, _ = self.generate_with_statuses(
+            job,
+            [
+                {
+                    "status": "completed",
+                    "progress": 100,
+                    "error": None,
+                    "manifest": manifest,
+                }
+            ],
+        )
+
+        self.assertEqual(
+            result["audio"],
+            {"engine": "none", "enabled": False, "truncated": False},
+        )
+
     def test_generate_does_not_repeat_health_probe(self):
         storyboard = self.load_fixture()
         job = self.provider_job({"storyboard": storyboard})
@@ -1173,6 +1352,8 @@ class VideoHonestyTests(TestCase):
         self.assertEqual(finished.status, "completed", finished.error)
         self.assertEqual(finished.result["renderer"], "placeholder-slideshow")
         self.assertEqual(finished.meta["renderer"], "placeholder-slideshow")
+        self.assertEqual(finished.meta["placeholder_reason"], "explicit_local")
+        self.assertNotIn("fallback_from", finished.meta)
         self.assertEqual(
             finished.result["notice"],
             "Yalnızca renk ve metin içeren geçici önizleme.",
@@ -1199,6 +1380,30 @@ class VideoHonestyTests(TestCase):
             finished.meta["fallback_reason"], "RuntimeError: provider boom"
         )
         self.assertEqual(finished.meta["renderer"], "placeholder-slideshow")
+        self.assertEqual(finished.meta["placeholder_reason"], "provider_error")
+
+    def test_double_provider_failure_does_not_record_fallback(self):
+        job = self.make_job(provider="replicate")
+        with patch.object(vg.ReplicateProvider, "available", return_value=True):
+            with patch.object(
+                vg.ReplicateProvider,
+                "generate",
+                side_effect=RuntimeError("provider boom"),
+            ):
+                with patch(
+                    "agent_app.video_generation._local_generate",
+                    side_effect=RuntimeError("local boom"),
+                ):
+                    finished = vg._run_generation_impl(str(job.id))
+
+        self.assertEqual(finished.status, "failed")
+        self.assertEqual(finished.error, "RuntimeError: local boom")
+        self.assertEqual(finished.provider, "replicate")
+        self.assertNotIn("fallback_from", finished.meta)
+        self.assertNotIn("fallback_reason", finished.meta)
+        self.assertNotIn("placeholder_reason", finished.meta)
+        self.assertIsNone(finished.meta.get("renderer"))
+        self.assertEqual(finished.output_path, "")
 
     def test_not_configured_job_fails_without_local_fallback(self):
         for provider_available in (True, False):
@@ -1224,6 +1429,53 @@ class VideoHonestyTests(TestCase):
                 self.assertNotEqual(finished.provider, "local")
                 self.assertIsNotNone(finished.finished_at)
                 local_generate.assert_not_called()
+
+    def test_storyboard_health_connection_error_is_in_job_error(self):
+        job = self.make_job(provider="storyboard")
+        with patch(
+            "agent_app.storyboard.client.requests.request",
+            side_effect=requests.ConnectionError("connection refused"),
+        ):
+            with patch(
+                "agent_app.video_generation._local_generate",
+                side_effect=self.fake_local_result,
+            ) as local_generate:
+                finished = vg._run_generation_impl(str(job.id))
+
+        self.assertEqual(finished.status, "failed")
+        self.assertIs(finished.meta["not_configured"], True)
+        self.assertIn("storyboard motoru erişilebilir değil", finished.error)
+        self.assertIn("connection refused", finished.error)
+        self.assertEqual(finished.output_path, "")
+        local_generate.assert_not_called()
+
+    def test_storyboard_health_auth_error_is_in_job_error(self):
+        job = self.make_job(provider="storyboard")
+        response = requests.Response()
+        response.status_code = 401
+        response.url = "http://engine.test/v1/health"
+        response.headers["Content-Type"] = "application/json"
+        response._content = json.dumps({"error": "invalid engine token"}).encode(
+            "utf-8"
+        )
+        response._content_consumed = True
+        response.raw = Mock()
+        with patch(
+            "agent_app.storyboard.client.requests.request", return_value=response
+        ):
+            with patch(
+                "agent_app.video_generation._local_generate",
+                side_effect=self.fake_local_result,
+            ) as local_generate:
+                finished = vg._run_generation_impl(str(job.id))
+
+        self.assertEqual(finished.status, "failed")
+        self.assertIs(finished.meta["not_configured"], True)
+        self.assertIn("token", finished.error.lower())
+        self.assertIn("yapılandırması hatalı", finished.error)
+        self.assertIn("HTTP 401", finished.error)
+        self.assertEqual(finished.output_path, "")
+        local_generate.assert_not_called()
 
     def test_storyboard_provider_is_preferred_when_engine_is_healthy(self):
         config = {
@@ -1327,6 +1579,45 @@ class VideoHonestyTests(TestCase):
                         )
 
                 self.assertIn(expected_reply, response["reply"])
+                self.assertIn(expected_detail, response["reply"])
+
+    def test_chat_placeholder_message_explains_reason(self):
+        from agent_app import chat_media
+
+        cases = (
+            ("explicit_local", "Sebep: yerel önizleme açıkça istendi."),
+            (
+                "provider_error",
+                "Sebep: video sağlayıcısı hatası nedeniyle yerel önizlemeye geçildi.",
+            ),
+        )
+        for reason, expected_detail in cases:
+            with self.subTest(reason=reason):
+                job = self.make_job(provider="local")
+                job.status = "completed"
+                job.meta = {
+                    "renderer": "placeholder-slideshow",
+                    "placeholder_reason": reason,
+                }
+                intent = {
+                    "type": "generate_video",
+                    "prompt": "Bakkal hikâyesi",
+                    "mode": "generate",
+                }
+                with patch(
+                    "agent_app.chat_media.detect_chat_generation_intent",
+                    return_value=intent,
+                ):
+                    with patch(
+                        "agent_app.chat_media._run_video_job", return_value=job
+                    ):
+                        response = chat_media.maybe_handle_chat_generation(
+                            SimpleNamespace(id="conversation-1"),
+                            self.user,
+                            "Bakkal hikâyesi videosu üret",
+                        )
+
+                self.assertIn("gerçek video üretilmedi", response["reply"])
                 self.assertIn(expected_detail, response["reply"])
 
 
@@ -1477,6 +1768,12 @@ class VideoEndpointTests(TestCase):
         self.assertIn("Storyboard videosu üretildi", result_block)
         self.assertIn("placeholder-slideshow", result_block)
         self.assertIn("storyboard-2d", result_block)
+        self.assertIn("placeholder_reason", result_block)
+        self.assertIn("Sebep: yerel önizleme açıkça istendi.", result_block)
+        self.assertIn(
+            "Sebep: video sağlayıcısı hatası nedeniyle yerel önizlemeye geçildi.",
+            result_block,
+        )
 
         submit_block = source.split("async function submitVideoGenerate(e) {", 1)[
             1

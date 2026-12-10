@@ -23,7 +23,7 @@ RENDER_TIMEOUT = 900.0
 
 # available_providers() her seferinde yeni örnek oluşturduğu için önbellek
 # örnekte değil, bütün sağlayıcı örneklerinin paylaştığı modülde tutulur.
-_health_cache: dict[tuple[str, str], tuple[float, bool]] = {}
+_health_cache: dict[tuple[str, str], tuple[float, bool, str | None]] = {}
 _health_cache_lock = threading.Lock()
 
 
@@ -46,6 +46,7 @@ class StoryboardProvider(VideoProvider):
 
     def available(self) -> bool:
         """Kısa sağlık probunu beş saniyelik paylaşılan önbellekle kullan."""
+        self.last_health_error: str | None = None
         try:
             # Probe her zaman HEALTH_TIMEOUT kullandığından storyboard_timeout anahtara dahil değildir.
             key = (
@@ -56,16 +57,43 @@ class StoryboardProvider(VideoProvider):
             with _health_cache_lock:
                 cached = _health_cache.get(key)
                 if cached is not None and now - cached[0] < HEALTH_CACHE_TTL:
+                    self.last_health_error = cached[2]
                     return cached[1]
             try:
                 health = self._client().health(timeout=HEALTH_TIMEOUT)
                 result = bool(health.get("ok") and health.get("ffmpeg"))
-            except Exception:
+                if not result:
+                    self.last_health_error = (
+                        "storyboard motoru sağlık probu başarısız: "
+                        "motor veya ffmpeg kullanılamıyor"
+                    )
+            except EngineMisconfigured as exc:
+                self.last_health_error = (
+                    "storyboard motoru tokenı veya yapılandırması hatalı: "
+                    f"{exc}"
+                )
+                result = False
+            except EngineUnavailable as exc:
+                self.last_health_error = (
+                    f"storyboard motoru erişilebilir değil: {exc}"
+                )
+                result = False
+            except Exception as exc:
+                self.last_health_error = (
+                    f"storyboard motoru sağlık probu başarısız: {exc}"
+                )
                 result = False
             with _health_cache_lock:
-                _health_cache[key] = (time.monotonic(), result)
+                _health_cache[key] = (
+                    time.monotonic(),
+                    result,
+                    self.last_health_error,
+                )
             return result
-        except Exception:
+        except Exception as exc:
+            self.last_health_error = (
+                f"storyboard motoru sağlık probu başarısız: {exc}"
+            )
             return False
 
     def generate(self, job) -> dict:
@@ -123,7 +151,7 @@ class StoryboardProvider(VideoProvider):
 
         audio = manifest.get("audio")
         if not isinstance(audio, dict):
-            audio = {"engine": "none", "enabled": False}
+            audio = {"engine": "none", "enabled": False, "truncated": False}
         relative_output = str(
             Path(_video_generation._cfg().get("output_dir") or "videos")
             / f"{job.id}.mp4"
@@ -132,7 +160,7 @@ class StoryboardProvider(VideoProvider):
             "provider": "storyboard",
             "output": str(output),
             "relative_output": relative_output,
-            "renderer": "storyboard-2d",
+            "renderer": manifest.get("renderer") or "storyboard-2d",
             "fps": manifest.get("fps") or job.fps or 24,
             "frames": manifest.get("frames") or 0,
             "duration": manifest.get("duration") or 0.0,

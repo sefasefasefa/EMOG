@@ -1286,9 +1286,11 @@ def _run_generation_impl(job_id, background: bool = False, **kwargs):
             )
         provider = get_provider(prov_name)
         if prov_name != "local" and not provider.available():
+            probe_error = getattr(provider, "last_health_error", None)
+            probe_detail = f": {probe_error}" if probe_error else ""
             return fail_not_configured(
                 VideoProviderNotConfigured(
-                    f"Video sağlayıcısı yapılandırılmadı veya erişilebilir değil: {prov_name}"
+                    f"Video sağlayıcısı yapılandırılmadı veya erişilebilir değil: {prov_name}{probe_detail}"
                 ),
                 prov_name,
             )
@@ -1303,18 +1305,19 @@ def _run_generation_impl(job_id, background: bool = False, **kwargs):
             # Beklenmeyen hata: local placeholder'a düşülebilir, ancak etiketlenir.
             prov_name_before_fallback = prov_name
             logger.warning("Sağlayıcı başarısız, yerel fallback: %s", exc)
-            provider = get_provider("local")
+            local_provider = get_provider("local")
+            result = local_provider.generate(job)
             prov_name = "local"
             job.provider = prov_name
             meta = dict(job.meta or {}) if isinstance(job.meta, dict) else {}
             meta.update({
                 "fallback_from": prov_name_before_fallback,
                 "fallback_reason": f"{type(exc).__name__}: {exc}",
+                "placeholder_reason": "provider_error",
                 "renderer": "placeholder-slideshow",
             })
             job.meta = meta
             job.save(update_fields=["provider", "meta", "updated_at"])
-            result = provider.generate(job)
         # result işle
         if isinstance(result, dict):
             job.result = result
@@ -1325,6 +1328,8 @@ def _run_generation_impl(job_id, background: bool = False, **kwargs):
             ):
                 if key in result:
                     meta[key] = result[key]
+            if prov_name == "local" and result.get("renderer") == "placeholder-slideshow":
+                meta.setdefault("placeholder_reason", "explicit_local")
             job.meta = meta
             out = result.get("output") or result.get("relative_output") or result.get("path")
             if out:

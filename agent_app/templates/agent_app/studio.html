@@ -3282,7 +3282,14 @@ function showVideoResult(job) {
     const renderer = job.renderer || meta.renderer || (job.result && job.result.renderer);
     const audio = job.audio || meta.audio || (job.result && job.result.audio);
     if (renderer === 'placeholder-slideshow') {
-      setText('media-video-status', 'Tamamlandı — ancak bu YALNIZCA renk ve metin içeren geçici önizlemedir (gerçek video üretilmedi).');
+      const placeholderReason = meta.placeholder_reason || (job.result && job.result.placeholder_reason);
+      let placeholderStatus = 'Tamamlandı — ancak bu YALNIZCA renk ve metin içeren geçici önizlemedir (gerçek video üretilmedi).';
+      if (placeholderReason === 'explicit_local') {
+        placeholderStatus += ' Sebep: yerel önizleme açıkça istendi.';
+      } else if (placeholderReason === 'provider_error') {
+        placeholderStatus += ' Sebep: video sağlayıcısı hatası nedeniyle yerel önizlemeye geçildi.';
+      }
+      setText('media-video-status', placeholderStatus);
     } else if (renderer === 'storyboard-2d') {
       const engine = (audio && audio.engine) || 'none';
       setText('media-video-status', 'Storyboard videosu üretildi (seslendirme: ' + engine + ').');

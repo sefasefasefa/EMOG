@@ -998,6 +998,16 @@ def maybe_handle_chat_generation(conversation, user, message: str):
                     "Geçici önizleme üretildi (yalnızca renk ve metin) — "
                     f"gerçek video üretilmedi: {prompt[:120]}"
                 )
+                placeholder_reason = meta.get("placeholder_reason") or result.get(
+                    "placeholder_reason"
+                )
+                if placeholder_reason == "explicit_local":
+                    reply += " Sebep: yerel önizleme açıkça istendi."
+                elif placeholder_reason == "provider_error":
+                    reply += (
+                        " Sebep: video sağlayıcısı hatası nedeniyle "
+                        "yerel önizlemeye geçildi."
+                    )
             else:
                 reply = f"{label} üretimi tamamlandı: {prompt[:120]}"
         elif status == "failed":
