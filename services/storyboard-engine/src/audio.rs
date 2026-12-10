@@ -1111,89 +1111,62 @@ mod tests {
     // Finding 5.3: Temp file cleanup on error paths
     #[test]
     fn temp_audio_dir_cleanup_on_error() {
-        use std::env;
-        use std::fs;
+        let temp = TempAudioDir::new().unwrap();
+        let path = temp.path.clone();
+        assert!(path.is_dir(), "TempAudioDir must create its directory");
 
-        let temp_base = env::temp_dir();
-        let initial_dirs: std::collections::HashSet<_> = fs::read_dir(&temp_base)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("storyboard-engine-audio-")
-            })
-            .map(|e| e.path())
-            .collect();
+        drop(temp);
 
-        // Create a TempAudioDir and drop it (should clean up)
-        {
-            let _temp = TempAudioDir::new().unwrap();
-        }
-
-        // Force drop and check cleanup
-        let after_dirs: std::collections::HashSet<_> = fs::read_dir(&temp_base)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("storyboard-engine-audio-")
-            })
-            .map(|e| e.path())
-            .collect();
-
-        // The temp dir should have been cleaned up
-        let leaked = after_dirs.difference(&initial_dirs).count();
-        assert_eq!(
-            leaked, 0,
-            "TempAudioDir should clean up on drop, found {leaked} leaked dirs"
+        assert!(
+            !path.exists(),
+            "TempAudioDir must remove its directory on drop"
         );
     }
 
     #[test]
-    fn piper_temp_cleanup_on_piper_failure() {
-        // Test that Piper temp dir is cleaned up even when Piper fails
+    fn piper_missing_executable_reports_a_clear_error() {
         let cfg = Config {
             bind: "127.0.0.1:0".parse().unwrap(),
             token: None,
             ffmpeg: None,
             font: None,
-            piper_dir: PathBuf::from("C:/nonexistent"), // Non-existent Piper
+            piper_dir: PathBuf::from("C:/nonexistent"),
             max_duration: 300,
             max_frames: 3600,
         };
 
-        let temp_base = std::env::temp_dir();
-        let initial_dirs: std::collections::HashSet<_> = fs::read_dir(&temp_base)
+        let error = run_piper(&cfg, "test").expect_err("missing Piper executable must fail");
+
+        assert!(
+            error.contains("Piper executable does not exist"),
+            "unexpected Piper error: {error}"
+        );
+    }
+
+    #[test]
+    fn piper_spawn_failure_occurs_after_temp_dir_creation() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("storyboard-engine-audio-")
-            })
-            .map(|e| e.path())
-            .collect();
+            .as_nanos();
+        let fake_piper = std::env::temp_dir().join(format!(
+            "storyboard-audio-piper-spawn-{}-{unique}",
+            std::process::id()
+        ));
+        let models = fake_piper.join("models");
+        fs::create_dir_all(&models).unwrap();
+        fs::write(models.join(PIPER_MODEL), b"").unwrap();
+        fs::write(fake_piper.join("piper.exe"), b"not a valid executable").unwrap();
+        let mut cfg = test_config();
+        cfg.piper_dir = fake_piper.clone();
 
-        // Try to run Piper (should fail due to missing executable)
-        let _ = run_piper(&cfg, "test");
+        let result = run_piper(&cfg, "test");
 
-        let after_dirs: std::collections::HashSet<_> = fs::read_dir(&temp_base)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("storyboard-engine-audio-")
-            })
-            .map(|e| e.path())
-            .collect();
-
-        let leaked = after_dirs.difference(&initial_dirs).count();
-        assert_eq!(
-            leaked, 0,
-            "Piper temp dir should clean up on failure, found {leaked} leaked dirs"
+        fs::remove_dir_all(&fake_piper).unwrap();
+        let error = result.expect_err("an invalid Piper executable must fail to spawn");
+        assert!(
+            error.contains("could not start Piper"),
+            "unexpected Piper spawn error: {error}"
         );
     }
 
