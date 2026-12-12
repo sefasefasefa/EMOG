@@ -1637,6 +1637,38 @@ class FilmDescribeEditApiTests(TransactionTestCase):
         self.assertEqual(len(snapshot["recent_shots"]), 5)
         self.assertEqual(planner.call_args.kwargs["message"], message)
 
+    def test_describe_endpoint_forwards_source_prompt(self):
+        """Describe route must call build_plan_or_fallback with source='prompt'."""
+        with mock.patch.object(
+            film_views,
+            "build_plan_or_fallback",
+            create=True,
+            return_value=self._empty_plan(),
+        ) as planner:
+            resp = self._post("describe", {"message": "Arda runs"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(planner.call_args.kwargs["source"], "prompt")
+
+    def test_edit_endpoint_forwards_source_edit(self):
+        """Edit route must call build_plan_or_fallback with source='edit'."""
+        second_scene = Scene.objects.create(user=self.user, name="Second scene")
+        second_shot = FilmShot.objects.create(
+            project=self.project,
+            sequence=self.sequence,
+            scene=second_scene,
+            order=2,
+            title="Shot 2",
+        )
+        with mock.patch.object(
+            film_views,
+            "build_plan_or_fallback",
+            create=True,
+            return_value=self._empty_plan(),
+        ) as planner:
+            resp = self._post("edit", {"message": "Arda walks"}, shot=second_shot)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(planner.call_args.kwargs["source"], "edit")
+
     def test_generic_scene_description_creates_playable_motion(self):
         """The exact regression sentence produces a playable scene with motion."""
         from agent_app import entity_system
@@ -1670,9 +1702,11 @@ class FilmDescribeEditApiTests(TransactionTestCase):
         times = [kf["time"] for kf in keyframes]
         self.assertGreater(len(set(times)), 1)
 
-        # Keyframe actions include "run" and target the character
+        # Keyframe actions include at least two "run" with distinct times targeting the character
         run_keyframes = [kf for kf in keyframes if kf["action"] == "run"]
-        self.assertGreaterEqual(len(run_keyframes), 1)
+        self.assertGreaterEqual(len(run_keyframes), 2)
+        run_times = [kf["time"] for kf in run_keyframes]
+        self.assertGreater(len(set(run_times)), 1)
         for kf in run_keyframes:
             self.assertEqual(kf["target"], "Ana Karakter")
 
