@@ -1655,6 +1655,10 @@ class FilmPlannerApplyTests(TestCase):
         pos_3 = state_at_3["nodes"][node_id]["transform"]["position"][0]
         self.assertNotEqual(pos_0, pos_3)
 
+        # Assert shot.duration_sec is synchronized with timeline duration
+        self.shot1.refresh_from_db()
+        self.assertEqual(self.shot1.duration_sec, result["timeline"]["duration"])
+
 
 class FilmLLMPlannerTests(SimpleTestCase):
     """Tests for the strict built-in LLM planner adapter."""

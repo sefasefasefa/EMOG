@@ -196,6 +196,7 @@ class FilmVisualDatabaseTests(TestCase):
         )
         return scene_asset, node
 
+    @override_settings(FILM_LLM_ENABLED=False)
     def test_describe_creates_a_placeholder_asset_and_binds_it_to_the_node(self):
         response = self._describe()
 

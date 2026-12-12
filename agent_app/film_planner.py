@@ -1776,6 +1776,9 @@ def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
             scene, clean["timeline_actions"], bindings
         )
 
+        # Synchronize shot duration with the normalized timeline
+        shot.duration_sec = float(timeline["duration"])
+
         continuity_ids = updated_entity_ids + [
             entity_id
             for entity_id in action_entity_ids
@@ -1790,7 +1793,7 @@ def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
         )
         shot.continuity_snapshot = continuity
         shot.scene = scene
-        update_fields = ["scene", "continuity_snapshot", "updated_at"]
+        update_fields = ["scene", "continuity_snapshot", "updated_at", "duration_sec"]
         if message is not None:
             shot.prompt = message
             shot.summary = message
