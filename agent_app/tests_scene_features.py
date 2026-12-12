@@ -67,10 +67,13 @@ class EntitySystemHelpersTests(TestCase):
 
     def test_apply_action_to_components(self):
         comps = {"animation": entity_system.normalize_animation({}), "physics": entity_system.normalize_physics({}), "transform": {"position": [0, 0, 0], "rotation": [0, 0, 0], "scale": [1, 1, 1]}}
+        self.assertEqual(comps["transform"]["position"][0], 0.0)
         new_comps, action = entity_system.apply_action_to_components(comps, "walk")
         self.assertIsNotNone(action)
         self.assertEqual(new_comps["animation"].get("active_action"), "walk")
         self.assertTrue(isinstance(new_comps["animation"].get("pose"), dict))
+        # Walking must move the character: position[0] goes from 0.0 to 0.5.
+        self.assertEqual(new_comps["transform"]["position"][0], 0.5)
 
         new_comps2, action2 = entity_system.apply_action_to_components(new_comps, "idle")
         self.assertIsNotNone(action2)

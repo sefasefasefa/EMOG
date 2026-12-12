@@ -974,6 +974,90 @@ def _fallback_name(message, folded, snapshot):
     return None, False
 
 
+# Generic "make me a film/scene" requests are recognized through a fixed
+# vocabulary instead of arbitrary-name inference.  Tokens match at word
+# starts only, so Turkish suffixes ("filmini", "sahnede", "seneryoyu")
+# are covered without turning ordinary words into entity names.
+_SCENE_DESCRIPTION_TOKENS = (
+    "film",
+    "sahne",
+    "senaryo",
+    "seneryo",
+    "seneryoyu",
+    "kamera",
+    "mekan",
+    "ortam",
+    "scene",
+    "storyboard",
+    "shot",
+    "camera",
+    "environment",
+)
+# The neutral canonical character a generic scene plan creates when the
+# continuity snapshot and the sentence itself name no character.
+_FALLBACK_SCENE_NEUTRAL_NAME = "Ana Karakter"
+# Deterministic defaults for the generic scene: a daylight backdrop and a
+# medium shot framing the character, so an empty description still renders
+# as a visible, playable scene.
+_FALLBACK_SCENE_ENVIRONMENT = {
+    "preset": "daylight",
+    "background": [0.53, 0.81, 0.94],
+    "ambient_intensity": 0.9,
+}
+_FALLBACK_SCENE_CAMERA = {
+    "position": [0.0, 4.0, 10.0],
+    "target": [0.0, 1.0, 0.0],
+    "fov": 55.0,
+}
+_FALLBACK_SCENE_TIMELINE_DURATION = 10.0
+_FALLBACK_SCENE_MIDPOINT_RATIO = 0.6
+
+
+def _is_scene_description_request(message):
+    """True when the message asks for a film/scene to be described."""
+    if not isinstance(message, str):
+        return False
+    return _contains_token(message.casefold(), _SCENE_DESCRIPTION_TOKENS)
+
+
+def _fallback_scene_target_name(message, folded, snapshot):
+    """Resolve the character a generic scene plan creates and moves.
+
+    Precedence: an exact, boundary-safe match of a ``kind == "character"``
+    entity already in the continuity snapshot, then an explicit
+    ``Karakter <Name>`` context, then the neutral canonical name.  An
+    arbitrary capitalized word is never guessed into a character.
+    """
+    characters = {
+        "entities": [
+            entity
+            for entity in (snapshot.get("entities") or [])
+            if isinstance(entity, dict)
+            and entity.get("kind", "character") == "character"
+        ]
+    }
+    snapshot_name = _match_snapshot_name(folded, characters)
+    if snapshot_name:
+        return snapshot_name
+
+    context_match = _CHARACTER_CONTEXT_RE.search(message)
+    if context_match:
+        return context_match.group(1)
+
+    return _FALLBACK_SCENE_NEUTRAL_NAME
+
+
+def _fallback_scene_timeline_duration(shot):
+    """Read the scene timeline duration the generic plan keys against."""
+    try:
+        duration = float(shot.scene.settings["timeline"]["duration"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return _FALLBACK_SCENE_TIMELINE_DURATION
+    if not math.isfinite(duration) or duration <= 0:
+        return _FALLBACK_SCENE_TIMELINE_DURATION
+    return duration
+
+
 _SUGGESTION_STOPWORDS = frozenset({
     "the", "a", "an", "in", "on", "at", "i", "im", "my", "and", "but", "then",
     "when", "while", "after", "before", "bright", "light", "dark", "camera",
@@ -1018,9 +1102,13 @@ def build_fallback_suggestions(message, snapshot):
     return suggestions
 
 
-def build_fallback_plan(message, snapshot, shot):
-    """Build a small offline plan for common name/color/phone instructions."""
-    del shot  # The fallback intentionally needs no database or external service.
+def build_fallback_plan(message, snapshot, shot, *, source="prompt"):
+    """Build a small offline plan for common name/color/phone instructions.
+
+    ``source`` is keyword-only and backward compatible: prompt sources may
+    describe a whole scene, while narrow edits never invent a neutral
+    character or generic scene actions.
+    """
     if not isinstance(message, str):
         raise ValueError("message must be a string")
     if not isinstance(snapshot, dict):
@@ -1047,11 +1135,49 @@ def build_fallback_plan(message, snapshot, shot):
         entities.append(
             {"name": name, "kind": "character", "state_patch": patch}
         )
+
+    scene_updates = {}
+    timeline_actions = []
+    # A generic "make me a film/scene" sentence used to fall through to an
+    # empty-but-successful plan.  Prompt sources now receive a small playable
+    # scene with visible character motion; edits keep the narrow behavior.
+    if source == "prompt" and _is_scene_description_request(message):
+        target = _fallback_scene_target_name(message, folded, snapshot)
+        if not any(entity["name"] == target for entity in entities):
+            entities.append(
+                {
+                    "name": target,
+                    "kind": "character",
+                    "state_patch": {},
+                }
+            )
+        scene_updates = {
+            "environment": copy.deepcopy(_FALLBACK_SCENE_ENVIRONMENT),
+            "camera": copy.deepcopy(_FALLBACK_SCENE_CAMERA),
+        }
+        duration = _fallback_scene_timeline_duration(shot)
+        second_time = round(duration * _FALLBACK_SCENE_MIDPOINT_RATIO, 6)
+        if not 0.0 <= second_time < duration:
+            # Extremely short timelines still need two distinct keyframes
+            # strictly inside the scene duration.
+            second_time = round(duration / 2.0, 6)
+        if not 0.0 <= second_time < duration:
+            second_time = 0.0
+        timeline_actions = [
+            {"time": 0.0, "action": "run", "target": target, "params": {}},
+            {
+                "time": second_time,
+                "action": "run",
+                "target": target,
+                "params": {},
+            },
+        ]
+
     return validate_plan(
         {
             "entities": entities,
-            "scene_updates": {},
-            "timeline_actions": [],
+            "scene_updates": scene_updates,
+            "timeline_actions": timeline_actions,
             "notes": [],
             "suggestions": build_fallback_suggestions(message, snapshot),
         }
