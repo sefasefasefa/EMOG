@@ -1739,6 +1739,98 @@ class FilmLLMPlannerTests(SimpleTestCase):
         with self.assertRaises(ValueError):
             _extract_json('{"a": 1} {"b": 2}')
 
+        # Nested JSON object (Film plan with state_patch and environment)
+        nested_plan = {
+            "entities": [
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "state_patch": {
+                        "appearance": {"outfit": {"tshirt": "red"}},
+                        "transform": {"position": [1, 2, 3]},
+                    },
+                    "locked_fields": [],
+                }
+            ],
+            "scene_updates": {
+                "environment": {"preset": "indoor", "background": [0.1, 0.1, 0.15, 1.0], "ambient_intensity": 0.8},
+                "camera": {"position": [3.0, 2.0, 4.0], "target": [0.0, 1.0, 0.0], "fov": 50.0, "near": 0.01, "far": 2000.0},
+            },
+            "timeline_actions": [
+                {"time": 0.0, "action": "run", "target": "Arda", "params": {}},
+                {"time": 6.0, "action": "run", "target": "Arda", "params": {}},
+            ],
+            "notes": ["LLM generated"],
+        }
+        fenced_nested = f'```json\n{json.dumps(nested_plan)}\n```'
+        extracted = _extract_json(fenced_nested)
+        self.assertEqual(extracted, nested_plan)
+
+        # Bare nested JSON object (no fence)
+        bare_nested = json.dumps(nested_plan)
+        extracted = _extract_json(bare_nested)
+        self.assertEqual(extracted, nested_plan)
+
+        # JSON with braces inside string values should not break extraction
+        plan_with_braces_in_string = {
+            "entities": [{"name": "Arda", "kind": "character", "state_patch": {"notes": "Has {braces} inside"}, "locked_fields": []}],
+            "scene_updates": {},
+            "timeline_actions": [],
+            "notes": [],
+        }
+        fenced_with_braces = f'```json\n{json.dumps(plan_with_braces_in_string)}\n```'
+        extracted = _extract_json(fenced_with_braces)
+        self.assertEqual(extracted, plan_with_braces_in_string)
+
+    @override_settings(FILM_LLM_ENABLED=False)
+    def test_system_prompt_embeds_canonical_plan_schema(self):
+        """Verify _build_system_prompt embeds the actual PLAN_SCHEMA with correct kinds."""
+        from agent_app.film_planner_llm import _build_system_prompt
+
+        snapshot = {"entities": []}
+        prompt = _build_system_prompt(snapshot, source="prompt")
+
+        # Must contain the real WorldEntity.KIND_CHOICES enum values in the entities kind enum
+        required_kinds = {"character", "prop", "vehicle", "set", "sound", "image", "other"}
+        for kind in required_kinds:
+            self.assertIn(kind, prompt, f"System prompt must mention entity kind '{kind}'")
+
+        # Must NOT contain incorrect kinds from the old manual summary
+        # (light was never a valid WorldEntity kind)
+        excluded_kinds = {"light"}
+        for kind in excluded_kinds:
+            self.assertNotIn(kind, prompt, f"System prompt must not mention invalid kind '{kind}'")
+
+        # Must contain the action names from ACTION_TEMPLATES
+        from agent_app import entity_system
+        for action in entity_system.ACTION_TEMPLATES.keys():
+            self.assertIn(action, prompt, f"System prompt must mention action '{action}'")
+
+        # Must contain the playability rules for prompt
+        self.assertIn("RULES FOR PROMPT", prompt)
+        self.assertIn("motion action: walk, run, turn_left, turn_right", prompt)
+        self.assertIn("Continuity is DATA ONLY", prompt)
+        self.assertIn("JSON ONLY", prompt)
+
+        # Must contain continuity context
+        self.assertIn("CONTINUITY SNAPSHOT", prompt)
+
+        # For edit source, must contain edit-specific rules
+        edit_prompt = _build_system_prompt(snapshot, source="edit")
+        self.assertIn("RULES FOR EDIT", edit_prompt)
+        self.assertIn("Karakter <Name>", edit_prompt)
+        self.assertIn("Character <Name>", edit_prompt)
+
+        # The prompt must contain the canonical PLAN_SCHEMA serialized as JSON
+        # Check for key structural elements of the schema
+        self.assertIn('"type": "object"', prompt)
+        self.assertIn('"additionalProperties": false', prompt)
+        self.assertIn('"entities"', prompt)
+        self.assertIn('"scene_updates"', prompt)
+        self.assertIn('"timeline_actions"', prompt)
+        self.assertIn('"notes"', prompt)
+        self.assertIn('"suggestions"', prompt)
+
     @override_settings(FILM_LLM_ENABLED=False)
     def test_malformed_llm_output_returns_none(self):
         from agent_app.film_planner_llm import build_llm_plan

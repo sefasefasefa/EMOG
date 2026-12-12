@@ -310,23 +310,17 @@ def build_llm_plan(
 
 def _build_system_prompt(snapshot: dict, source: str) -> str:
     """Build the system prompt for the LLM planner."""
-    # Get action names from entity_system
+    # Lazy import to avoid circular import with film_planner
+    from agent_app.film_planner import PLAN_SCHEMA
     from agent_app import entity_system
     action_names = sorted(entity_system.ACTION_TEMPLATES.keys())
 
-    # Get schema description
+    # Embed the canonical PLAN_SCHEMA exactly as JSON
+    schema_json = json.dumps(PLAN_SCHEMA, indent=2, ensure_ascii=False)
+
     schema_lines = [
-        "PLAN_SCHEMA (all fields required, no additional properties allowed):",
-        "- entities: array of objects with:",
-        "    name (string, 1-200 chars), kind (enum: character/prop/sound/light/camera),",
-        "    state_patch (object, closed schema), locked_fields (array of strings)",
-        "- scene_updates: object with optional:",
-        "    name (string), environment (object), camera (object)",
-        "- timeline_actions: array of objects with:",
-        f"    time (number 0-36000), action (enum: {', '.join(action_names)}),",
-        "    target (string, must match an entity name in entities), params (object)",
-        "- notes: array of strings",
-        "- suggestions: optional array (max 3) of {name, kind, label}",
+        "PLAN_SCHEMA (canonical, all fields required, no additional properties allowed):",
+        schema_json,
     ]
 
     if source == "prompt":
@@ -396,67 +390,3 @@ def _verify_edit_entity_names(plan: dict, snapshot: dict, message: str) -> bool:
             return False
 
     return True
-
-
-def build_plan_or_fallback(
-    *,
-    message: str,
-    snapshot: dict,
-    shot: Any,
-    user: Any,
-    attachment_asset_ids: Optional[list] = None,
-    source: str = "prompt",
-) -> dict:
-    """Build a validated plan, trying built-in LLM first, then deterministic fallback.
-
-    This is the integration point that replaces the original build_plan_or_fallback
-    in film_planner.py when the built-in LLM is enabled and conditions are met.
-    """
-    # This function will be called from film_planner.py's build_plan_or_fallback
-    # after the custom planner and deterministic fallback are built.
-    # The actual integration is in film_planner.py, this is a helper.
-
-    from agent_app.film_planner import build_fallback_plan, validate_plan
-
-    # Build deterministic fallback first
-    fallback_plan = build_fallback_plan(message, snapshot, shot, source=source)
-
-    # Try built-in LLM only when all conditions are met
-    if (
-        getattr(settings, "FILM_LLM_ENABLED", False)
-        and shot is not None
-        and getattr(settings, "FILM_LLM_MODEL", None)
-        and getattr(settings, "OMNIROUTE", {}).get("API_KEY")
-        and (
-            (source == "prompt" and _is_scene_description_request(message))
-            or (source == "edit" and not fallback_plan.get("entities"))
-        )
-    ):
-        llm_plan = build_llm_plan(message=message, snapshot=snapshot, source=source)
-        if llm_plan is not None:
-            return llm_plan
-
-    # Validate fallback through existing path and preserve advisory suggestions
-    return fallback_plan
-
-
-def _is_scene_description_request(message: str) -> bool:
-    """Check if message is a generic scene description request.
-
-    Uses a fixed token vocabulary to avoid broad arbitrary-name inference.
-    """
-    if not isinstance(message, str):
-        return False
-    folded = message.casefold()
-
-    # Same tokens as in film_planner.py
-    scene_tokens = (
-        "film", "sahne", "senaryo", "seneryo", "seneryoyu",
-        "kamera", "mekan", "ortam",
-        "scene", "storyboard", "shot", "camera", "environment",
-    )
-
-    for token in scene_tokens:
-        if re.search(rf"(?<!\w){re.escape(token)}", folded):
-            return True
-    return False
