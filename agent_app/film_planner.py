@@ -1812,6 +1812,11 @@ def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
         timeline, action_entity_ids = _apply_timeline_actions(
             scene, clean["timeline_actions"], bindings
         )
+        # The shot must stay playable on its own: its duration always mirrors
+        # the applied timeline.  normalize_timeline supplies a valid default
+        # duration even when the plan brings no scene timeline of its own, so
+        # the assignment is unconditional.
+        shot.duration_sec = float(timeline["duration"])
 
         continuity_ids = updated_entity_ids + [
             entity_id
@@ -1827,7 +1832,7 @@ def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
         )
         shot.continuity_snapshot = continuity
         shot.scene = scene
-        update_fields = ["scene", "continuity_snapshot", "updated_at"]
+        update_fields = ["scene", "continuity_snapshot", "duration_sec", "updated_at"]
         if message is not None:
             shot.prompt = message
             shot.summary = message

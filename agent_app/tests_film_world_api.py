@@ -901,6 +901,7 @@ class FilmWorldApiTests(TransactionTestCase):
         self.assertFalse(entity.revisions.exists())
 
 
+@override_settings(FILM_LLM_ENABLED=False)
 class FilmDescribeEditApiTests(TransactionTestCase):
     """Describe/edit requests must produce validated, playable shot updates."""
 
@@ -1105,6 +1106,51 @@ class FilmDescribeEditApiTests(TransactionTestCase):
         self.assertEqual(str(self.shot.scene_id), body["scene"]["id"])
         revision = self.entity.revisions.get(shot=self.shot)
         self.assertEqual(revision.source, "prompt")
+
+    @override_settings(FILM_LLM_ENABLED=False)
+    def test_generic_scene_description_creates_playable_motion(self):
+        from agent_app import entity_system
+
+        message = "bir bakkalcinin filmini yap seneryoyu sen oluştur"
+
+        resp = self._post("describe", {"message": message})
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        body = resp.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(len(body["updated_entity_ids"]), 1)
+        entity = WorldEntity.objects.get(
+            project=self.project, canonical_name="Ana Karakter"
+        )
+        self.assertEqual(body["updated_entity_ids"], [str(entity.id)])
+        binding = SceneBinding.objects.get(scene=self.scene, world_entity=entity)
+        node = binding.node
+        self.assertIsNotNone(node)
+        self.assertEqual(node.scene_id, self.scene.id)
+
+        timeline = body["timeline"]
+        keyframes = timeline["keyframes"]
+        self.assertGreaterEqual(len(keyframes), 2)
+        self.assertGreaterEqual(
+            len({keyframe["time"] for keyframe in keyframes}), 2
+        )
+        self.assertEqual({keyframe["action"] for keyframe in keyframes}, {"run"})
+        self.assertEqual(
+            {keyframe["target"] for keyframe in keyframes}, {"Ana Karakter"}
+        )
+
+        at_start = entity_system.timeline_state_at(timeline, 0.0)
+        at_later = entity_system.timeline_state_at(timeline, 3.0)
+        start_x = at_start["nodes"][str(node.id)]["transform"]["position"][0]
+        later_x = at_later["nodes"][str(node.id)]["transform"]["position"][0]
+        self.assertNotEqual(start_x, later_x)
+
+        self.shot.refresh_from_db()
+        self.assertGreater(self.shot.duration_sec, 0)
+        self.assertEqual(self.shot.duration_sec, timeline["duration"])
+        self.assertEqual(self.shot.prompt, message)
+        self.assertEqual(self.shot.summary, message)
+        self.assertEqual(self.shot.status, "ready")
 
     def test_representation_write_failure_is_visible_without_failing_the_plan(self):
         message = "Karakter Elif kırmızı tişört giyiyor"

@@ -120,7 +120,12 @@ class FilmVisualRuleTests(SimpleTestCase):
         self.assertEqual([round(v, 3) for v in skin], [0.2, 0.1, 0.1, 1.0])
 
 
+@override_settings(FILM_LLM_ENABLED=False)
 class FilmVisualDatabaseTests(TestCase):
+    """These tests drive the describe endpoint with narrow deterministic
+    messages, so the built-in LLM planner stays disabled and no test can
+    reach a live provider."""
+
     def setUp(self):
         self.user = User.objects.create(
             email="film-visual@example.com", username="film-visual"

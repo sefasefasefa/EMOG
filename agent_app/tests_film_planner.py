@@ -1038,6 +1038,9 @@ class FilmPlannerApplyTests(TestCase):
         mid_position = at_mid["nodes"][str(node.id)]["transform"]["position"]
         self.assertNotEqual(start_position[0], mid_position[0])
 
+        self.shot1.refresh_from_db()
+        self.assertEqual(self.shot1.duration_sec, result["timeline"]["duration"])
+
     def test_apply_plan_reuses_entity_across_shots_and_binds_stable_identity(self):
         from agent_app.film_planner import apply_plan
 
