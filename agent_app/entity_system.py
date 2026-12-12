@@ -753,6 +753,7 @@ ACTION_TEMPLATES = {
         "type": "animation",
         "targets": ["upper_leg_l", "lower_leg_l", "upper_leg_r", "lower_leg_r"],
         "pose_delta": {"upper_leg_l": {"rotation": [0.4, 0, 0]}, "lower_leg_l": {"rotation": [-0.2, 0, 0]}, "upper_leg_r": {"rotation": [-0.4, 0, 0]}, "lower_leg_r": {"rotation": [0.2, 0, 0]}},
+        "transform_delta": {"position": [0.5, 0.0, 0.0]},
         "duration": 1.0,
     },
     "run": {
@@ -760,6 +761,7 @@ ACTION_TEMPLATES = {
         "type": "animation",
         "targets": ["upper_leg_l", "lower_leg_l", "upper_leg_r", "lower_leg_r", "spine_02"],
         "pose_delta": {"upper_leg_l": {"rotation": [0.7, 0, 0]}, "lower_leg_l": {"rotation": [-0.4, 0, 0]}, "upper_leg_r": {"rotation": [-0.7, 0, 0]}, "lower_leg_r": {"rotation": [0.4, 0, 0]}, "spine_02": {"rotation": [0.15, 0, 0]}},
+        "transform_delta": {"position": [1.0, 0.0, 0.0]},
         "physics_impulse": {"enabled": True, "force": [0, 0, 1.5], "duration": 0.6},
         "duration": 0.8,
     },

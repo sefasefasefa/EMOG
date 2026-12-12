@@ -71,6 +71,8 @@ class EntitySystemHelpersTests(TestCase):
         self.assertIsNotNone(action)
         self.assertEqual(new_comps["animation"].get("active_action"), "walk")
         self.assertTrue(isinstance(new_comps["animation"].get("pose"), dict))
+        # walk should change transform.position[0] by +0.5
+        self.assertAlmostEqual(new_comps["transform"]["position"][0], 0.5, places=5)
 
         new_comps2, action2 = entity_system.apply_action_to_components(new_comps, "idle")
         self.assertIsNotNone(action2)

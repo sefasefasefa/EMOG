@@ -974,6 +974,76 @@ def _fallback_name(message, folded, snapshot):
     return None, False
 
 
+# Vocabulary for detecting generic scene description requests.
+# Matches at word starts and allows Turkish suffixes where needed.
+_SCENE_DESCRIPTION_TOKENS = (
+    # Turkish
+    "film",
+    "sahne",
+    "senaryo",
+    "seneryo",
+    "seneryoyu",
+    "kamera",
+    "mekan",
+    "ortam",
+    # English
+    "film",
+    "scene",
+    "storyboard",
+    "shot",
+    "camera",
+    "environment",
+)
+
+
+def _is_scene_description_request(message: str) -> bool:
+    """Return True if the message is a generic scene/film creation request.
+
+    Uses a fixed token vocabulary to avoid broad arbitrary-name inference.
+    """
+    if not isinstance(message, str):
+        return False
+    folded = message.casefold()
+    for token in _SCENE_DESCRIPTION_TOKENS:
+        # Match at word start, allow Turkish suffixes (e.g., "seneryoyu" -> "seneryo")
+        if re.search(rf"(?<!\w){re.escape(token)}", folded):
+            return True
+    return False
+
+
+def _fallback_scene_target_name(message: str, folded: str, snapshot: dict) -> str:
+    """Resolve the target entity name for a generic scene description.
+
+    Precedence:
+    1. Exact boundary-safe match of a kind == "character" in continuity.
+    2. Explicit "Karakter <Name>" / equivalent context match.
+    3. Otherwise the literal "Ana Karakter".
+    """
+    # 1. Exact boundary-safe match of a character in continuity
+    entities = snapshot.get("entities", [])
+    if isinstance(entities, list):
+        for entity in entities:
+            if not isinstance(entity, dict):
+                continue
+            if entity.get("kind") == "character":
+                name = entity.get("name") or entity.get("canonical_name")
+                if isinstance(name, str) and name.strip():
+                    pattern = (
+                        rf"(?<!\w){re.escape(name.casefold())}"
+                        rf"{_NAME_SUFFIX_PATTERN}(?!\w)"
+                    )
+                    if re.search(pattern, folded):
+                        return name.strip()
+
+    # 2. Explicit "Karakter <Name>" / equivalent context match
+    context_match = _CHARACTER_CONTEXT_RE.search(message)
+    if context_match:
+        return context_match.group(1)
+
+    # 3. Default neutral name
+    return "Ana Karakter"
+
+
 _SUGGESTION_STOPWORDS = frozenset({
     "the", "a", "an", "in", "on", "at", "i", "im", "my", "and", "but", "then",
     "when", "while", "after", "before", "bright", "light", "dark", "camera",
@@ -1018,9 +1088,16 @@ def build_fallback_suggestions(message, snapshot):
     return suggestions
 
 
-def build_fallback_plan(message, snapshot, shot):
-    """Build a small offline plan for common name/color/phone instructions."""
-    del shot  # The fallback intentionally needs no database or external service.
+def build_fallback_plan(message, snapshot, shot, *, source="prompt"):
+    """Build a small offline plan for common name/color/phone instructions.
+
+    When ``source == "prompt"`` and the message is a generic scene description
+    request, a playable scene plan with environment, camera, and motion actions
+    is produced.  When ``source == "edit"``, only the narrow edit behaviour is
+    preserved (no neutral entity or generic scene actions are created).
+    """
+    # shot is intentionally unused for the deterministic fallback path; it is
+    # only needed to read the timeline duration when building a generic scene.
     if not isinstance(message, str):
         raise ValueError("message must be a string")
     if not isinstance(snapshot, dict):
@@ -1039,20 +1116,68 @@ def build_fallback_plan(message, snapshot, shot):
 
     name, explicit_context = _fallback_name(message, folded, snapshot)
     entities = []
-    # Without a recognized edit the fallback must not invent a world change;
-    # only an explicit "Karakter <name>" may introduce an entity.  A
-    # recognized edit without a known or explicit target is dropped as well,
-    # so no arbitrary capitalized word can become a canonical entity.
-    if name and (patch or explicit_context):
+    timeline_actions = []
+    scene_updates = {}
+    notes = []
+
+    # Generic scene description fallback (only for prompt source)
+    if source == "prompt" and _is_scene_description_request(message):
+        target_name = _fallback_scene_target_name(message, folded, snapshot)
         entities.append(
-            {"name": name, "kind": "character", "state_patch": patch}
+            {"name": target_name, "kind": "character", "state_patch": {}}
         )
+        # Environment update
+        scene_updates["environment"] = {
+            "preset": "indoor",
+            "background": [0.1, 0.1, 0.15, 1.0],
+            "ambient_intensity": 0.8,
+        }
+        # Camera update
+        scene_updates["camera"] = {
+            "position": [3.0, 2.0, 4.0],
+            "target": [0.0, 1.0, 0.0],
+            "fov": 50.0,
+            "near": 0.01,
+            "far": 2000.0,
+        }
+        # Two run actions at time 0 and at 60% of timeline duration
+        timeline_duration = 10.0
+        if shot is not None:
+            try:
+                scene_settings = getattr(shot, "scene", None)
+                if scene_settings is not None:
+                    settings_dict = getattr(scene_settings, "settings", None)
+                    if isinstance(settings_dict, dict):
+                        timeline = settings_dict.get("timeline")
+                        if isinstance(timeline, dict):
+                            dur = timeline.get("duration")
+                            if isinstance(dur, (int, float)):
+                                timeline_duration = float(dur)
+            except Exception:
+                pass
+        # Normalize second time to stay strictly below a duration of 0.1 seconds
+        t1 = 0.0
+        t2 = timeline_duration * 0.6
+        if timeline_duration <= 0.1:
+            t2 = timeline_duration * 0.6
+        timeline_actions = [
+            {"time": t1, "action": "run", "target": target_name, "params": {}},
+            {"time": t2, "action": "run", "target": target_name, "params": {}},
+        ]
+        notes.append("Generic scene description: created playable scene with motion")
+    else:
+        # Preserve the existing narrow edit behaviour exactly
+        if name and (patch or explicit_context):
+            entities.append(
+                {"name": name, "kind": "character", "state_patch": patch}
+            )
+
     return validate_plan(
         {
             "entities": entities,
-            "scene_updates": {},
-            "timeline_actions": [],
-            "notes": [],
+            "scene_updates": scene_updates,
+            "timeline_actions": timeline_actions,
+            "notes": notes,
             "suggestions": build_fallback_suggestions(message, snapshot),
         }
     )

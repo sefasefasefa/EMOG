@@ -671,6 +671,101 @@ class FilmPlannerValidationTests(SimpleTestCase):
 
         self.assertEqual(plan["suggestions"], [])
 
+    # --- Step 1: Deterministic fallback regression tests ---
+    
+    def test_fallback_scene_description_creates_playable_motion_plan(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        plan = build_fallback_plan(
+            "bir bakkalcinin filmini yap seneryoyu sen oluştur",
+            {"entities": []},
+            None,
+            source="prompt",
+        )
+
+        self.assertEqual(
+            plan["entities"],
+            [{"name": "Ana Karakter", "kind": "character", "state_patch": {}}],
+        )
+        self.assertTrue(plan["scene_updates"]["environment"])
+        self.assertTrue(plan["scene_updates"]["camera"])
+        self.assertEqual(len(plan["timeline_actions"]), 2)
+        for action in plan["timeline_actions"]:
+            self.assertEqual(action["action"], "run")
+            self.assertEqual(action["target"], "Ana Karakter")
+            self.assertEqual(action["params"], {})
+        self.assertEqual(plan["timeline_actions"][0]["time"], 0.0)
+        self.assertEqual(plan["timeline_actions"][1]["time"], 6.0)
+
+    def test_fallback_scene_description_does_not_create_neutral_entity_for_edit(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        plan = build_fallback_plan(
+            "bir bakkalcinin filmini yap seneryoyu sen oluştur",
+            {"entities": []},
+            None,
+            source="edit",
+        )
+
+        self.assertEqual(plan["entities"], [])
+        self.assertEqual(plan["timeline_actions"], [])
+
+    def test_fallback_scene_description_reuses_matching_continuity_character(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        snapshot = {
+            "entities": [
+                {"id": "entity-1", "name": "Arda", "kind": "character", "state": {}},
+            ]
+        }
+        plan = build_fallback_plan(
+            "Arda için film sahnesi oluştur",
+            snapshot,
+            None,
+            source="prompt",
+        )
+
+        self.assertEqual(len(plan["entities"]), 1)
+        self.assertEqual(plan["entities"][0]["name"], "Arda")
+
+    def test_fallback_scene_description_uses_explicit_character_name(self):
+        from agent_app.film_planner import build_fallback_plan
+
+        plan = build_fallback_plan(
+            "Karakter Elif için film sahnesi oluştur",
+            {"entities": []},
+            None,
+            source="prompt",
+        )
+
+        self.assertEqual(len(plan["entities"]), 1)
+        self.assertEqual(plan["entities"][0]["name"], "Elif")
+
+    def test_fallback_scene_description_keeps_two_keyframes_inside_short_timeline(self):
+        from agent_app.film_planner import build_fallback_plan
+        from unittest.mock import MagicMock
+
+        # Create a mock shot with a short timeline duration (0.2 seconds)
+        shot = MagicMock()
+        shot.scene = MagicMock()
+        shot.scene.settings = {"timeline": {"duration": 0.2}}
+
+        plan = build_fallback_plan(
+            "bir bakkalcinin filmini yap seneryoyu sen oluştur",
+            {"entities": []},
+            shot,
+            source="prompt",
+        )
+
+        self.assertEqual(len(plan["timeline_actions"]), 2)
+        t0 = plan["timeline_actions"][0]["time"]
+        t1 = plan["timeline_actions"][1]["time"]
+        self.assertNotEqual(t0, t1)
+        self.assertTrue(0.0 <= t0 <= 0.2)
+        self.assertTrue(0.0 <= t1 <= 0.2)
+        # The later time should be at 60% of 0.2 = 0.12
+        self.assertAlmostEqual(max(t0, t1), 0.12, places=5)
+
     def test_a_configured_planner_also_gets_advisory_suggestions(self):
         from agent_app.film_planner import build_plan_or_fallback
 
@@ -1526,3 +1621,35 @@ class FilmPlannerApplyTests(TestCase):
         self.assertEqual(result["scene"]["id"], str(self.shot1.scene_id))
         self.assertEqual(result["scene"]["nodes"], [])
         self.assertIn("tracks", result["timeline"])
+
+    def test_generic_scene_fallback_has_interpolated_character_motion(self):
+        from agent_app.film_planner import apply_plan, build_fallback_plan
+        from agent_app import entity_system
+
+        # Build the fallback plan for the reported sentence with the test shot's ten-second scene timeline
+        plan = build_fallback_plan(
+            "bir bakkalcinin filmini yap seneryoyu sen oluştur",
+            {"entities": []},
+            self.shot1,
+            source="prompt",
+        )
+
+        # Apply it with apply_plan
+        result = apply_plan(plan, project=self.project, shot=self.shot1, user=self.user)
+
+        # Assert one canonical WorldEntity named Ana Karakter, one SceneBinding, and two timeline keyframes exist
+        self.assertEqual(WorldEntity.objects.count(), 1)
+        entity = WorldEntity.objects.get()
+        self.assertEqual(entity.canonical_name, "Ana Karakter")
+        self.assertEqual(SceneBinding.objects.count(), 1)
+        self.assertEqual(len(result["timeline"]["keyframes"]), 2)
+
+        # Call entity_system.timeline_state_at at time 0.0 and 3.0
+        state_at_0 = entity_system.timeline_state_at(result["timeline"], 0.0)
+        state_at_3 = entity_system.timeline_state_at(result["timeline"], 3.0)
+
+        # Assert the node's interpolated transform.position[0] differs between the two samples
+        node_id = str(result["scene"]["nodes"][0]["id"])
+        pos_0 = state_at_0["nodes"][node_id]["transform"]["position"][0]
+        pos_3 = state_at_3["nodes"][node_id]["transform"]["position"][0]
+        self.assertNotEqual(pos_0, pos_3)
