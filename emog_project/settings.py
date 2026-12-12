@@ -694,6 +694,16 @@ FASTEST_MODEL = os.environ.get("NVIDIA_FASTEST_MODEL") or (
 )
 OMNIROUTE_DEFAULT_MODEL = os.environ.get("NVIDIA_DEFAULT_MODEL") or NVIDIA_TASK_MODELS.get("default") or FASTEST_MODEL
 
+# Film World LLM planner: the built-in strict planner is tried first for scene
+# descriptions (and for edits the deterministic fallback cannot resolve) and
+# safely falls back to the deterministic offline plan on any provider,
+# parsing or validation failure.  The model default must stay declared after
+# OMNIROUTE_DEFAULT_MODEL is available.
+FILM_LLM_ENABLED = os.environ.get("FILM_LLM_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}
+FILM_LLM_MODEL = os.environ.get("FILM_LLM_MODEL", OMNIROUTE_DEFAULT_MODEL)
+FILM_LLM_TIMEOUT = int(os.environ.get("FILM_LLM_TIMEOUT", "20"))
+FILM_LLM_MAX_TOKENS = int(os.environ.get("FILM_LLM_MAX_TOKENS", "4096"))
+
 # Default tier (can be overridden by env var)
 NVIDIA_DEFAULT_TIER = os.environ.get("NVIDIA_DEFAULT_TIER", FASTEST_TIER or "standard")
 

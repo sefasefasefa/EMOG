@@ -7,6 +7,7 @@ transaction so a rejected plan cannot leave a partially edited scene behind.
 
 import copy
 import inspect
+import logging
 import math
 import re
 from uuid import UUID
@@ -35,6 +36,8 @@ from .models import (
     WorldEntity,
     WorldEntityStateRevision,
 )
+
+logger = logging.getLogger(__name__)
 
 
 _TEXT_OR_NULL = {"type": ["string", "null"]}
@@ -1227,10 +1230,49 @@ def _planner_accepts_keyword(planner, keyword):
     )
 
 
+_PLANNING_SOURCES = ("prompt", "edit")
+
+
+def _built_in_llm_plan(*, message, snapshot, shot, source, fallback_plan):
+    """Return the built-in LLM plan when this request may use it, else ``None``.
+
+    The built-in planner is only attempted for complete Film World requests
+    (``shot`` is set) with a configured provider, and only where the
+    deterministic fallback cannot already answer narrowly: generic scene
+    descriptions for prompt sources, and edits for which the fallback found
+    no entity to edit.  This ordering keeps narrow deterministic edits fast
+    and prevents a provider outage from turning a known edit into a failed
+    request.
+    """
+    if not getattr(settings, "FILM_LLM_ENABLED", False):
+        return None
+    if shot is None:
+        return None
+    omni = getattr(settings, "OMNIROUTE", None) or {}
+    api_key = omni.get("API_KEY") if isinstance(omni, dict) else None
+    model = getattr(settings, "FILM_LLM_MODEL", "") or ""
+    if not model or not api_key:
+        return None
+    if source == "prompt":
+        if not _is_scene_description_request(message):
+            return None
+    elif fallback_plan.get("entities"):
+        # A deterministic edit already resolved a known entity.
+        return None
+
+    from .film_planner_llm import build_llm_plan
+
+    return build_llm_plan(message=message, snapshot=snapshot, source=source)
+
+
 def build_plan_or_fallback(
-    *, message, snapshot, shot, user, attachment_asset_ids=None
+    *, message, snapshot, shot, user, attachment_asset_ids=None, source="prompt"
 ):
     """Build a validated plan, using the deterministic offline fallback.
+
+    ``source`` is keyword-only and must be exactly ``"prompt"`` or ``"edit"``;
+    it selects which playability rules apply and is forwarded to the
+    deterministic fallback and to custom planners whose signature accepts it.
 
     ``attachment_asset_ids`` carries the canonical ids of the attachments the
     caller already validated (owner and project scoped).  The deterministic
@@ -1239,39 +1281,65 @@ def build_plan_or_fallback(
     this option keep working unchanged.
 
     ``FILM_PLANNER`` may point to a callable planner for deployments that
-    provide one.  Its output is never trusted directly: the same strict
-    validator used by the offline path is applied before it can reach the
-    world write path.
+    provide one; it always has precedence over the built-in LLM planner.  Its
+    output is never trusted directly: the same strict validator used by the
+    offline path is applied before it can reach the world write path.
+
+    Without a custom planner, the deterministic fallback is built first and
+    the built-in LLM planner (``agent_app.film_planner_llm``) is attempted
+    only for requests it can actually improve; when it fails or returns
+    nothing, the fallback is used unchanged.
     """
+    if source not in _PLANNING_SOURCES:
+        raise ValueError("source must be 'prompt' or 'edit'")
     normalized_ids = _normalize_attachment_asset_ids(attachment_asset_ids)
     planner = getattr(settings, "FILM_PLANNER", None)
-    if planner is None:
-        return build_fallback_plan(message, snapshot, shot)
+    if planner is not None:
+        if not callable(planner):
+            raise ValueError("FILM_PLANNER must be callable")
+        planner_kwargs = {
+            "message": message,
+            "snapshot": snapshot,
+            "shot": shot,
+            "user": user,
+        }
+        if normalized_ids is not None and _planner_accepts_keyword(
+            planner, "attachment_asset_ids"
+        ):
+            planner_kwargs["attachment_asset_ids"] = normalized_ids
+        if _planner_accepts_keyword(planner, "source"):
+            planner_kwargs["source"] = source
+        try:
+            plan = planner(**planner_kwargs)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("film planner failed") from exc
+        plan = validate_plan(plan)
+        if not plan.get("suggestions"):
+            suggestions = build_fallback_suggestions(message, snapshot)
+            if suggestions:
+                plan = validate_plan({**plan, "suggestions": suggestions})
+        return plan
 
-    if not callable(planner):
-        raise ValueError("FILM_PLANNER must be callable")
-    planner_kwargs = {
-        "message": message,
-        "snapshot": snapshot,
-        "shot": shot,
-        "user": user,
-    }
-    if normalized_ids is not None and _planner_accepts_keyword(
-        planner, "attachment_asset_ids"
-    ):
-        planner_kwargs["attachment_asset_ids"] = normalized_ids
-    try:
-        plan = planner(**planner_kwargs)
-    except ValueError:
-        raise
-    except Exception as exc:
-        raise ValueError("film planner failed") from exc
-    plan = validate_plan(plan)
-    if not plan.get("suggestions"):
-        suggestions = build_fallback_suggestions(message, snapshot)
-        if suggestions:
-            plan = validate_plan({**plan, "suggestions": suggestions})
-    return plan
+    fallback_plan = build_fallback_plan(message, snapshot, shot, source=source)
+    llm_plan = _built_in_llm_plan(
+        message=message,
+        snapshot=snapshot,
+        shot=shot,
+        source=source,
+        fallback_plan=fallback_plan,
+    )
+    if llm_plan is not None:
+        try:
+            # The built-in adapter already validated its plan; this pass keeps
+            # every planner result behind the same strict gate.
+            return validate_plan(llm_plan)
+        except (TypeError, ValueError) as exc:
+            logger.warning("Built-in LLM plan failed validation: %s", exc)
+    # build_fallback_plan already validated its own output; this explicit pass
+    # keeps every planner result behind the same strict validator.
+    return validate_plan(fallback_plan)
 
 
 def _ownership_and_scene(project, shot, user, scene_updates):
