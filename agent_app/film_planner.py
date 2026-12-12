@@ -1227,7 +1227,7 @@ def _planner_accepts_keyword(planner, keyword):
 
 
 def build_plan_or_fallback(
-    *, message, snapshot, shot, user, attachment_asset_ids=None
+    *, message, snapshot, shot, user, attachment_asset_ids=None, source="prompt"
 ):
     """Build a validated plan, using the deterministic offline fallback.
 
@@ -1241,36 +1241,68 @@ def build_plan_or_fallback(
     provide one.  Its output is never trusted directly: the same strict
     validator used by the offline path is applied before it can reach the
     world write path.
+
+    ``source`` must be "prompt" (scene creation) or "edit" (targeted edit).
     """
+    # Validate source before any planner is invoked
+    if source not in ("prompt", "edit"):
+        raise ValueError(f"unsupported source: {source!r}")
+
     normalized_ids = _normalize_attachment_asset_ids(attachment_asset_ids)
     planner = getattr(settings, "FILM_PLANNER", None)
-    if planner is None:
-        return build_fallback_plan(message, snapshot, shot)
 
-    if not callable(planner):
-        raise ValueError("FILM_PLANNER must be callable")
-    planner_kwargs = {
-        "message": message,
-        "snapshot": snapshot,
-        "shot": shot,
-        "user": user,
-    }
-    if normalized_ids is not None and _planner_accepts_keyword(
-        planner, "attachment_asset_ids"
+    # Custom planner branch - keep it first for deployment overrides
+    if planner is not None:
+        if not callable(planner):
+            raise ValueError("FILM_PLANNER must be callable")
+        planner_kwargs = {
+            "message": message,
+            "snapshot": snapshot,
+            "shot": shot,
+            "user": user,
+        }
+        # Forward source only to compatible custom planners
+        if _planner_accepts_keyword(planner, "source"):
+            planner_kwargs["source"] = source
+        if normalized_ids is not None and _planner_accepts_keyword(
+            planner, "attachment_asset_ids"
+        ):
+            planner_kwargs["attachment_asset_ids"] = normalized_ids
+        try:
+            plan = planner(**planner_kwargs)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("film planner failed") from exc
+        plan = validate_plan(plan)
+        if not plan.get("suggestions"):
+            suggestions = build_fallback_suggestions(message, snapshot)
+            if suggestions:
+                plan = validate_plan({**plan, "suggestions": suggestions})
+        return plan
+
+    # No custom planner: build deterministic fallback first
+    fallback_plan = build_fallback_plan(message, snapshot, shot, source=source)
+
+    # Attempt built-in LLM only when all conditions are met
+    if (
+        getattr(settings, "FILM_LLM_ENABLED", False)
+        and shot is not None
+        and getattr(settings, "FILM_LLM_MODEL", None)
+        and getattr(settings, "OMNIROUTE", {}).get("API_KEY")
+        and (
+            (source == "prompt" and _is_scene_description_request(message))
+            or (source == "edit" and not fallback_plan.get("entities"))
+        )
     ):
-        planner_kwargs["attachment_asset_ids"] = normalized_ids
-    try:
-        plan = planner(**planner_kwargs)
-    except ValueError:
-        raise
-    except Exception as exc:
-        raise ValueError("film planner failed") from exc
-    plan = validate_plan(plan)
-    if not plan.get("suggestions"):
-        suggestions = build_fallback_suggestions(message, snapshot)
-        if suggestions:
-            plan = validate_plan({**plan, "suggestions": suggestions})
-    return plan
+        from agent_app.film_planner_llm import build_llm_plan
+
+        llm_plan = build_llm_plan(message=message, snapshot=snapshot, source=source)
+        if llm_plan is not None:
+            return llm_plan
+
+    # Validate fallback through existing path and preserve advisory suggestions
+    return fallback_plan
 
 
 def _ownership_and_scene(project, shot, user, scene_updates):
