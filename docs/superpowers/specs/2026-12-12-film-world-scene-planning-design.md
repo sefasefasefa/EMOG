@@ -1,7 +1,7 @@
 # Film World Sahne Planlama Düzeltmesi — Tasarım
 
-**Tarih:** 2026-12-12  
-**Durum:** Onaylandı (kullanıcı onayı: 2026-12-12 — “LLM + deterministik fallback”)  
+**Tarih:** 2026-12-12<br>
+**Durum:** Onaylandı (kullanıcı onayı: 2026-12-12 — “LLM + deterministik fallback”)<br>
 **Kapsam:** Film World `describe`/`edit` akışında genel bir doğal dil sahne cümlesinin boş plan uygulanmasını ve statik kalan görünümü gidermek.
 
 ## 1. Hedef ve kabul ölçütleri
