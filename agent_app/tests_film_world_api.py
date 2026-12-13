@@ -1682,6 +1682,98 @@ class FilmDescribeEditApiTests(TransactionTestCase):
         self.assertEqual(len(snapshot["recent_shots"]), 5)
         self.assertEqual(planner.call_args.kwargs["message"], message)
 
+    def test_describe_endpoint_forwards_source_prompt(self):
+        """Describe route must call build_plan_or_fallback with source='prompt'."""
+        with mock.patch.object(
+            film_views,
+            "build_plan_or_fallback",
+            create=True,
+            return_value=self._empty_plan(),
+        ) as planner:
+            resp = self._post("describe", {"message": "Arda runs"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(planner.call_args.kwargs["source"], "prompt")
+
+    def test_edit_endpoint_forwards_source_edit(self):
+        """Edit route must call build_plan_or_fallback with source='edit'."""
+        second_scene = Scene.objects.create(user=self.user, name="Second scene")
+        second_shot = FilmShot.objects.create(
+            project=self.project,
+            sequence=self.sequence,
+            scene=second_scene,
+            order=2,
+            title="Shot 2",
+        )
+        with mock.patch.object(
+            film_views,
+            "build_plan_or_fallback",
+            create=True,
+            return_value=self._empty_plan(),
+        ) as planner:
+            resp = self._post("edit", {"message": "Arda walks"}, shot=second_shot)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(planner.call_args.kwargs["source"], "edit")
+
+    def test_generic_scene_description_creates_playable_motion(self):
+        """The exact regression sentence produces a playable scene with motion."""
+        from agent_app import entity_system
+
+        message = "bir bakkalcinin filmini yap seneryoyu sen oluştur"
+        resp = self._post("describe", {"message": message})
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        body = resp.json()
+        self.assertTrue(body["ok"])
+
+        # One canonical entity created
+        self.assertEqual(len(body["updated_entity_ids"]), 1)
+        entity_id = body["updated_entity_ids"][0]
+        entity = WorldEntity.objects.get(project=self.project, canonical_name="Ana Karakter")
+        self.assertEqual(str(entity.id), entity_id)
+
+        # Scene has a node and binding for that entity
+        scene_data = body["scene"]
+        self.assertEqual(len(scene_data["nodes"]), 1)
+        node = scene_data["nodes"][0]
+        node_id = node["id"]
+        binding = SceneBinding.objects.get(scene=self.shot.scene, world_entity=entity)
+        self.assertEqual(str(binding.node_id), node_id)
+        self.assertEqual(binding.world_entity_id, entity.id)
+
+        # Timeline has at least two keyframes with distinct times
+        timeline = body["timeline"]
+        keyframes = timeline["keyframes"]
+        self.assertGreaterEqual(len(keyframes), 2)
+        times = [kf["time"] for kf in keyframes]
+        self.assertGreater(len(set(times)), 1)
+
+        # Keyframe actions include at least two "run" with distinct times targeting the character
+        run_keyframes = [kf for kf in keyframes if kf["action"] == "run"]
+        self.assertGreaterEqual(len(run_keyframes), 2)
+        run_times = [kf["time"] for kf in run_keyframes]
+        self.assertGreater(len(set(run_times)), 1)
+        for kf in run_keyframes:
+            self.assertEqual(kf["target"], "Ana Karakter")
+
+        # timeline_state_at at t=0.0 and t=3.0 produce different node x positions
+        state_at_0 = entity_system.timeline_state_at(timeline, 0.0)
+        state_at_3 = entity_system.timeline_state_at(timeline, 3.0)
+        pos_0 = state_at_0["nodes"][node_id]["transform"]["position"][0]
+        pos_3 = state_at_3["nodes"][node_id]["transform"]["position"][0]
+        self.assertNotEqual(pos_0, pos_3)
+
+        # Refresh shot to get updated duration_sec from the database
+        self.shot.refresh_from_db()
+
+        # Shot duration matches timeline duration and is > 0
+        self.assertEqual(self.shot.duration_sec, timeline["duration"])
+        self.assertGreater(self.shot.duration_sec, 0)
+
+        # Shot prompt and summary equal the exact request text
+        self.assertEqual(self.shot.prompt, message)
+        self.assertEqual(self.shot.summary, message)
+        self.assertEqual(self.shot.status, "ready")
+
 
 class FilmSuggestionApplyApiTests(TransactionTestCase):
     """Approved suggestions create canonical entities only on explicit POST."""

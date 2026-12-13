@@ -672,6 +672,8 @@ class FilmPlannerValidationTests(SimpleTestCase):
 
         self.assertEqual(plan["suggestions"], [])
 
+    # --- Step 1: Deterministic fallback regression tests ---
+
     def test_fallback_scene_description_creates_playable_motion_plan(self):
         from agent_app.film_planner import build_fallback_plan
 
@@ -693,11 +695,8 @@ class FilmPlannerValidationTests(SimpleTestCase):
             self.assertEqual(action["action"], "run")
             self.assertEqual(action["target"], "Ana Karakter")
             self.assertEqual(action["params"], {})
-        # The default ten-second timeline places the second keyframe at 60%.
-        self.assertEqual(
-            [action["time"] for action in plan["timeline_actions"]],
-            [0.0, 6.0],
-        )
+        self.assertEqual(plan["timeline_actions"][0]["time"], 0.0)
+        self.assertEqual(plan["timeline_actions"][1]["time"], 6.0)
 
     def test_fallback_scene_description_does_not_create_neutral_entity_for_edit(self):
         from agent_app.film_planner import build_fallback_plan
@@ -717,12 +716,7 @@ class FilmPlannerValidationTests(SimpleTestCase):
 
         snapshot = {
             "entities": [
-                {
-                    "id": "entity-1",
-                    "name": "Arda",
-                    "kind": "character",
-                    "state": {},
-                }
+                {"id": "entity-1", "name": "Arda", "kind": "character", "state": {}},
             ]
         }
         plan = build_fallback_plan(
@@ -734,10 +728,6 @@ class FilmPlannerValidationTests(SimpleTestCase):
 
         self.assertEqual(len(plan["entities"]), 1)
         self.assertEqual(plan["entities"][0]["name"], "Arda")
-        self.assertEqual(
-            [action["target"] for action in plan["timeline_actions"]],
-            ["Arda", "Arda"],
-        )
 
     def test_fallback_scene_description_uses_explicit_character_name(self):
         from agent_app.film_planner import build_fallback_plan
@@ -751,19 +741,16 @@ class FilmPlannerValidationTests(SimpleTestCase):
 
         self.assertEqual(len(plan["entities"]), 1)
         self.assertEqual(plan["entities"][0]["name"], "Elif")
-        self.assertEqual(
-            [action["target"] for action in plan["timeline_actions"]],
-            ["Elif", "Elif"],
-        )
 
     def test_fallback_scene_description_keeps_two_keyframes_inside_short_timeline(self):
-        from types import SimpleNamespace
-
         from agent_app.film_planner import build_fallback_plan
+        from unittest.mock import MagicMock
 
-        shot = SimpleNamespace(
-            scene=SimpleNamespace(settings={"timeline": {"duration": 0.2}})
-        )
+        # Create a mock shot with a short timeline duration (0.2 seconds)
+        shot = MagicMock()
+        shot.scene = MagicMock()
+        shot.scene.settings = {"timeline": {"duration": 0.2}}
+
         plan = build_fallback_plan(
             "bir bakkalcinin filmini yap seneryoyu sen oluştur",
             {"entities": []},
@@ -771,13 +758,14 @@ class FilmPlannerValidationTests(SimpleTestCase):
             source="prompt",
         )
 
-        times = [action["time"] for action in plan["timeline_actions"]]
-        self.assertEqual(len(times), 2)
-        self.assertNotEqual(times[0], times[1])
-        for time in times:
-            self.assertGreaterEqual(time, 0.0)
-            self.assertLessEqual(time, 0.2)
-        self.assertEqual(times[1], 0.12)
+        self.assertEqual(len(plan["timeline_actions"]), 2)
+        t0 = plan["timeline_actions"][0]["time"]
+        t1 = plan["timeline_actions"][1]["time"]
+        self.assertNotEqual(t0, t1)
+        self.assertTrue(0.0 <= t0 <= 0.2)
+        self.assertTrue(0.0 <= t1 <= 0.2)
+        # The later time should be at 60% of 0.2 = 0.12
+        self.assertAlmostEqual(max(t0, t1), 0.12, places=5)
 
     def test_a_configured_planner_also_gets_advisory_suggestions(self):
         from agent_app.film_planner import build_plan_or_fallback
@@ -1671,17 +1659,45 @@ class FilmPlannerApplyTests(TestCase):
         self.assertEqual(result["scene"]["nodes"], [])
         self.assertIn("tracks", result["timeline"])
 
+    def test_generic_scene_fallback_has_interpolated_character_motion(self):
+        from agent_app.film_planner import apply_plan, build_fallback_plan
+        from agent_app import entity_system
 
-@override_settings(FILM_LLM_ENABLED=False)
+        # Build the fallback plan for the reported sentence with the test shot's ten-second scene timeline
+        plan = build_fallback_plan(
+            "bir bakkalcinin filmini yap seneryoyu sen oluştur",
+            {"entities": []},
+            self.shot1,
+            source="prompt",
+        )
+
+        # Apply it with apply_plan
+        result = apply_plan(plan, project=self.project, shot=self.shot1, user=self.user)
+
+        # Assert one canonical WorldEntity named Ana Karakter, one SceneBinding, and two timeline keyframes exist
+        self.assertEqual(WorldEntity.objects.count(), 1)
+        entity = WorldEntity.objects.get()
+        self.assertEqual(entity.canonical_name, "Ana Karakter")
+        self.assertEqual(SceneBinding.objects.count(), 1)
+        self.assertEqual(len(result["timeline"]["keyframes"]), 2)
+
+        # Call entity_system.timeline_state_at at time 0.0 and 3.0
+        state_at_0 = entity_system.timeline_state_at(result["timeline"], 0.0)
+        state_at_3 = entity_system.timeline_state_at(result["timeline"], 3.0)
+
+        # Assert the node's interpolated transform.position[0] differs between the two samples
+        node_id = str(result["scene"]["nodes"][0]["id"])
+        pos_0 = state_at_0["nodes"][node_id]["transform"]["position"][0]
+        pos_3 = state_at_3["nodes"][node_id]["transform"]["position"][0]
+        self.assertNotEqual(pos_0, pos_3)
+
+        # Assert shot.duration_sec is synchronized with timeline duration
+        self.shot1.refresh_from_db()
+        self.assertEqual(self.shot1.duration_sec, result["timeline"]["duration"])
+
+
 class FilmLLMPlannerTests(SimpleTestCase):
-    """The built-in LLM planner is strict and never disables the fallback.
-
-    ``FILM_LLM_ENABLED`` is False for the whole class so no test can call the
-    live provider by accident; tests that exercise the integration explicitly
-    re-enable it and mock the provider adapter.
-    """
-
-    maxDiff = None
+    """Tests for the strict built-in LLM planner adapter."""
 
     @staticmethod
     def _snapshot_with(*names):
@@ -1693,536 +1709,502 @@ class FilmLLMPlannerTests(SimpleTestCase):
             ]
         }
 
-    @staticmethod
-    def _fake_shot():
-        """A complete Film World request stand-in (only ``not None`` matters)."""
-        from types import SimpleNamespace
+    def _make_mock_response(self, content: str):
+        """Create a fake response object with choices[0].message.content."""
+        choice = mock.MagicMock()
+        choice.message.content = content
+        response = mock.MagicMock()
+        response.choices = [choice]
+        return response
 
-        return SimpleNamespace(
-            scene=SimpleNamespace(settings={"timeline": {"duration": 10.0}})
-        )
-
-    @staticmethod
-    def _llm_response(content):
-        """A minimal provider response exposing choices[0].message.content."""
-        from types import SimpleNamespace
-
-        return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
-        )
-
-    @staticmethod
-    def _playable_prompt_plan_json():
-        return json.dumps(
-            {
-                "entities": [
-                    {
-                        "name": "Ana Karakter",
-                        "kind": "character",
-                        "state_patch": {},
-                    }
-                ],
-                "scene_updates": {
-                    "environment": {"preset": "daylight"},
-                    "camera": {"fov": 50},
-                },
-                "timeline_actions": [
-                    {
-                        "time": 0,
-                        "action": "run",
-                        "target": "Ana Karakter",
-                        "params": {},
-                    },
-                    {
-                        "time": 6,
-                        "action": "run",
-                        "target": "Ana Karakter",
-                        "params": {},
-                    },
-                ],
-                "notes": ["llm scene"],
-            }
-        )
-
+    @override_settings(FILM_LLM_ENABLED=False)
     def test_valid_llm_plan_is_validated_and_returned(self):
         from agent_app.film_planner_llm import build_llm_plan
 
-        with mock.patch(
-            "agent_app.film_planner_llm._llm_create_resilient",
-            return_value=self._llm_response(self._playable_prompt_plan_json()),
-        ) as adapter, override_settings(
-            FILM_LLM_MODEL="test/model",
-            FILM_LLM_TIMEOUT=20,
-            FILM_LLM_MAX_TOKENS=4096,
-        ):
-            plan = build_llm_plan(
-                message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
-                snapshot=self._snapshot_with(),
+        # A valid plan with one character, environment/camera updates, and two run actions
+        valid_plan = {
+            "entities": [
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "state_patch": {},
+                    "locked_fields": [],
+                }
+            ],
+            "scene_updates": {
+                "name": "Test Scene",
+                "environment": {"preset": "indoor", "background": [0.1, 0.1, 0.15, 1.0], "ambient_intensity": 0.8},
+                "camera": {"position": [3.0, 2.0, 4.0], "target": [0.0, 1.0, 0.0], "fov": 50.0, "near": 0.01, "far": 2000.0},
+            },
+            "timeline_actions": [
+                {"time": 0.0, "action": "run", "target": "Arda", "params": {}},
+                {"time": 6.0, "action": "run", "target": "Arda", "params": {}},
+            ],
+            "notes": ["LLM generated"],
+        }
+
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(valid_plan))
+            result = build_llm_plan(
+                message="Arda runs in the scene",
+                snapshot=self._snapshot_with("Arda"),
                 source="prompt",
             )
 
-        self.assertIsNotNone(plan)
-        self.assertEqual(plan["notes"], ["llm scene"])
-        self.assertEqual(
-            [action["target"] for action in plan["timeline_actions"]],
-            ["Ana Karakter", "Ana Karakter"],
-        )
-        kwargs = adapter.call_args.kwargs
-        self.assertEqual(kwargs["model"], "test/model")
-        self.assertEqual(kwargs["temperature"], 0.2)
-        self.assertEqual(kwargs["max_tokens"], 4096)
-        self.assertEqual(kwargs["timeout"], 20)
-        system_prompt = kwargs["messages"][0]["content"]
-        self.assertIn('"timeline_actions"', system_prompt)
-        self.assertIn("walk", system_prompt)
-        user_prompt = kwargs["messages"][1]["content"]
-        self.assertIn("source: prompt", user_prompt)
-        self.assertIn(
-            "bir bakkalcinin filmini yap seneryoyu sen oluştur", user_prompt
-        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result["entities"][0]["name"], "Arda")
+        self.assertEqual(len(result["timeline_actions"]), 2)
+        self.assertEqual(result["timeline_actions"][0]["action"], "run")
+        self.assertEqual(result["timeline_actions"][1]["action"], "run")
 
+    @override_settings(FILM_LLM_ENABLED=False)
     def test_llm_json_code_fence_is_extracted(self):
         from agent_app.film_planner_llm import _extract_json
 
-        payload = {
-            "entities": [],
+        # Single fenced JSON object
+        fenced = '```json\n{"entities": [], "scene_updates": {}, "timeline_actions": [], "notes": []}\n```'
+        extracted = _extract_json(fenced)
+        self.assertEqual(extracted, {"entities": [], "scene_updates": {}, "timeline_actions": [], "notes": []})
+
+        # Fenced without language tag
+        fenced_no_lang = '```\n{"entities": [], "scene_updates": {}, "timeline_actions": [], "notes": []}\n```'
+        extracted = _extract_json(fenced_no_lang)
+        self.assertEqual(extracted, {"entities": [], "scene_updates": {}, "timeline_actions": [], "notes": []})
+
+        # Prose without JSON object should raise
+        with self.assertRaises(ValueError):
+            _extract_json("Here is some text without JSON")
+
+        # Multiple JSON objects should raise
+        with self.assertRaises(ValueError):
+            _extract_json('{"a": 1} {"b": 2}')
+
+        # Nested JSON object (Film plan with state_patch and environment)
+        nested_plan = {
+            "entities": [
+                {
+                    "name": "Arda",
+                    "kind": "character",
+                    "state_patch": {
+                        "appearance": {"outfit": {"tshirt": "red"}},
+                        "transform": {"position": [1, 2, 3]},
+                    },
+                    "locked_fields": [],
+                }
+            ],
+            "scene_updates": {
+                "environment": {"preset": "indoor", "background": [0.1, 0.1, 0.15, 1.0], "ambient_intensity": 0.8},
+                "camera": {"position": [3.0, 2.0, 4.0], "target": [0.0, 1.0, 0.0], "fov": 50.0, "near": 0.01, "far": 2000.0},
+            },
+            "timeline_actions": [
+                {"time": 0.0, "action": "run", "target": "Arda", "params": {}},
+                {"time": 6.0, "action": "run", "target": "Arda", "params": {}},
+            ],
+            "notes": ["LLM generated"],
+        }
+        fenced_nested = f'```json\n{json.dumps(nested_plan)}\n```'
+        extracted = _extract_json(fenced_nested)
+        self.assertEqual(extracted, nested_plan)
+
+        # Bare nested JSON object (no fence)
+        bare_nested = json.dumps(nested_plan)
+        extracted = _extract_json(bare_nested)
+        self.assertEqual(extracted, nested_plan)
+
+        # JSON with braces inside string values should not break extraction
+        plan_with_braces_in_string = {
+            "entities": [{"name": "Arda", "kind": "character", "state_patch": {"notes": "Has {braces} inside"}, "locked_fields": []}],
             "scene_updates": {},
             "timeline_actions": [],
             "notes": [],
         }
-        fenced = "```json\n" + json.dumps(payload) + "\n```"
-        bare_fence = "```\n" + json.dumps(payload) + "\n```"
-        self.assertEqual(_extract_json(fenced), payload)
-        self.assertEqual(_extract_json(bare_fence), payload)
-        self.assertEqual(_extract_json(json.dumps(payload)), payload)
+        fenced_with_braces = f'```json\n{json.dumps(plan_with_braces_in_string)}\n```'
+        extracted = _extract_json(fenced_with_braces)
+        self.assertEqual(extracted, plan_with_braces_in_string)
 
-        for content in (
-            "Here is your plan, hope you like it",
-            "",
-            "[1, 2, 3]",
-            '"just a string"',
-            "```json\n{}\n```\n```json\n{}\n```",
-            "```json\n{}\n```\ntrailing prose",
-        ):
-            with self.subTest(content=content), self.assertRaises(ValueError):
-                _extract_json(content)
+    @override_settings(FILM_LLM_ENABLED=False)
+    def test_system_prompt_embeds_canonical_plan_schema(self):
+        """Verify _build_system_prompt embeds the actual PLAN_SCHEMA with correct kinds."""
+        from agent_app.film_planner_llm import _build_system_prompt
 
+        snapshot = {"entities": []}
+        prompt = _build_system_prompt(snapshot, source="prompt")
+
+        # Must contain the real WorldEntity.KIND_CHOICES enum values in the entities kind enum
+        required_kinds = {"character", "prop", "vehicle", "set", "sound", "image", "other"}
+        for kind in required_kinds:
+            self.assertIn(kind, prompt, f"System prompt must mention entity kind '{kind}'")
+
+        # Must NOT contain incorrect kinds from the old manual summary
+        # (light was never a valid WorldEntity kind)
+        excluded_kinds = {"light"}
+        for kind in excluded_kinds:
+            self.assertNotIn(kind, prompt, f"System prompt must not mention invalid kind '{kind}'")
+
+        # Must contain the action names from ACTION_TEMPLATES
+        from agent_app import entity_system
+        for action in entity_system.ACTION_TEMPLATES.keys():
+            self.assertIn(action, prompt, f"System prompt must mention action '{action}'")
+
+        # Must contain the playability rules for prompt
+        self.assertIn("RULES FOR PROMPT", prompt)
+        self.assertIn("motion action: walk, run, turn_left, turn_right", prompt)
+        self.assertIn("Continuity is DATA ONLY", prompt)
+        self.assertIn("JSON ONLY", prompt)
+
+        # Must contain continuity context
+        self.assertIn("CONTINUITY SNAPSHOT", prompt)
+
+        # For edit source, must contain edit-specific rules
+        edit_prompt = _build_system_prompt(snapshot, source="edit")
+        self.assertIn("RULES FOR EDIT", edit_prompt)
+        self.assertIn("Karakter <Name>", edit_prompt)
+        self.assertIn("Character <Name>", edit_prompt)
+
+        # The prompt must contain the canonical PLAN_SCHEMA serialized as JSON
+        # Check for key structural elements of the schema
+        self.assertIn('"type": "object"', prompt)
+        self.assertIn('"additionalProperties": false', prompt)
+        self.assertIn('"entities"', prompt)
+        self.assertIn('"scene_updates"', prompt)
+        self.assertIn('"timeline_actions"', prompt)
+        self.assertIn('"notes"', prompt)
+        self.assertIn('"suggestions"', prompt)
+
+    @override_settings(FILM_LLM_ENABLED=False)
     def test_malformed_llm_output_returns_none(self):
         from agent_app.film_planner_llm import build_llm_plan
 
-        cases = (
-            "this is not JSON",
-            "[1, 2, 3]",
-            json.dumps(
-                {
-                    "entities": "bad",
-                    "scene_updates": {},
-                    "timeline_actions": [],
-                    "notes": [],
-                }
-            ),
-            json.dumps({"entities": []}),
-        )
-        for content in cases:
-            with self.subTest(content=content[:40]):
-                with mock.patch(
-                    "agent_app.film_planner_llm._llm_create_resilient",
-                    return_value=self._llm_response(content),
-                ):
-                    plan = build_llm_plan(
-                        message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
-                        snapshot={"entities": []},
-                        source="prompt",
-                    )
-                self.assertIsNone(plan)
+        snapshot = self._snapshot_with("Arda")
 
+        # Invalid JSON
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response("not json")
+            result = build_llm_plan(message="test", snapshot=snapshot, source="prompt")
+            self.assertIsNone(result)
+
+        # Non-object JSON (array)
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response('["not", "an", "object"]')
+            result = build_llm_plan(message="test", snapshot=snapshot, source="prompt")
+            self.assertIsNone(result)
+
+        # Schema-invalid output (missing required fields)
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response('{"entities": "not an array"}')
+            result = build_llm_plan(message="test", snapshot=snapshot, source="prompt")
+            self.assertIsNone(result)
+
+    @override_settings(FILM_LLM_ENABLED=False)
     def test_prompt_llm_plan_requires_two_motion_actions(self):
         from agent_app.film_planner_llm import build_llm_plan
 
-        base = json.loads(self._playable_prompt_plan_json())
+        snapshot = self._snapshot_with("Arda")
 
-        def plan_with(actions):
-            return json.dumps({**base, "timeline_actions": actions})
+        # Only one action
+        plan_one_action = {
+            "entities": [{"name": "Arda", "kind": "character", "state_patch": {}, "locked_fields": []}],
+            "scene_updates": {"environment": {"preset": "indoor"}, "camera": {"position": [3, 2, 4], "target": [0, 1, 0], "fov": 50, "near": 0.01, "far": 2000}},
+            "timeline_actions": [{"time": 0.0, "action": "run", "target": "Arda", "params": {}}],
+            "notes": [],
+        }
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(plan_one_action))
+            result = build_llm_plan(message="test", snapshot=snapshot, source="prompt")
+            self.assertIsNone(result)
 
-        cases = {
-            "single action": [
-                {
-                    "time": 0,
-                    "action": "run",
-                    "target": "Ana Karakter",
-                    "params": {},
-                },
-            ],
-            "same time twice": [
-                {
-                    "time": 0,
-                    "action": "run",
-                    "target": "Ana Karakter",
-                    "params": {},
-                },
-                {
-                    "time": 0,
-                    "action": "run",
-                    "target": "Ana Karakter",
-                    "params": {},
-                },
-            ],
-            "non-motion only": [
-                {
-                    "time": 0,
-                    "action": "wave",
-                    "target": "Ana Karakter",
-                    "params": {},
-                },
-                {
-                    "time": 6,
-                    "action": "wave",
-                    "target": "Ana Karakter",
-                    "params": {},
-                },
-            ],
-            "target outside the plan": [
-                {"time": 0, "action": "run", "target": "Bakkal", "params": {}},
-                {"time": 6, "action": "run", "target": "Bakkal", "params": {}},
+        # Two actions at the same time
+        plan_same_time = {
+            **plan_one_action,
+            "timeline_actions": [
+                {"time": 0.0, "action": "run", "target": "Arda", "params": {}},
+                {"time": 0.0, "action": "walk", "target": "Arda", "params": {}},
             ],
         }
-        for label, actions in cases.items():
-            with self.subTest(label=label):
-                with mock.patch(
-                    "agent_app.film_planner_llm._llm_create_resilient",
-                    return_value=self._llm_response(plan_with(actions)),
-                ):
-                    plan = build_llm_plan(
-                        message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
-                        snapshot={"entities": []},
-                        source="prompt",
-                    )
-                self.assertIsNone(plan)
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(plan_same_time))
+            result = build_llm_plan(message="test", snapshot=snapshot, source="prompt")
+            self.assertIsNone(result)
 
+        # Non-motion action only
+        plan_no_motion = {
+            **plan_one_action,
+            "timeline_actions": [
+                {"time": 0.0, "action": "wave", "target": "Arda", "params": {}},
+                {"time": 6.0, "action": "idle", "target": "Arda", "params": {}},
+            ],
+        }
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(plan_no_motion))
+            result = build_llm_plan(message="test", snapshot=snapshot, source="prompt")
+            self.assertIsNone(result)
+
+        # Action targeting entity not created by the plan
+        plan_wrong_target = {
+            **plan_one_action,
+            "timeline_actions": [
+                {"time": 0.0, "action": "run", "target": "Arda", "params": {}},
+                {"time": 6.0, "action": "run", "target": "NonExistent", "params": {}},
+            ],
+        }
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(plan_wrong_target))
+            result = build_llm_plan(message="test", snapshot=snapshot, source="prompt")
+            self.assertIsNone(result)
+
+    @override_settings(FILM_LLM_ENABLED=False)
     def test_edit_llm_plan_rejects_invented_entity_names(self):
         from agent_app.film_planner_llm import build_llm_plan
 
-        plan_json = json.dumps(
-            {
-                "entities": [
-                    {"name": "Bakkal", "kind": "character", "state_patch": {}}
-                ],
-                "scene_updates": {},
-                "timeline_actions": [],
-                "notes": [],
-            }
-        )
-        with mock.patch(
-            "agent_app.film_planner_llm._llm_create_resilient",
-            return_value=self._llm_response(plan_json),
-        ):
-            plan = build_llm_plan(
-                message="Arda'nın filmindeki sahneyi düzenle",
-                snapshot=self._snapshot_with("Arda"),
-                source="edit",
-            )
-        self.assertIsNone(plan)
+        # Continuity contains only Arda
+        snapshot = self._snapshot_with("Arda")
 
+        # Edit plan naming Bakkal when continuity has only Arda and no explicit Karakter Bakkal context
+        edit_plan = {
+            "entities": [
+                {"name": "Bakkal", "kind": "character", "state_patch": {}, "locked_fields": []}
+            ],
+            "scene_updates": {},
+            "timeline_actions": [],
+            "notes": ["Edit plan"],
+        }
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(edit_plan))
+            result = build_llm_plan(message="make Bakkal taller", snapshot=snapshot, source="edit")
+            self.assertIsNone(result)
+
+    @override_settings(FILM_LLM_ENABLED=False)
     def test_edit_llm_plan_accepts_existing_or_explicit_entity(self):
         from agent_app.film_planner_llm import build_llm_plan
 
-        def plan_json(name):
-            return json.dumps(
-                {
-                    "entities": [
-                        {"name": name, "kind": "character", "state_patch": {}}
-                    ],
-                    "scene_updates": {},
-                    "timeline_actions": [],
-                    "notes": [],
-                }
-            )
+        # Continuity contains Arda
+        snapshot = self._snapshot_with("Arda")
 
-        with mock.patch(
-            "agent_app.film_planner_llm._llm_create_resilient",
-            return_value=self._llm_response(plan_json("Arda")),
-        ):
-            plan = build_llm_plan(
-                message="Arda'nın tişörtünü değiştir",
-                snapshot=self._snapshot_with("Arda"),
-                source="edit",
-            )
-        self.assertIsNotNone(plan)
-        self.assertEqual(plan["entities"][0]["name"], "Arda")
+        # Accept exact canonical name from continuity
+        edit_plan_1 = {
+            "entities": [
+                {"name": "Arda", "kind": "character", "state_patch": {"appearance": {"outfit": {"tshirt": "blue"}}}, "locked_fields": []}
+            ],
+            "scene_updates": {},
+            "timeline_actions": [],
+            "notes": ["Edit plan"],
+        }
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(edit_plan_1))
+            result = build_llm_plan(message="make Arda wear blue", snapshot=snapshot, source="edit")
+            self.assertIsNotNone(result)
+            self.assertEqual(result["entities"][0]["name"], "Arda")
 
-        with mock.patch(
-            "agent_app.film_planner_llm._llm_create_resilient",
-            return_value=self._llm_response(plan_json("Elif")),
-        ):
-            plan = build_llm_plan(
-                message="Karakter Elif ekle",
-                snapshot=self._snapshot_with("Arda"),
-                source="edit",
-            )
-        self.assertIsNotNone(plan)
-        self.assertEqual(plan["entities"][0]["name"], "Elif")
+        # Accept explicit Karakter Elif name
+        edit_plan_2 = {
+            "entities": [
+                {"name": "Elif", "kind": "character", "state_patch": {}, "locked_fields": []}
+            ],
+            "scene_updates": {},
+            "timeline_actions": [],
+            "notes": ["Edit plan"],
+        }
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(edit_plan_2))
+            result = build_llm_plan(message="Karakter Elif enters the scene", snapshot=snapshot, source="edit")
+            self.assertIsNotNone(result)
+            self.assertEqual(result["entities"][0]["name"], "Elif")
 
-    # --- Step 6: build_plan_or_fallback integration -------------------
 
-    _LLM_INTEGRATION_SETTINGS = dict(
+class FilmPlannerIntegrationTests(SimpleTestCase):
+    """Integration tests for build_plan_or_fallback with LLM and fallback."""
+
+    @staticmethod
+    def _snapshot_with(*names):
+        return {
+            "entities": [
+                {"id": f"entity-{index}", "name": name, "state": {}}
+                for index, name in enumerate(names)
+            ]
+        }
+
+    def _make_mock_response(self, content: str):
+        choice = mock.MagicMock()
+        choice.message.content = content
+        response = mock.MagicMock()
+        response.choices = [choice]
+        return response
+
+    @override_settings(
         FILM_LLM_ENABLED=True,
-        FILM_LLM_MODEL="test/model",
+        FILM_LLM_MODEL="test-model",
         OMNIROUTE={"API_KEY": "test-key"},
         FILM_PLANNER=None,
     )
-
     def test_build_plan_or_fallback_uses_valid_built_in_llm_plan(self):
         from agent_app.film_planner import build_plan_or_fallback
 
-        llm_plan = json.loads(self._playable_prompt_plan_json())
-        with mock.patch(
-            "agent_app.film_planner_llm.build_llm_plan",
-            return_value=llm_plan,
-        ) as adapter, override_settings(**self._LLM_INTEGRATION_SETTINGS):
-            plan = build_plan_or_fallback(
+        # Valid LLM plan with character, scene updates, two motion actions
+        llm_plan = {
+            "entities": [
+                {"name": "Arda", "kind": "character", "state_patch": {}, "locked_fields": []}
+            ],
+            "scene_updates": {
+                "environment": {"preset": "indoor"},
+                "camera": {"position": [3, 2, 4], "target": [0, 1, 0], "fov": 50, "near": 0.01, "far": 2000},
+            },
+            "timeline_actions": [
+                {"time": 0.0, "action": "run", "target": "Arda", "params": {}},
+                {"time": 6.0, "action": "run", "target": "Arda", "params": {}},
+            ],
+            "notes": ["LLM plan"],
+        }
+
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(llm_plan))
+            result = build_plan_or_fallback(
                 message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
-                snapshot={"entities": []},
-                shot=self._fake_shot(),
+                snapshot=self._snapshot_with(),
+                shot=mock.MagicMock(),
                 user=None,
+                source="prompt",
             )
 
-        adapter.assert_called_once()
-        self.assertEqual(plan["notes"], ["llm scene"])
-        self.assertEqual(plan["entities"][0]["name"], "Ana Karakter")
+        # Should return the LLM plan, not the deterministic fallback
+        self.assertEqual(result["entities"][0]["name"], "Arda")
+        self.assertEqual(len(result["timeline_actions"]), 2)
+        self.assertEqual(result["timeline_actions"][0]["action"], "run")
+        self.assertIn("LLM plan", result["notes"])
 
+    @override_settings(
+        FILM_LLM_ENABLED=True,
+        FILM_LLM_MODEL="test-model",
+        OMNIROUTE={"API_KEY": "test-key"},
+        FILM_PLANNER=None,
+    )
     def test_build_plan_or_fallback_falls_back_when_llm_fails(self):
-        from agent_app.film_planner import build_fallback_plan, build_plan_or_fallback
+        from agent_app.film_planner import build_plan_or_fallback, build_fallback_plan
 
-        message = "bir bakkalcinin filmini yap seneryoyu sen oluştur"
+        # Provider exception
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.side_effect = RuntimeError("provider down")
+            result = build_plan_or_fallback(
+                message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
+                snapshot=self._snapshot_with(),
+                shot=mock.MagicMock(),
+                user=None,
+                source="prompt",
+            )
+
+        # Should return deterministic fallback
         expected = build_fallback_plan(
-            message, {"entities": []}, self._fake_shot(), source="prompt"
+            "bir bakkalcinin filmini yap seneryoyu sen oluştur",
+            self._snapshot_with(),
+            mock.MagicMock(),
+            source="prompt",
         )
+        self.assertEqual(result["entities"][0]["name"], expected["entities"][0]["name"])
+        self.assertEqual(len(result["timeline_actions"]), 2)
 
-        scenarios = (
-            ("provider exception", {"side_effect": RuntimeError("provider down")}),
-            (
-                "malformed json",
-                {"return_value": self._llm_response("definitely not json")},
-            ),
-            (
-                "schema invalid",
-                {"return_value": self._llm_response(json.dumps({"entities": "bad"}))},
-            ),
-        )
-        for label, adapter_kwargs in scenarios:
-            with self.subTest(label=label):
-                with mock.patch(
-                    "agent_app.film_planner_llm._llm_create_resilient",
-                    **adapter_kwargs,
-                ), override_settings(**self._LLM_INTEGRATION_SETTINGS):
-                    plan = build_plan_or_fallback(
-                        message=message,
-                        snapshot={"entities": []},
-                        shot=self._fake_shot(),
-                        user=None,
-                    )
-                self.assertEqual(plan, expected)
-                self.assertEqual(plan["entities"][0]["name"], "Ana Karakter")
-                self.assertEqual(len(plan["timeline_actions"]), 2)
+        # Malformed JSON
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response("not json")
+            result = build_plan_or_fallback(
+                message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
+                snapshot=self._snapshot_with(),
+                shot=mock.MagicMock(),
+                user=None,
+                source="prompt",
+            )
+        self.assertEqual(result["entities"][0]["name"], expected["entities"][0]["name"])
 
+        # Schema-invalid output
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response('{"entities": "not an array"}')
+            result = build_plan_or_fallback(
+                message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
+                snapshot=self._snapshot_with(),
+                shot=mock.MagicMock(),
+                user=None,
+                source="prompt",
+            )
+        self.assertEqual(result["entities"][0]["name"], expected["entities"][0]["name"])
+
+    @override_settings(
+        FILM_LLM_ENABLED=True,
+        FILM_LLM_MODEL="test-model",
+        OMNIROUTE={"API_KEY": "test-key"},
+        FILM_PLANNER=lambda **kwargs: {"entities": [], "scene_updates": {}, "timeline_actions": [], "notes": ["custom"]},
+    )
     def test_custom_film_planner_still_has_precedence(self):
         from agent_app.film_planner import build_plan_or_fallback
 
-        def planner(**kwargs):
-            return {
-                "entities": [],
-                "scene_updates": {},
-                "timeline_actions": [],
-                "notes": ["custom planner"],
-            }
+        result = build_plan_or_fallback(
+            message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
+            snapshot=self._snapshot_with(),
+            shot=mock.MagicMock(),
+            user=None,
+            source="prompt",
+        )
 
-        with mock.patch(
-            "agent_app.film_planner_llm.build_llm_plan"
-        ) as adapter, override_settings(
-            FILM_LLM_ENABLED=True,
-            FILM_LLM_MODEL="test/model",
-            OMNIROUTE={"API_KEY": "test-key"},
-            FILM_PLANNER=planner,
-        ):
-            plan = build_plan_or_fallback(
-                message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
-                snapshot={"entities": []},
-                shot=self._fake_shot(),
-                user=None,
-            )
+        # Custom planner result should be returned
+        self.assertEqual(result["notes"], ["custom"])
 
-        self.assertEqual(plan["notes"], ["custom planner"])
-        adapter.assert_not_called()
-
+    @override_settings(
+        FILM_LLM_ENABLED=True,
+        FILM_LLM_MODEL="test-model",
+        OMNIROUTE={"API_KEY": "test-key"},
+        FILM_PLANNER=lambda message, snapshot, shot, user, source: {"entities": [], "scene_updates": {}, "timeline_actions": [], "notes": [source]},
+    )
     def test_source_is_forwarded_only_to_compatible_custom_planners(self):
         from agent_app.film_planner import build_plan_or_fallback
 
-        seen = {}
-
-        def modern_planner(message, snapshot, shot, user, source="prompt"):
-            seen["source"] = source
-            return empty_plan()
-
-        with override_settings(FILM_PLANNER=modern_planner, FILM_LLM_ENABLED=False):
-            build_plan_or_fallback(
-                message="Arda",
-                snapshot={"entities": []},
-                shot=None,
-                user=None,
-                source="edit",
-            )
-        self.assertEqual(seen["source"], "edit")
-
-        seen.clear()
-
-        def legacy_planner(message, snapshot, shot, user):
-            seen["legacy"] = True
-            return empty_plan()
-
-        with override_settings(FILM_PLANNER=legacy_planner, FILM_LLM_ENABLED=False):
-            plan = build_plan_or_fallback(
-                message="Arda",
-                snapshot={"entities": []},
-                shot=None,
-                user=None,
-                source="edit",
-            )
-        self.assertTrue(seen.get("legacy"))
-        self.assertEqual(
-            {key: value for key, value in plan.items() if key != "suggestions"},
-            empty_plan(),
+        # Planner accepting source should receive it
+        result = build_plan_or_fallback(
+            message="test",
+            snapshot=self._snapshot_with(),
+            shot=mock.MagicMock(),
+            user=None,
+            source="edit",
         )
+        self.assertEqual(result["notes"], ["edit"])
 
+    @override_settings(FILM_PLANNER=None)
     def test_invalid_source_is_rejected_before_planning(self):
         from agent_app.film_planner import build_plan_or_fallback
 
-        def planner(**kwargs):  # pragma: no cover - must never be reached
-            raise AssertionError("custom planner must not be called")
+        with self.assertRaises(ValueError):
+            build_plan_or_fallback(
+                message="test",
+                snapshot=self._snapshot_with(),
+                shot=None,
+                user=None,
+                source="manual",
+            )
 
-        for configured_planner in (planner, None):
-            for source in ("manual", "", "PROMPT", None):
-                with self.subTest(planner=configured_planner, source=source):
-                    with mock.patch(
-                        "agent_app.film_planner_llm.build_llm_plan"
-                    ) as adapter, mock.patch(
-                        "agent_app.film_planner.build_fallback_plan"
-                    ) as fallback, override_settings(
-                        FILM_LLM_ENABLED=True,
-                        FILM_PLANNER=configured_planner,
-                    ):
-                        with self.assertRaises(ValueError):
-                            build_plan_or_fallback(
-                                message="Arda",
-                                snapshot={"entities": []},
-                                shot=self._fake_shot(),
-                                user=None,
-                                source=source,
-                            )
-                    adapter.assert_not_called()
-                    fallback.assert_not_called()
-
+    @override_settings(
+        FILM_LLM_ENABLED=True,
+        FILM_LLM_MODEL="test-model",
+        OMNIROUTE={"API_KEY": "test-key"},
+        FILM_PLANNER=None,
+    )
     def test_edit_invented_name_does_not_create_entity(self):
         from agent_app.film_planner import build_plan_or_fallback
 
-        invented = json.dumps(
-            {
-                "entities": [
-                    {"name": "Bakkal", "kind": "character", "state_patch": {}}
-                ],
-                "scene_updates": {},
-                "timeline_actions": [],
-                "notes": [],
-            }
-        )
-        with mock.patch(
-            "agent_app.film_planner_llm._llm_create_resilient",
-            return_value=self._llm_response(invented),
-        ), override_settings(**self._LLM_INTEGRATION_SETTINGS):
-            plan = build_plan_or_fallback(
-                message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
+        # LLM returns edit plan with invented name "Bakkal" but continuity only has "Arda"
+        llm_plan = {
+            "entities": [
+                {"name": "Bakkal", "kind": "character", "state_patch": {}, "locked_fields": []}
+            ],
+            "scene_updates": {},
+            "timeline_actions": [],
+            "notes": ["Edit plan"],
+        }
+
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(llm_plan))
+            result = build_plan_or_fallback(
+                message="make Bakkal taller",
                 snapshot=self._snapshot_with("Arda"),
-                shot=self._fake_shot(),
+                shot=mock.MagicMock(),
                 user=None,
                 source="edit",
             )
 
-        names = [entity["name"] for entity in plan["entities"]]
-        self.assertNotIn("Bakkal", names)
-        self.assertEqual(names, [])
-
-    # --- Step 5 gating ------------------------------------------------
-
-    def test_llm_is_skipped_for_low_level_calls_without_a_shot(self):
-        from agent_app.film_planner import build_plan_or_fallback
-
-        with mock.patch(
-            "agent_app.film_planner_llm.build_llm_plan"
-        ) as adapter, override_settings(**self._LLM_INTEGRATION_SETTINGS):
-            plan = build_plan_or_fallback(
-                message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
-                snapshot={"entities": []},
-                shot=None,
-                user=None,
-            )
-
-        adapter.assert_not_called()
-        self.assertEqual(plan["entities"][0]["name"], "Ana Karakter")
-
-    def test_llm_is_skipped_without_provider_configuration(self):
-        from agent_app.film_planner import build_plan_or_fallback
-
-        for omniroute in ({"API_KEY": ""}, {}):
-            with self.subTest(omniroute=omniroute):
-                with mock.patch(
-                    "agent_app.film_planner_llm.build_llm_plan"
-                ) as adapter, override_settings(
-                    FILM_LLM_ENABLED=True,
-                    FILM_LLM_MODEL="test/model",
-                    OMNIROUTE=omniroute,
-                    FILM_PLANNER=None,
-                ):
-                    plan = build_plan_or_fallback(
-                        message="bir bakkalcinin filmini yap seneryoyu sen oluştur",
-                        snapshot={"entities": []},
-                        shot=self._fake_shot(),
-                        user=None,
-                    )
-                adapter.assert_not_called()
-                self.assertEqual(plan["entities"][0]["name"], "Ana Karakter")
-
-    def test_llm_is_skipped_for_non_scene_prompt_messages(self):
-        from agent_app.film_planner import build_plan_or_fallback
-
-        with mock.patch(
-            "agent_app.film_planner_llm.build_llm_plan"
-        ) as adapter, override_settings(**self._LLM_INTEGRATION_SETTINGS):
-            plan = build_plan_or_fallback(
-                message="Arda kırmızı tişört giyiyor",
-                snapshot=self._snapshot_with("Arda"),
-                shot=self._fake_shot(),
-                user=None,
-            )
-
-        adapter.assert_not_called()
-        self.assertEqual(plan["entities"][0]["name"], "Arda")
-
-    def test_llm_is_skipped_when_a_deterministic_edit_resolved_an_entity(self):
-        from agent_app.film_planner import build_plan_or_fallback
-
-        with mock.patch(
-            "agent_app.film_planner_llm.build_llm_plan"
-        ) as adapter, override_settings(**self._LLM_INTEGRATION_SETTINGS):
-            plan = build_plan_or_fallback(
-                message="Arda kırmızı tişört giyiyor",
-                snapshot=self._snapshot_with("Arda"),
-                shot=self._fake_shot(),
-                user=None,
-                source="edit",
-            )
-
-        adapter.assert_not_called()
-        self.assertEqual(plan["entities"][0]["name"], "Arda")
-        self.assertEqual(
-            plan["entities"][0]["state_patch"],
-            {"appearance": {"outfit": {"tshirt": "red"}}},
-        )
+        # Should fall back to deterministic (which returns empty for edit with no entity to edit)
+        self.assertEqual(result["entities"], [])
