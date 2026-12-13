@@ -7,6 +7,7 @@ transaction so a rejected plan cannot leave a partially edited scene behind.
 
 import copy
 import inspect
+import json
 import logging
 import math
 import re
@@ -977,8 +978,8 @@ def _fallback_name(message, folded, snapshot):
     return None, False
 
 
-# Vocabulary for detecting generic scene description requests.
-# Matches at word starts and allows Turkish suffixes where needed.
+# Fixed vocabulary for generic scene requests. It includes common suffixed
+# Turkish forms explicitly; there is no suffix-stripping rule.
 _SCENE_DESCRIPTION_TOKENS = (
     # Turkish
     "film",
@@ -1008,7 +1009,7 @@ def _is_scene_description_request(message: str) -> bool:
         return False
     folded = message.casefold()
     for token in _SCENE_DESCRIPTION_TOKENS:
-        # Match at word start, allow Turkish suffixes (e.g., "seneryoyu" -> "seneryo")
+        # Match token at a word start; suffixed forms are listed explicitly.
         if re.search(rf"(?<!\w){re.escape(token)}", folded):
             return True
     return False
@@ -1158,11 +1159,9 @@ def build_fallback_plan(message, snapshot, shot, *, source="prompt"):
                                 timeline_duration = float(dur)
             except Exception:
                 pass
-        # Normalize second time to stay strictly below a duration of 0.1 seconds
+        # Two run keyframes: t=0 and t=60% of the normalized timeline duration.
         t1 = 0.0
         t2 = timeline_duration * 0.6
-        if timeline_duration <= 0.1:
-            t2 = timeline_duration * 0.6
         timeline_actions = [
             {"time": t1, "action": "run", "target": target_name, "params": {}},
             {"time": t2, "action": "run", "target": target_name, "params": {}},
@@ -1634,15 +1633,44 @@ def _resolve_timeline_target(target, bindings):
     return binding
 
 
+def _timeline_action_signature(action, node_id):
+    """Identify an already-applied plan action without relying on keyframe order."""
+    params = action.get("params") if isinstance(action, dict) else {}
+    return (
+        float(action.get("time")),
+        str(action.get("action")),
+        str(action.get("target")),
+        str(node_id),
+        json.dumps(params, sort_keys=True, separators=(",", ":"), default=str),
+    )
+
+
+def _keyframe_signature(keyframe):
+    if not isinstance(keyframe, dict):
+        return None
+    try:
+        return _timeline_action_signature(keyframe, keyframe.get("node_id"))
+    except (TypeError, ValueError):
+        return None
+
+
 def _apply_timeline_actions(scene, actions, bindings):
     timeline = entity_system.normalize_timeline(
         (scene.settings or {}).get("timeline", {})
     )
     keyframes = list(timeline.get("keyframes", []))
+    existing_signatures = {
+        signature for signature in map(_keyframe_signature, keyframes) if signature
+    }
     continuity_ids = []
     for action in actions:
         binding = _resolve_timeline_target(action["target"], bindings)
         node = binding.node
+        signature = _timeline_action_signature(action, node.id)
+        if signature in existing_signatures:
+            continuity_ids.append(str(binding.world_entity_id))
+            continue
+        existing_signatures.add(signature)
         components, definition = entity_system.apply_action_to_components(
             node.components or {}, action["action"], params=action["params"]
         )

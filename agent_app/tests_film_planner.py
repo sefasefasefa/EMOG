@@ -1029,6 +1029,44 @@ class FilmPlannerApplyTests(TestCase):
         self.shot1.refresh_from_db()
         self.assertEqual(self.shot1.duration_sec, result["timeline"]["duration"])
 
+    def test_repeated_generic_scene_describe_does_not_accumulate_motion(self):
+        from agent_app import entity_system
+        from agent_app.film_planner import apply_plan, build_fallback_plan
+
+        self.scene1.settings = {"timeline": {"fps": 30, "duration": 10}}
+        self.scene1.save(update_fields=["settings"])
+        message = "bir bakkalcinin filmini yap seneryoyu sen oluştur"
+        plan = build_fallback_plan(
+            message, {"entities": []}, self.shot1, source="prompt"
+        )
+
+        first = apply_plan(
+            plan, project=self.project, shot=self.shot1, user=self.user,
+            message=message,
+        )
+        first_keyframes = first["timeline"]["keyframes"]
+        node = SceneNode.objects.get(scene=self.scene1)
+        first_position = list(node.components["transform"]["position"])
+
+        second = apply_plan(
+            plan, project=self.project, shot=self.shot1, user=self.user,
+            message=message,
+        )
+
+        self.assertEqual(len(second["timeline"]["keyframes"]), 2)
+        self.assertEqual(
+            [keyframe["time"] for keyframe in second["timeline"]["keyframes"]],
+            [keyframe["time"] for keyframe in first_keyframes],
+        )
+        at_start = entity_system.timeline_state_at(second["timeline"], 0.0)
+        at_mid = entity_system.timeline_state_at(second["timeline"], 3.0)
+        start_x = at_start["nodes"][str(node.id)]["transform"]["position"][0]
+        mid_x = at_mid["nodes"][str(node.id)]["transform"]["position"][0]
+        self.assertNotEqual(start_x, mid_x)
+
+        node.refresh_from_db()
+        self.assertEqual(node.components["transform"]["position"], first_position)
+
     def test_apply_plan_reuses_entity_across_shots_and_binds_stable_identity(self):
         from agent_app.film_planner import apply_plan
 
@@ -1896,7 +1934,7 @@ class FilmLLMPlannerTests(SimpleTestCase):
             self.assertIsNone(result)
 
     @override_settings(FILM_LLM_ENABLED=False)
-    def test_prompt_llm_plan_requires_two_motion_actions(self):
+    def test_prompt_llm_plan_requires_two_distinct_time_motion_actions(self):
         from agent_app.film_planner_llm import build_llm_plan
 
         snapshot = self._snapshot_with("Arda")
@@ -1936,6 +1974,19 @@ class FilmLLMPlannerTests(SimpleTestCase):
         }
         with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
             mock_llm.return_value = self._make_mock_response(json.dumps(plan_no_motion))
+            result = build_llm_plan(message="test", snapshot=snapshot, source="prompt")
+            self.assertIsNone(result)
+
+        # One motion action plus one non-motion action still lacks translation
+        plan_single_motion = {
+            **plan_one_action,
+            "timeline_actions": [
+                {"time": 0.0, "action": "run", "target": "Arda", "params": {}},
+                {"time": 6.0, "action": "idle", "target": "Arda", "params": {}},
+            ],
+        }
+        with mock.patch("agent_app.film_planner_llm._llm_create_resilient") as mock_llm:
+            mock_llm.return_value = self._make_mock_response(json.dumps(plan_single_motion))
             result = build_llm_plan(message="test", snapshot=snapshot, source="prompt")
             self.assertIsNone(result)
 
