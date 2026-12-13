@@ -7,6 +7,8 @@ transaction so a rejected plan cannot leave a partially edited scene behind.
 
 import copy
 import inspect
+import json
+import logging
 import math
 import re
 from uuid import UUID
@@ -35,6 +37,8 @@ from .models import (
     WorldEntity,
     WorldEntityStateRevision,
 )
+
+logger = logging.getLogger(__name__)
 
 
 _TEXT_OR_NULL = {"type": ["string", "null"]}
@@ -974,6 +978,76 @@ def _fallback_name(message, folded, snapshot):
     return None, False
 
 
+# Fixed vocabulary for generic scene requests. It includes common suffixed
+# Turkish forms explicitly; there is no suffix-stripping rule.
+_SCENE_DESCRIPTION_TOKENS = (
+    # Turkish
+    "film",
+    "sahne",
+    "senaryo",
+    "seneryo",
+    "seneryoyu",
+    "kamera",
+    "mekan",
+    "ortam",
+    # English
+    "film",
+    "scene",
+    "storyboard",
+    "shot",
+    "camera",
+    "environment",
+)
+
+
+def _is_scene_description_request(message: str) -> bool:
+    """Return True if the message is a generic scene/film creation request.
+
+    Uses a fixed token vocabulary to avoid broad arbitrary-name inference.
+    """
+    if not isinstance(message, str):
+        return False
+    folded = message.casefold()
+    for token in _SCENE_DESCRIPTION_TOKENS:
+        # Match token at a word start; suffixed forms are listed explicitly.
+        if re.search(rf"(?<!\w){re.escape(token)}", folded):
+            return True
+    return False
+
+
+def _fallback_scene_target_name(message: str, folded: str, snapshot: dict) -> str:
+    """Resolve the target entity name for a generic scene description.
+
+    Precedence:
+    1. Exact boundary-safe match of a kind == "character" in continuity.
+    2. Explicit "Karakter <Name>" / equivalent context match.
+    3. Otherwise the literal "Ana Karakter".
+    """
+    # 1. Exact boundary-safe match of a character in continuity
+    entities = snapshot.get("entities", [])
+    if isinstance(entities, list):
+        for entity in entities:
+            if not isinstance(entity, dict):
+                continue
+            if entity.get("kind") == "character":
+                name = entity.get("name") or entity.get("canonical_name")
+                if isinstance(name, str) and name.strip():
+                    pattern = (
+                        rf"(?<!\w){re.escape(name.casefold())}"
+                        rf"{_NAME_SUFFIX_PATTERN}(?!\w)"
+                    )
+                    if re.search(pattern, folded):
+                        return name.strip()
+
+    # 2. Explicit "Karakter <Name>" / equivalent context match
+    context_match = _CHARACTER_CONTEXT_RE.search(message)
+    if context_match:
+        return context_match.group(1)
+
+    # 3. Default neutral name
+    return "Ana Karakter"
+
+
 _SUGGESTION_STOPWORDS = frozenset({
     "the", "a", "an", "in", "on", "at", "i", "im", "my", "and", "but", "then",
     "when", "while", "after", "before", "bright", "light", "dark", "camera",
@@ -1018,9 +1092,16 @@ def build_fallback_suggestions(message, snapshot):
     return suggestions
 
 
-def build_fallback_plan(message, snapshot, shot):
-    """Build a small offline plan for common name/color/phone instructions."""
-    del shot  # The fallback intentionally needs no database or external service.
+def build_fallback_plan(message, snapshot, shot, *, source="prompt"):
+    """Build a small offline plan for common name/color/phone instructions.
+
+    When ``source == "prompt"`` and the message is a generic scene description
+    request, a playable scene plan with environment, camera, and motion actions
+    is produced.  When ``source == "edit"``, only the narrow edit behaviour is
+    preserved (no neutral entity or generic scene actions are created).
+    """
+    # shot is intentionally unused for the deterministic fallback path; it is
+    # only needed to read the timeline duration when building a generic scene.
     if not isinstance(message, str):
         raise ValueError("message must be a string")
     if not isinstance(snapshot, dict):
@@ -1039,20 +1120,66 @@ def build_fallback_plan(message, snapshot, shot):
 
     name, explicit_context = _fallback_name(message, folded, snapshot)
     entities = []
-    # Without a recognized edit the fallback must not invent a world change;
-    # only an explicit "Karakter <name>" may introduce an entity.  A
-    # recognized edit without a known or explicit target is dropped as well,
-    # so no arbitrary capitalized word can become a canonical entity.
-    if name and (patch or explicit_context):
+    timeline_actions = []
+    scene_updates = {}
+    notes = []
+
+    # Generic scene description fallback (only for prompt source)
+    if source == "prompt" and _is_scene_description_request(message):
+        target_name = _fallback_scene_target_name(message, folded, snapshot)
         entities.append(
-            {"name": name, "kind": "character", "state_patch": patch}
+            {"name": target_name, "kind": "character", "state_patch": {}}
         )
+        # Environment update
+        scene_updates["environment"] = {
+            "preset": "indoor",
+            "background": [0.1, 0.1, 0.15, 1.0],
+            "ambient_intensity": 0.8,
+        }
+        # Camera update
+        scene_updates["camera"] = {
+            "position": [3.0, 2.0, 4.0],
+            "target": [0.0, 1.0, 0.0],
+            "fov": 50.0,
+            "near": 0.01,
+            "far": 2000.0,
+        }
+        # Two run actions at time 0 and at 60% of timeline duration
+        timeline_duration = 10.0
+        if shot is not None:
+            try:
+                scene_settings = getattr(shot, "scene", None)
+                if scene_settings is not None:
+                    settings_dict = getattr(scene_settings, "settings", None)
+                    if isinstance(settings_dict, dict):
+                        timeline = settings_dict.get("timeline")
+                        if isinstance(timeline, dict):
+                            dur = timeline.get("duration")
+                            if isinstance(dur, (int, float)):
+                                timeline_duration = float(dur)
+            except Exception:
+                pass
+        # Two run keyframes: t=0 and t=60% of the normalized timeline duration.
+        t1 = 0.0
+        t2 = timeline_duration * 0.6
+        timeline_actions = [
+            {"time": t1, "action": "run", "target": target_name, "params": {}},
+            {"time": t2, "action": "run", "target": target_name, "params": {}},
+        ]
+        notes.append("Generic scene description: created playable scene with motion")
+    else:
+        # Preserve the existing narrow edit behaviour exactly
+        if name and (patch or explicit_context):
+            entities.append(
+                {"name": name, "kind": "character", "state_patch": patch}
+            )
+
     return validate_plan(
         {
             "entities": entities,
-            "scene_updates": {},
-            "timeline_actions": [],
-            "notes": [],
+            "scene_updates": scene_updates,
+            "timeline_actions": timeline_actions,
+            "notes": notes,
             "suggestions": build_fallback_suggestions(message, snapshot),
         }
     )
@@ -1101,10 +1228,49 @@ def _planner_accepts_keyword(planner, keyword):
     )
 
 
+_PLANNING_SOURCES = ("prompt", "edit")
+
+
+def _built_in_llm_plan(*, message, snapshot, shot, source, fallback_plan):
+    """Return the built-in LLM plan when this request may use it, else ``None``.
+
+    The built-in planner is only attempted for complete Film World requests
+    (``shot`` is set) with a configured provider, and only where the
+    deterministic fallback cannot already answer narrowly: generic scene
+    descriptions for prompt sources, and edits for which the fallback found
+    no entity to edit.  This ordering keeps narrow deterministic edits fast
+    and prevents a provider outage from turning a known edit into a failed
+    request.
+    """
+    if not getattr(settings, "FILM_LLM_ENABLED", False):
+        return None
+    if shot is None:
+        return None
+    omni = getattr(settings, "OMNIROUTE", None) or {}
+    api_key = omni.get("API_KEY") if isinstance(omni, dict) else None
+    model = getattr(settings, "FILM_LLM_MODEL", "") or ""
+    if not model or not api_key:
+        return None
+    if source == "prompt":
+        if not _is_scene_description_request(message):
+            return None
+    elif fallback_plan.get("entities"):
+        # A deterministic edit already resolved a known entity.
+        return None
+
+    from .film_planner_llm import build_llm_plan
+
+    return build_llm_plan(message=message, snapshot=snapshot, source=source)
+
+
 def build_plan_or_fallback(
-    *, message, snapshot, shot, user, attachment_asset_ids=None
+    *, message, snapshot, shot, user, attachment_asset_ids=None, source="prompt"
 ):
     """Build a validated plan, using the deterministic offline fallback.
+
+    ``source`` is keyword-only and must be exactly ``"prompt"`` or ``"edit"``;
+    it selects which playability rules apply and is forwarded to the
+    deterministic fallback and to custom planners whose signature accepts it.
 
     ``attachment_asset_ids`` carries the canonical ids of the attachments the
     caller already validated (owner and project scoped).  The deterministic
@@ -1116,36 +1282,68 @@ def build_plan_or_fallback(
     provide one.  Its output is never trusted directly: the same strict
     validator used by the offline path is applied before it can reach the
     world write path.
+
+    ``source`` must be "prompt" (scene creation) or "edit" (targeted edit).
     """
+    # Validate source before any planner is invoked
+    if source not in ("prompt", "edit"):
+        raise ValueError(f"unsupported source: {source!r}")
+
     normalized_ids = _normalize_attachment_asset_ids(attachment_asset_ids)
     planner = getattr(settings, "FILM_PLANNER", None)
-    if planner is None:
-        return build_fallback_plan(message, snapshot, shot)
 
-    if not callable(planner):
-        raise ValueError("FILM_PLANNER must be callable")
-    planner_kwargs = {
-        "message": message,
-        "snapshot": snapshot,
-        "shot": shot,
-        "user": user,
-    }
-    if normalized_ids is not None and _planner_accepts_keyword(
-        planner, "attachment_asset_ids"
+    # Custom planner branch - keep it first for deployment overrides
+    if planner is not None:
+        if not callable(planner):
+            raise ValueError("FILM_PLANNER must be callable")
+        planner_kwargs = {
+            "message": message,
+            "snapshot": snapshot,
+            "shot": shot,
+            "user": user,
+        }
+        # Forward source only to compatible custom planners
+        if _planner_accepts_keyword(planner, "source"):
+            planner_kwargs["source"] = source
+        if normalized_ids is not None and _planner_accepts_keyword(
+            planner, "attachment_asset_ids"
+        ):
+            planner_kwargs["attachment_asset_ids"] = normalized_ids
+        try:
+            plan = planner(**planner_kwargs)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("film planner failed") from exc
+        plan = validate_plan(plan)
+        if not plan.get("suggestions"):
+            suggestions = build_fallback_suggestions(message, snapshot)
+            if suggestions:
+                plan = validate_plan({**plan, "suggestions": suggestions})
+        return plan
+
+    # No custom planner: build deterministic fallback first
+    fallback_plan = build_fallback_plan(message, snapshot, shot, source=source)
+
+    # Attempt built-in LLM only when all conditions are met
+    if (
+        getattr(settings, "FILM_LLM_ENABLED", False)
+        and shot is not None
+        and getattr(settings, "FILM_LLM_MODEL", None)
+        and getattr(settings, "OMNIROUTE", {}).get("API_KEY")
+        and (
+            (source == "prompt" and _is_scene_description_request(message))
+            or (source == "edit" and not fallback_plan.get("entities"))
+        )
     ):
-        planner_kwargs["attachment_asset_ids"] = normalized_ids
-    try:
-        plan = planner(**planner_kwargs)
-    except ValueError:
-        raise
-    except Exception as exc:
-        raise ValueError("film planner failed") from exc
-    plan = validate_plan(plan)
-    if not plan.get("suggestions"):
-        suggestions = build_fallback_suggestions(message, snapshot)
-        if suggestions:
-            plan = validate_plan({**plan, "suggestions": suggestions})
-    return plan
+        from agent_app.film_planner_llm import build_llm_plan
+
+        llm_plan = build_llm_plan(message=message, snapshot=snapshot, source=source)
+        if llm_plan is not None:
+            return llm_plan
+
+    # Validate fallback through existing path and preserve advisory suggestions
+    return fallback_plan
 
 
 def _ownership_and_scene(project, shot, user, scene_updates):
@@ -1435,15 +1633,44 @@ def _resolve_timeline_target(target, bindings):
     return binding
 
 
+def _timeline_action_signature(action, node_id):
+    """Identify an already-applied plan action without relying on keyframe order."""
+    params = action.get("params") if isinstance(action, dict) else {}
+    return (
+        float(action.get("time")),
+        str(action.get("action")),
+        str(action.get("target")),
+        str(node_id),
+        json.dumps(params, sort_keys=True, separators=(",", ":"), default=str),
+    )
+
+
+def _keyframe_signature(keyframe):
+    if not isinstance(keyframe, dict):
+        return None
+    try:
+        return _timeline_action_signature(keyframe, keyframe.get("node_id"))
+    except (TypeError, ValueError):
+        return None
+
+
 def _apply_timeline_actions(scene, actions, bindings):
     timeline = entity_system.normalize_timeline(
         (scene.settings or {}).get("timeline", {})
     )
     keyframes = list(timeline.get("keyframes", []))
+    existing_signatures = {
+        signature for signature in map(_keyframe_signature, keyframes) if signature
+    }
     continuity_ids = []
     for action in actions:
         binding = _resolve_timeline_target(action["target"], bindings)
         node = binding.node
+        signature = _timeline_action_signature(action, node.id)
+        if signature in existing_signatures:
+            continuity_ids.append(str(binding.world_entity_id))
+            continue
+        existing_signatures.add(signature)
         components, definition = entity_system.apply_action_to_components(
             node.components or {}, action["action"], params=action["params"]
         )
@@ -1618,6 +1845,14 @@ def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
         timeline, action_entity_ids = _apply_timeline_actions(
             scene, clean["timeline_actions"], bindings
         )
+        # The shot must stay playable on its own: its duration always mirrors
+        # the applied timeline.  normalize_timeline supplies a valid default
+        # duration even when the plan brings no scene timeline of its own, so
+        # the assignment is unconditional.
+        shot.duration_sec = float(timeline["duration"])
+
+        # Synchronize shot duration with the normalized timeline
+        shot.duration_sec = float(timeline["duration"])
 
         continuity_ids = updated_entity_ids + [
             entity_id
@@ -1633,7 +1868,7 @@ def apply_plan(plan, *, project, shot, user, source="prompt", message=None):
         )
         shot.continuity_snapshot = continuity
         shot.scene = scene
-        update_fields = ["scene", "continuity_snapshot", "updated_at"]
+        update_fields = ["scene", "continuity_snapshot", "updated_at", "duration_sec"]
         if message is not None:
             shot.prompt = message
             shot.summary = message

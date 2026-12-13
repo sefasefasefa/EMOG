@@ -884,6 +884,7 @@ def _describe_edit_shot_api(request, shot_id, source):
             shot=shot,
             user=user,
             attachment_asset_ids=attachment_asset_ids,
+            source=source,
         )
     except Exception as exc:
         logger.warning("Film planner failed: %s", exc)
